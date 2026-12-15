@@ -68,7 +68,7 @@ function Set-NativeStorageEnvironment {
         Set-Item -Path "Env:$($entry.Key)" -Value $entry.Value
     }
     $cargoBin = Join-Path $storage.CARGO_HOME 'bin'
-    $env:PATH = "$cargoBin;$env:PATH"
+    $env:PATH = $cargoBin + [System.IO.Path]::PathSeparator + $env:PATH
 }
 
 function Resolve-NativeToolchain {
