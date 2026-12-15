@@ -329,7 +329,8 @@ def test_release_linux_prerequisites_stay_inside_container() -> None:
     assert script
     assert "dnf install -y" in script.group(1)
     assert "cmake" in script.group(1) and "clang" in script.group(1)
-    assert "libclang-devel" in script.group(1)
+    assert "clang-devel" in script.group(1)
+    assert "libclang-devel" not in script.group(1)
     assert "steps.setup-python.outputs.python-path" not in script.group(1)
 
 

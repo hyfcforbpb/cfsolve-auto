@@ -79,7 +79,7 @@ jobs:
           command: build
           args: --release --locked --out dist -m bindings/python/Cargo.toml -i python${{ matrix.python-version }}
           before-script-linux: |
-            dnf install -y cmake clang libclang-devel
+            dnf install -y cmake clang clang-devel
 
       - name: Build Python wheel (host)
         if: matrix.os != 'ubuntu-latest'
