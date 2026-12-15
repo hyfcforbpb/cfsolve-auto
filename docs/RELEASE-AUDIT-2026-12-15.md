@@ -46,16 +46,24 @@ Production remains native-only. Browser/Playwright/CDP code is restricted to `to
 
 - Rust: **381 library + 4 capture-proxy + 3 challenge + 1 doctest passed**.
 - Python bindings: **8 passed**, with binding Clippy and rustfmt clean.
-- Python 3.12: **567 passed, 2 skipped**.
-- Python 3.10: **567 passed, 2 skipped**.
+- Python 3.12: **568 passed, 2 skipped**.
+- Python 3.10: **568 passed, 2 skipped**.
 - ProfileLab/ReleaseGate/workflow contracts, Actionlint, `uv lock --check --offline`, and `git diff --check` passed.
 - Real release-gate CLI smokes verified candidate rejection without stable downgrade and exact state/validation/Profile/answers/manifest rollback binding.
-- Final Windows CPython 3.12 wheel: `9D99A1ECC7AB174AF9DC3839CF372B858733E6A1CE20338DF29DA04F4E33E502`. Normal isolated installation and `verify_wheel.py` passed. Final live checks cleared the Edge BuyTea homepage and produced a 773-byte Safari Turnstile token; js-protected remained unsuccessful and is not claimed as a pass.
+- Current Windows CPython 3.12 wheel: `3E73E851C7C15D8DE20C5347B6112B70C8B9B6E707B9DB038E81349B8871BE8E`. Normal isolated installation and `verify_wheel.py` passed. Final live checks cleared the Edge BuyTea homepage and produced a 773-byte Safari Turnstile token; js-protected remained unsuccessful and is not claimed as a pass.
+
+## GitHub Execution Evidence
+
+- Private repository: `https://github.com/hyfcforbpb/cfsolve-auto`.
+- Main CI run `49590794148` at `bb0591a`: Python 3.10–3.13, root and binding Cargo tests, Clippy, and CI Gate all passed.
+- Offline ProfileLab run `49575419324`: offline tests and the promotion/stable rollback gate passed; authorized capture and native acceptance were skipped, and stable was not modified.
+- Release run `49591591369`: 10/12 wheels built successfully (all Ubuntu/Windows plus macOS 3.10/3.12). macOS 3.11/3.13 were cancelled before steps after two queue waits, so verify-wheels did not run. PyPI publish was skipped.
+- The subsequent `macos-15` attempt at `f553dfd` did not start any job steps. GitHub reported: recent account payments failed or the spending limit must be increased. This is an external account blocker, not a passing matrix or a code-test failure.
 
 ## Remaining External Blockers
 
 - Real Chrome/Edge Turnstile and interstitial acceptance are not restored. No universal Cloudflare compatibility or stable solve rate is claimed.
-- GitHub-hosted CI and the three-OS/four-Python wheel matrix must be observed after upload. Local verification alone cannot prove hosted Linux/macOS runtime behavior.
+- The full 12-wheel verification gate remains unexecuted. Resume it only after GitHub billing/spending is fixed; local verification cannot substitute for hosted macOS wheel runtime evidence.
 - Authorized ProfileLab live promotion requires a configured registry, target-specific native acceptance, egress observation, and real artifacts. Unsupported protocols intentionally remain unpromoted.
 
 This audit is a release-readiness record, not a claim that every Cloudflare target or hosted workflow has already passed.

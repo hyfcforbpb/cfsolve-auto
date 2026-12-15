@@ -30,34 +30,36 @@
 
 ### Task 1: Repository and Delivery Inventory
 
-- [ ] Confirm clean worktree, current HEAD, remote/account state, tracked-file hygiene and final verification baseline.
-- [ ] Run secret/artifact scans and inspect packaging/workflow entry points.
+- [x] Confirm clean worktree, current HEAD, remote/account state, tracked-file hygiene and final verification baseline.
+- [x] Run secret/artifact scans and inspect packaging/workflow entry points.
 
 ### Task 2: Independent Multi-Agent Audit
 
-- [ ] Audit native solver/JSD/HTTP security and correctness.
-- [ ] Audit Python runtime/cache/singleflight/bundle/curl behavior.
-- [ ] Audit ProfileLab/ReleaseGate/Actions self-healing and secret boundaries.
-- [ ] Audit build/package/cross-platform workflow reproducibility.
-- [ ] Audit tests, docs and evidence claims for false or misleading readiness.
-- [ ] Return only reproducible Critical/Important findings with file/line references.
+- [x] Audit native solver/JSD/HTTP security and correctness.
+- [x] Audit Python runtime/cache/singleflight/bundle/curl behavior.
+- [x] Audit ProfileLab/ReleaseGate/Actions self-healing and secret boundaries.
+- [x] Audit build/package/cross-platform workflow reproducibility.
+- [x] Audit tests, docs and evidence claims for false or misleading readiness.
+- [x] Return only reproducible Critical/Important findings with file/line references.
 
 ### Task 3: Fix and Reverify
 
-- [ ] Add failing regression tests for every confirmed release-blocking finding.
-- [ ] Implement minimal fixes without expanding scope or changing stored answers.
-- [ ] Run full Rust, Python 3.10/3.12, Actionlint, packaging and CLI rollback verification.
-- [ ] Rebuild a clean wheel and recheck authorized real targets without printing secrets.
+- [x] Add failing regression tests for every confirmed release-blocking finding.
+- [x] Implement minimal fixes without expanding scope or changing stored answers.
+- [x] Run full Rust, Python 3.10/3.12, Actionlint, packaging and CLI rollback verification.
+- [x] Rebuild a clean wheel and recheck authorized real targets without printing secrets.
 
 ### Task 4: GitHub Upload and Online Verification
 
-- [ ] Review the final diff and commit verified source locally.
-- [ ] Use the authenticated GitHub account; if `cfsolve-auto` does not exist, create it as a private repository to avoid unintended public exposure.
-- [ ] Push the verified branch, configure the default branch only if needed, and confirm the remote commit equals local HEAD.
+- [x] Review the final diff and commit verified source locally.
+- [x] Use the authenticated GitHub account; if `cfsolve-auto` does not exist, create it as a private repository to avoid unintended public exposure.
+- [x] Push the verified branch, configure the default branch only if needed, and confirm the remote commit equals local HEAD.
 - [ ] Observe automatically triggered CI; manually run only non-publishing workflows that need no unconfigured secrets or registry variables.
-- [ ] Fix online failures when reproducible and repeat verification.
+- [x] Fix online failures when reproducible and repeat verification.
+
+Status note: main CI and offline ProfileLab passed. Release `49591591369` built 10/12 wheels; the full verify matrix remains blocked after macOS queue cancellations and GitHub's subsequent account-payment/spending-limit error.
 
 ### Task 5: Final Report
 
-- [ ] Report commit, repository URL, verification evidence, and remaining external blockers separately.
-- [ ] Do not mark the overall technical goal complete unless real Chrome/Turnstile/ChallengePage and interstitial acceptance are actually restored.
+- [x] Report commit, repository URL, verification evidence, and remaining external blockers separately.
+- [x] Do not mark the overall technical goal complete unless real Chrome/Turnstile/ChallengePage and interstitial acceptance are actually restored.

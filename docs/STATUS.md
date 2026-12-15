@@ -1,6 +1,6 @@
 # cfsolve-auto Implementation Status
 
-> Last updated: 2026-12-15 (full multi-agent release audit completed; GitHub online execution remains unverified)
+> Last updated: 2026-12-16 (main CI and offline ProfileLab are green; full wheel verification is externally blocked by GitHub billing after 10/12 successful builds)
 
 The complete audit scope, fixes, and remaining blockers are recorded in [RELEASE-AUDIT-2026-12-15.md](RELEASE-AUDIT-2026-12-15.md).
 
@@ -8,8 +8,8 @@ The complete audit scope, fixes, and remaining blockers are recorded in [RELEASE
 
 | Check | Command | Result |
 |-------|---------|--------|
-| Python test suite (3.12) | `.venv\Scripts\python.exe -m pytest -q` | **PASS** — 567 passed, 2 skipped after the full multi-agent release audit |
-| Python test suite (3.10) | `E:\code\cfsolve-auto\.agents\venvs\py310\Scripts\python.exe -m pytest -q` | **PASS** — 567 passed, 2 skipped on real Python 3.10.19 |
+| Python test suite (3.12) | `.venv\Scripts\python.exe -m pytest -q` | **PASS** — 568 passed, 2 skipped after the full multi-agent release audit |
+| Python test suite (3.10) | `E:\code\cfsolve-auto\.agents\venvs\py310\Scripts\python.exe -m pytest -q` | **PASS** — 568 passed, 2 skipped on real Python 3.10.19 |
 | Workflow contracts | `.venv\Scripts\python.exe -m pytest -q tests/test_workflows.py tests/profile_lab/test_workflow.py` | **PASS** — 44 passed, including read-only CI token permissions, matrices, native host architecture, locked/toolchain-pinned builds, tool discovery, interpreter isolation, artifact names, Action SHAs, and dependency gates |
 | actionlint | `actionlint 1.7.12` with ShellCheck and Pyflakes | **PASS** — all four workflows, 0 errors; YAML 1.2 parsing passed and all 20 Action references resolved to their pinned full SHAs |
 | Lockfile | `uv lock --check --offline` | **PASS** — current lockfile includes the optional curl dependency |
@@ -72,11 +72,11 @@ solve or other network operation was invoked.
 | Check | Command | Result | Notes |
 |-------|---------|--------|-------|
 | Native toolchain discovery | `& .\scripts\native-windows.ps1 -Task Check` | **PASS** | From the isolated `local-runtime-foundation` worktree, resolved the main `E:\code\cfsolve-auto\.agents` toolchain; validated signed Microsoft compiler/linker/SDK tools, libclang, NASM, Ninja, CMake, and generated the BOM-free CMake toolchain file. |
-| Rust tests | `& .\scripts\native-windows.ps1 -Task Test -Offline` | **PASS** | Locked all-features tests passed using the optimized test profile: 336 library tests, 4 capture-proxy tests, 3 challenge tests, and 1 doctest; 0 failures. |
+| Rust tests | `& .\scripts\native-windows.ps1 -Task Test -Offline` | **PASS** | Locked all-features tests passed: 381 library tests, 4 capture-proxy tests, 3 challenge tests, and 1 doctest; 0 failures. |
 | Clippy | `& .\scripts\native-windows.ps1 -Task Clippy` | **PASS** | Real runner execution of `cargo clippy --all-targets --all-features --locked -- -D warnings` exited 0 in 0.45s after the shared command-plan refactor. Only the existing btls-sys patch warnings were emitted. |
 | Maturin build | `& .\scripts\native-windows.ps1 -Task Wheel -Offline` | **PASS** | Maturin built `E:\code\cfsolve-auto\.agents\dist\cfsolve_python-0.1.5-cp312-cp312-win_amd64.whl` in 3m 08s with `CARGO_NET_OFFLINE=true` and the locked cache. Maturin included both `cfsolve_auto/**/*` and `cfsolve_auto_native/**/*`; the wheel contains the high-level runtime, native extension, type information, and profile resources. |
 | Unified wheel-only import | New `E:\code\cfsolve-auto\.agents\venvs\native-wheel-only` Python 3.12.1 environment | **PASS** | Only `cfsolve-python==0.1.5` is installed, using the wheel with `--no-deps`. From outside the repository, both packages imported from the venv's `site-packages`; `from cfsolve_auto import AutoSolver` succeeded; `_NATIVE_AVAILABLE=True`; direct Safari-profile construction and `CfsolveNativeBackend()._ensure_browser()` both returned `<class 'builtins.Browser'>`. |
-| Cross-platform wheel builds | GitHub Release matrix (3 OS × 4 Python) | **NOT_RUN** | Only the local Windows CPython 3.12 wheel was built and validated; no GitHub execution or other-platform wheel claim. |
+| Cross-platform wheel builds | GitHub Release matrix (3 OS × 4 Python) | **PARTIAL — EXTERNAL BLOCKER** | Release run `49591591369` built 10/12 wheels successfully: all Ubuntu/Windows plus macOS 3.10/3.12. macOS 3.11/3.13 were cancelled before any step after two 15-minute queue waits, so verify-wheels did not run. A later `macos-15` run was rejected before every step by GitHub's account-payment/spending-limit error. No all-matrix PASS is claimed. |
 
 ### Build Environment Notes
 
@@ -116,19 +116,22 @@ solve or other network operation was invoked.
 - Release wheel verification covers every OS/Python matrix entry with native
   import and built-in Profile load checks. PyPI publication additionally requires
   the protected `production` environment. No publication has been run.
-- **Online limitations:** GitHub Actions, cross-run artifact restoration, the live
-  registry/egress configuration, and the full challenge protocol matrix remain
-  **NOT_RUN**. The workflow is offline-reviewed code, not a claimed online
-  self-healing deployment. Chrome/Edge Turnstile acceptance and interstitial are
-  still unresolved as documented below.
+- **Online limitations:** Main CI and the default offline ProfileLab workflow have
+  passed on GitHub. The full wheel matrix reached 10/12 successful builds, but
+  verify-wheels did not run after two macOS queue cancellations; the next attempt
+  was blocked before all steps by GitHub's account-payment/spending-limit error.
+  The live registry/egress configuration, authorized live capture, cross-run stable
+  promotion, and full challenge protocol matrix remain **NOT_RUN**. This is not a
+  claimed deployed self-healing service. Chrome/Edge Turnstile acceptance and
+  interstitial remain unresolved as documented below.
 
 ## Live / Integration Checks
 
 | Check | Result | Notes |
 |-------|--------|-------|
-| GitHub Actions CI | **NOT_RUN** | Workflows created but not yet triggered on GitHub |
-| GitHub Actions maintenance | **NOT_RUN** | Workflow created but not yet triggered on GitHub |
-| GitHub Actions ProfileLab | **NOT_RUN** | Manual offline/capture workflow added; no GitHub run has occurred |
+| GitHub Actions CI | **PASS at `bb0591a`; LATEST BLOCKED EXTERNALLY** | Run `49590794148` passed Python 3.10–3.13, root/binding Cargo tests, Clippy and CI Gate. The later `f553dfd` run `49602059160` failed before every step because GitHub reported failed account payments/spending limit; it is not a test failure. |
+| GitHub Actions maintenance | **NOT_RUN** | `maintenance.yml` has not been manually executed; no shared-state mutation is claimed. |
+| GitHub Actions ProfileLab | **PASS — OFFLINE ONLY** | Run `49575419324` passed Offline ProfileLab Tests and the promotion/stable rollback gate. Authorized capture and native acceptance were skipped; stable was not modified. |
 | Public Turnstile demo | **PASS** | On 2026-12-13, a clean Python 3.12 wheel-only environment solved `https://demo.turnstile.workers.dev/` with the official always-pass sitekey and Safari profile through `CfsolveNativeBackend`; outcome was `token` and `has_token=true`. The token was not printed. Final wheel SHA256: `B9293B0586809EEAAB4396E8D2C0FB5E35AB830B0532D9AE0E36691124C51CFD`. This proves the official native test flow, not universal Cloudflare compatibility. |
 | Original upstream control | **PASS** | `chris124567/cfsolve` commit `5f60522fc5411c7dcdfb3f614a3005adbd9dab48` independently returned a nonempty token on the same host and official key. Its second POST completed directly, which localized the local failure to stale probe/reference/timing behavior rather than click handling. |
 | Real Edge forced-interaction control | **PASS (browser only)** | Edge 158 completed the official forced-interaction key after a native CDP click, with no Worker source changes or global wrappers. No internal interaction POST plaintext was captured; the dummy token is not treated as a payload reference. |
@@ -149,7 +152,7 @@ solve or other network operation was invoked.
 - [x] Host Maturin builds auto-detect native architecture; Linux alone retains `target: x86_64`.
 - [x] Both Maturin paths use `--locked`, Rust `1.98.0`, and explicit libclang development prerequisites.
 - [x] Existing Action SHAs, aggregate CI gate, and publish dependency gate are preserved.
-- [ ] GitHub Actions execution and release-matrix wheel builds: **NOT_RUN**. Offline workflow contracts and one local Windows CPython 3.12 native wheel have been verified.
+- [ ] GitHub Actions execution and release-matrix wheel verification: **PARTIAL**. Main CI and offline ProfileLab passed; Release `49591591369` built 10/12 wheels, then the next attempt was blocked before steps by account billing. The full 12-wheel verification gate remains unexecuted.
 
 ### Task 1: Repository & Upstream Snapshot
 - [x] Upstream cfsolve-python source imported
@@ -360,15 +363,15 @@ production-correctness wheel hash `9CEC1613B07512965B3B882F44D4A53413AB4E468B625
 belongs to the pre-JSD build and is not interchangeable with this artifact.
 
 Current audit-final wheel SHA256:
-`9D99A1ECC7AB174AF9DC3839CF372B858733E6A1CE20338DF29DA04F4E33E502`.
+`3E73E851C7C15D8DE20C5347B6112B70C8B9B6E707B9DB038E81349B8871BE8E`.
 A clean E:-only CPython 3.12 environment installed this wheel with normal dependency
 resolution outside the source tree. `scripts/verify_wheel.py` passed for the high-level
 package, `cfsolve_auto.bundle`, native extension, Profile resources, source-aware
 Cookie API, `probe_egress`, and absence of browser-driver imports. The final Edge
 homepage solve returned `cleared` with HTTP 200, 17,528 bytes and no challenge
 markers. The final Safari BuyTea Turnstile solve returned a nonempty 773-byte token
-in 6.25 seconds. On the same wheel, `/resources/js-protected` remained unsuccessful:
-the direct Safari attempt returned `RejectedError` and the high-level attempt
+in 6.719 seconds. On the same wheel, `/resources/js-protected` remained unsuccessful:
+the direct Safari attempt returned `UnsupportedError` and the high-level attempt
 returned `NotChallengedError`. Earlier successes are historical evidence, not a
 current stability claim. Stored answers and the reference digest were not changed.
 
