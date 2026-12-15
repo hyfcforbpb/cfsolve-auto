@@ -229,6 +229,7 @@ def test_release_verifies_installed_wheel_outside_source_tree() -> None:
     assert "--no-deps" not in job
     assert "cd \"$RUNNER_TEMP/cfsolve-wheel-verification\"" in job
     assert "python \"$GITHUB_WORKSPACE/scripts/verify_wheel.py\"" in job
+    assert 'os: ["ubuntu-latest", "windows-latest", "macos-15"]' in job
     script = (REPO_ROOT / "scripts" / "verify_wheel.py").read_text(encoding="utf-8")
     assert '"cfsolve_auto.bundle"' in script
     assert '"cfsolve_auto_native._native"' in script
@@ -256,7 +257,7 @@ def test_release_builds_every_os_and_python_with_unique_artifacts() -> None:
     job = _job_text(workflow, "build-wheels")
     assert "runs-on: ${{ matrix.os }}" in job
     assert re.search(
-        r'(?m)^        os: \["ubuntu-latest", "windows-latest", "macos-latest"\]$', job
+        r'(?m)^        os: \["ubuntu-latest", "windows-latest", "macos-15"\]$', job
     )
     assert re.search(
         r'(?m)^        python-version: \["3\.10", "3\.11", "3\.12", "3\.13"\]$', job
@@ -338,7 +339,7 @@ def test_release_linux_prerequisites_stay_inside_container() -> None:
     ("os_name", "expected_commands"),
     [
         ("windows-latest", ("choco install llvm", "choco install cmake")),
-        ("macos-latest", ("brew install llvm", "brew install cmake")),
+        ("macos-15", ("brew install llvm", "brew install cmake")),
     ],
 )
 def test_release_host_prerequisites_set_libclang(
