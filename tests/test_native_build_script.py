@@ -8,6 +8,7 @@ the provisioned toolchain is exercised separately by the real Check task.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -30,6 +31,7 @@ def invoke(expression: str, *args: object) -> subprocess.CompletedProcess[str]:
     command = (
         f". '{SCRIPT.as_posix()}' -Task Check -DefineOnly; "
         f"$nativeTestArgs = ConvertFrom-Json '{encoded_args}'; "
+        "if ($nativeTestArgs -isnot [array]) { $nativeTestArgs = @($nativeTestArgs) }; "
         f"{expression}"
     )
     return subprocess.run(
@@ -39,6 +41,14 @@ def invoke(expression: str, *args: object) -> subprocess.CompletedProcess[str]:
         capture_output=True,
         check=False,
     )
+
+
+def test_pyo3_binding_tests_link_libpython_while_maturin_sets_extension_mode() -> None:
+    """Cargo tests must not inherit extension-module's undefined Python symbols."""
+    manifest = (REPO_ROOT / "bindings" / "python" / "Cargo.toml").read_text(encoding="utf-8")
+    assert 'crate-type = ["cdylib", "rlib"]' in manifest
+    assert 'pyo3 = { version = "0.30.1" }' in manifest
+    assert 'features = ["extension-module"]' not in manifest
 
 
 def make_toolchain(root: Path) -> dict[str, Path]:
@@ -82,6 +92,7 @@ def test_storage_defaults_stay_under_toolchain_root(tmp_path: Path) -> None:
     """Inherited user storage must not redirect native build writes to C:."""
     root = tmp_path / "toolchain"
     root.mkdir()
+    cargo_name = "cargo.exe" if os.name == "nt" else "cargo"
     expression = (
         "$env:CARGO_HOME = 'C:\\Users\\old\\.cargo'; "
         "$env:RUSTUP_HOME = 'C:\\Users\\old\\.rustup'; "
@@ -94,11 +105,14 @@ def test_storage_defaults_stay_under_toolchain_root(tmp_path: Path) -> None:
         "CARGO_HOME = $env:CARGO_HOME; RUSTUP_HOME = $env:RUSTUP_HOME; "
         "UV_CACHE_DIR = $env:UV_CACHE_DIR; ZIG_GLOBAL_CACHE_DIR = $env:ZIG_GLOBAL_CACHE_DIR; "
         "TEMP = $env:TEMP; TMP = $env:TMP; CargoBin = (Get-Command cargo).Source; "
-        "FirstPath = ($env:PATH -split ';')[0] }; "
+        "FirstPath = ($env:PATH -split [IO.Path]::PathSeparator)[0] }; "
         "$storage | ConvertTo-Json -Compress"
     )
     (root / "cargo-home/bin").mkdir(parents=True)
-    (root / "cargo-home/bin/cargo.exe").write_bytes(b"fixture")
+    cargo = root / "cargo-home/bin" / cargo_name
+    cargo.write_bytes(b"fixture")
+    if os.name != "nt":
+        cargo.chmod(0o755)
 
     result = invoke(expression, root)
 
@@ -111,11 +125,11 @@ def test_storage_defaults_stay_under_toolchain_root(tmp_path: Path) -> None:
         "ZIG_GLOBAL_CACHE_DIR": root / "zig-cache",
         "TEMP": root / "temp",
         "TMP": root / "temp",
-        "CargoBin": root / "cargo-home/bin/cargo.exe",
+        "CargoBin": cargo,
         "FirstPath": root / "cargo-home/bin",
     }
     assert storage == {key: str(value) for key, value in expected.items()}
-    assert all(path.is_dir() for path in expected.values() if path.suffix != ".exe")
+    assert all(path.is_dir() for key, path in expected.items() if key != "CargoBin")
     assert "C:\\Users" not in result.stdout
     assert str(Path.home()) not in result.stdout
 
