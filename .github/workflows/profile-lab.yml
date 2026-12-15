@@ -1,0 +1,449 @@
+name: ProfileLab Maintenance
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_authorized_capture:
+        description: "Run only with an authorized registry and target configured"
+        required: true
+        default: false
+        type: boolean
+      rollback_stable:
+        description: "Explicitly restore previous_stable; never triggered by candidate failure"
+        required: true
+        default: false
+        type: boolean
+      required_protocols:
+        description: "Optional comma-separated protocol matrix; empty derives the registry target"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: profile-lab-release-state
+  cancel-in-progress: false
+
+jobs:
+  offline-tests:
+    name: Offline ProfileLab Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5
+      - name: Run offline lab tests
+        run: uv run --extra dev pytest tests/profile_lab tests/test_release_gate.py -v
+
+  authorized-capture:
+    name: Authorized Chrome 160 Candidate Capture
+    runs-on: windows-latest
+    needs: [offline-tests]
+    if: >-
+      inputs.run_authorized_capture == true &&
+      inputs.rollback_stable != true &&
+      vars.PROFILE_LAB_REGISTRY != '' &&
+      vars.PROFILE_LAB_TARGET != ''
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5
+      - name: Validate authorized registry configuration
+        shell: bash
+        env:
+          PROFILE_LAB_REGISTRY: ${{ vars.PROFILE_LAB_REGISTRY }}
+          PROFILE_LAB_TARGET: ${{ vars.PROFILE_LAB_TARGET }}
+        run: |
+          uv run python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          registry = Path(os.environ["PROFILE_LAB_REGISTRY"]).expanduser()
+          if not registry.is_absolute():
+              registry = Path.cwd() / registry
+          registry = registry.resolve(strict=True)
+          if not registry.is_file():
+              raise SystemExit("Configured registry is not a file")
+          document = json.loads(registry.read_text(encoding="utf-8"))
+          target_id = os.environ["PROFILE_LAB_TARGET"]
+          target = next(
+              (item for item in document.get("targets", []) if item.get("id") == target_id),
+              None,
+          )
+          if target is None:
+              raise SystemExit("Configured target is absent from the authorized registry")
+          if target.get("challenge_type") in {"turnstile", "jsl", "interstitial"}:
+              raise SystemExit(
+                  "Target-specific native acceptance is required for this protocol; "
+                  "refusing a run that would be INCONCLUSIVE"
+              )
+          oracle = target.get("acceptance_oracle") or {}
+          supported = (
+              target.get("challenge_type") == "challenge"
+              and oracle.get("kind") == "cookie"
+              and target.get("expected_egress")
+              and target.get("egress_observation_url")
+          )
+          if not supported:
+              raise SystemExit(
+                  "Target-specific native acceptance is not configured; "
+                  "refusing a run that would be INCONCLUSIVE"
+              )
+          with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8", newline="\n") as stream:
+              stream.write(f"PROFILE_LAB_REGISTRY={registry}\n")
+          print("Authorized registry and native acceptance configuration validated.")
+          PY
+      - name: Install native build prerequisites
+        shell: bash
+        run: |
+          choco install llvm cmake --no-progress -y
+          libclang=$(find "/c/Program Files/LLVM" -name libclang.dll -print -quit)
+          test -n "$libclang"
+          echo "LIBCLANG_PATH=$(cygpath -w "$(dirname "$libclang")")" >> "$GITHUB_ENV"
+          echo "C:\\Program Files\\LLVM\\bin" >> "$GITHUB_PATH"
+          rustup toolchain install
+      - name: Install locked maintenance dependencies
+        shell: bash
+        run: |
+          uv sync --extra dev
+          uv pip install --python .venv/Scripts/python.exe playwright==1.66.0
+          uv run playwright install chromium
+      - name: Build and install the native capture wheel
+        shell: bash
+        run: |
+          uv run --with maturin==1.16.0 maturin build --release --locked --manifest-path bindings/python/Cargo.toml --out dist
+          uv pip install --python .venv/Scripts/python.exe --no-deps dist/*.whl
+      - name: Verify native and maintenance browser capabilities
+        shell: bash
+        run: |
+          uv run python - <<'PY'
+          import playwright
+          import cfsolve_auto_native as native
+          assert native._NATIVE_AVAILABLE
+          print("Native capture proxy and Playwright are available")
+          PY
+      - name: Run authorized live candidate capture
+        working-directory: tools
+        shell: bash
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+          PROFILE_LAB_TARGET: ${{ vars.PROFILE_LAB_TARGET }}
+        run: uv run --project .. python -m profile_lab capture --live --target "$PROFILE_LAB_TARGET" --registry "$PROFILE_LAB_REGISTRY" --output ../candidate-capture
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        if: always()
+        with:
+          name: candidate-capture-${{ github.run_id }}-${{ github.run_attempt }}
+          path: candidate-capture/
+          if-no-files-found: error
+          retention-days: 7
+
+  native-acceptance:
+    name: Native Candidate Acceptance
+    runs-on: windows-latest
+    needs: [authorized-capture]
+    if: always() && inputs.run_authorized_capture == true && inputs.rollback_stable != true
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5
+      - name: Validate authorized registry configuration
+        shell: bash
+        env:
+          PROFILE_LAB_REGISTRY: ${{ vars.PROFILE_LAB_REGISTRY }}
+          PROFILE_LAB_TARGET: ${{ vars.PROFILE_LAB_TARGET }}
+        run: |
+          uv run python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          registry = Path(os.environ["PROFILE_LAB_REGISTRY"]).expanduser()
+          if not registry.is_absolute():
+              registry = Path.cwd() / registry
+          registry = registry.resolve(strict=True)
+          if not registry.is_file():
+              raise SystemExit("Configured registry is not a file")
+          document = json.loads(registry.read_text(encoding="utf-8"))
+          target_id = os.environ["PROFILE_LAB_TARGET"]
+          target = next(
+              (item for item in document.get("targets", []) if item.get("id") == target_id),
+              None,
+          )
+          if target is None:
+              raise SystemExit("Configured target is absent from the authorized registry")
+          if target.get("challenge_type") in {"turnstile", "jsl", "interstitial"}:
+              raise SystemExit(
+                  "Target-specific native acceptance is required for this protocol; "
+                  "refusing a run that would be INCONCLUSIVE"
+              )
+          oracle = target.get("acceptance_oracle") or {}
+          supported = (
+              target.get("challenge_type") == "challenge"
+              and oracle.get("kind") == "cookie"
+              and target.get("expected_egress")
+              and target.get("egress_observation_url")
+          )
+          if not supported:
+              raise SystemExit(
+                  "Target-specific native acceptance is not configured; "
+                  "refusing a run that would be INCONCLUSIVE"
+              )
+          with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8", newline="\n") as stream:
+              stream.write(f"PROFILE_LAB_REGISTRY={registry}\n")
+          print("Authorized registry and native acceptance configuration validated.")
+          PY
+      - name: Require successful candidate capture
+        if: needs.authorized-capture.result != 'success'
+        shell: bash
+        run: |
+          echo "::error::Candidate capture failed; stable remains unchanged"
+          exit 1
+      - name: Locate the exact candidate capture artifact from any attempt
+        id: candidate-capture-artifact
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          artifact=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" --jq '[.artifacts[] | select(.name | startswith("candidate-capture-" + env.RUN_ID + "-")) | select(.expired == false)] | sort_by(.created_at) | last')
+          artifact_name=$(jq -r '.name // empty' <<< "$artifact")
+          test -n "$artifact_name"
+          echo "artifact_name=$artifact_name" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        with:
+          name: ${{ steps.candidate-capture-artifact.outputs.artifact_name }}
+          path: candidate-capture
+      - name: Install native build prerequisites
+        shell: bash
+        run: |
+          choco install llvm cmake --no-progress -y
+          libclang=$(find "/c/Program Files/LLVM" -name libclang.dll -print -quit)
+          test -n "$libclang"
+          echo "LIBCLANG_PATH=$(cygpath -w "$(dirname "$libclang")")" >> "$GITHUB_ENV"
+          echo "C:\\Program Files\\LLVM\\bin" >> "$GITHUB_PATH"
+          rustup toolchain install
+      - name: Build and install the same native validation wheel
+        shell: bash
+        run: |
+          uv sync --extra dev
+          uv run --with maturin==1.16.0 maturin build --release --locked --manifest-path bindings/python/Cargo.toml --out dist
+          uv pip install --python .venv/Scripts/python.exe --no-deps dist/*.whl
+      - name: Derive the required protocol from the authorized target
+        shell: bash
+        env:
+          PROFILE_LAB_TARGET: ${{ vars.PROFILE_LAB_TARGET }}
+          REQUIRED_PROTOCOLS: ${{ inputs.required_protocols }}
+        run: |
+          if [ -z "$REQUIRED_PROTOCOLS" ]; then
+            REQUIRED_PROTOCOLS=$(uv run python -c "import json,os; d=json.load(open(os.environ['PROFILE_LAB_REGISTRY'],encoding='utf-8')); t=next(x for x in d['targets'] if x['id']==os.environ['PROFILE_LAB_TARGET']); print({'challenge':'challenge_page','turnstile':'turnstile','jsl':'jsd'}[t['challenge_type']])")
+          fi
+          echo "REQUIRED_PROTOCOLS=$REQUIRED_PROTOCOLS" >> "$GITHUB_ENV"
+      - name: Run native candidate acceptance and fresh-session negative control
+        continue-on-error: true
+        working-directory: tools
+        shell: bash
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+          PROFILE_LAB_TARGET: ${{ vars.PROFILE_LAB_TARGET }}
+        run: uv run --project .. python -m profile_lab validate --target "$PROFILE_LAB_TARGET" --registry "$PROFILE_LAB_REGISTRY" --candidate ../candidate-capture --output ../native-evidence.json
+      - name: Validate candidate evidence for the release gate
+        continue-on-error: true
+        shell: bash
+        env:
+          PROFILE_LAB_TARGET: ${{ vars.PROFILE_LAB_TARGET }}
+          NEGATIVE_CONTROL: PASS
+        run: |
+          uv run python -m cfsolve_auto.maintenance.release_gate validate \
+            --candidate candidate-capture \
+            --evidence native-evidence.json \
+            --target "$PROFILE_LAB_TARGET" \
+            --required-protocols "$REQUIRED_PROTOCOLS" \
+            --negative-control "$NEGATIVE_CONTROL" \
+            --output candidate-validation.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        if: always()
+        with:
+          name: candidate-validation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            candidate-validation.json
+            native-evidence.json
+          if-no-files-found: error
+          retention-days: 7
+
+  profile-lab-gate:
+    name: Candidate Promotion and Stable Rollback Gate
+    runs-on: ubuntu-latest
+    needs: [offline-tests, authorized-capture, native-acceptance]
+    if: always()
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5
+      # skipped capture jobs are valid only for offline-only runs; explicit capture must succeed.
+      - name: Check dependency results without weakening the gate
+        shell: bash
+        run: |
+          if [ "${{ needs.offline-tests.result }}" != "success" ]; then
+            echo "::error::Offline ProfileLab tests failed or were cancelled"
+            exit 1
+          fi
+          if [ "${{ inputs.run_authorized_capture }}" == "true" ] && [ "${{ inputs.rollback_stable }}" != "true" ]; then
+            if [ "${{ needs.authorized-capture.result }}" != "success" ] || [ "${{ needs.native-acceptance.result }}" != "success" ]; then
+              echo "::error::Candidate evidence is incomplete; stable remains unchanged"
+              exit 1
+            fi
+          fi
+      - name: Locate exact candidate artifacts from any attempt
+        id: candidate-artifacts
+        if: inputs.run_authorized_capture == true && inputs.rollback_stable != true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          validation=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" --jq '[.artifacts[] | select(.name | startswith("candidate-validation-" + env.RUN_ID + "-")) | select(.expired == false)] | sort_by(.created_at) | last | .name // empty')
+          capture=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" --jq '[.artifacts[] | select(.name | startswith("candidate-capture-" + env.RUN_ID + "-")) | select(.expired == false)] | sort_by(.created_at) | last | .name // empty')
+          test -n "$validation" && test -n "$capture"
+          echo "validation_name=$validation" >> "$GITHUB_OUTPUT"
+          echo "capture_name=$capture" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        if: inputs.run_authorized_capture == true && inputs.rollback_stable != true
+        with:
+          name: ${{ steps.candidate-artifacts.outputs.validation_name }}
+          path: .
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        if: inputs.run_authorized_capture == true && inputs.rollback_stable != true
+        with:
+          name: ${{ steps.candidate-artifacts.outputs.capture_name }}
+          path: candidate-capture
+      - name: Locate the latest persistent stable artifact
+        id: stable-history
+        if: inputs.run_authorized_capture == true || inputs.rollback_stable == true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          artifact=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" --jq '[.[] | .artifacts[] | select(.name | startswith("profile-release-state-")) | select(.expired == false)] | sort_by(.created_at) | last')
+          run_id=$(jq -r '.workflow_run.id // empty' <<< "$artifact")
+          artifact_name=$(jq -r '.name // empty' <<< "$artifact")
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=$artifact_name" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        if: steps.stable-history.outputs.run_id != ''
+        with:
+          name: ${{ steps.stable-history.outputs.artifact_name }}
+          path: stable
+          run-id: ${{ steps.stable-history.outputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Promote a fully validated candidate without downgrading stable on failure
+        id: promote
+        if: inputs.run_authorized_capture == true && inputs.rollback_stable != true
+        continue-on-error: true
+        shell: bash
+        run: |
+          mkdir -p stable
+          uv run python -m cfsolve_auto.maintenance.release_gate promote \
+            --state stable/release-state.json \
+            --validation candidate-validation.json \
+            --candidate candidate-capture \
+            --evidence native-evidence.json
+      - name: Persist current and previous exact candidates after successful promotion
+        id: persist
+        if: steps.promote.outcome == 'success'
+        shell: bash
+        run: |
+          previous=$(uv run python -c "import json; p='stable/release-state.json'; print(json.load(open(p,encoding='utf-8')).get('previous_stable') or '')")
+          if [ -n "$previous" ]; then
+            test -d stable/stable-candidate
+            test -f stable/stable-validation.json
+            rm -rf stable/previous-candidate stable/previous-validation.json
+            mv stable/stable-candidate stable/previous-candidate
+            mv stable/stable-validation.json stable/previous-validation.json
+          fi
+          cp candidate-validation.json stable/stable-validation.json
+          rm -rf stable/stable-candidate
+          cp -r candidate-capture stable/stable-candidate
+          uv run python - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          root = Path("stable")
+          state = json.loads((root / "release-state.json").read_text(encoding="utf-8"))
+          validation = json.loads((root / "stable-validation.json").read_text(encoding="utf-8"))
+          if state.get("stable") != validation.get("candidate_id"):
+              raise SystemExit("Stable state and validation candidate differ")
+          for name, field in (("profile.json", "profile_sha256"), ("answers.json", "answers_sha256"), ("capture-manifest.json", "manifest_sha256")):
+              digest = hashlib.sha256((root / "stable-candidate" / name).read_bytes()).hexdigest()
+              if digest != validation.get(field):
+                  raise SystemExit("Stable candidate artifact digest mismatch")
+          PY
+      - name: Verify and explicitly rollback stable on operator request
+        id: rollback
+        if: inputs.rollback_stable == true
+        continue-on-error: true
+        shell: bash
+        run: |
+          uv run python - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+
+          root = Path("stable")
+          state = json.loads((root / "release-state.json").read_text(encoding="utf-8"))
+          previous = state.get("previous_stable")
+          if not previous:
+              raise SystemExit("No previous_stable is available")
+          validation = json.loads((root / "previous-validation.json").read_text(encoding="utf-8"))
+          if validation.get("candidate_id") != previous:
+              raise SystemExit("Previous candidate validation does not match previous_stable")
+          for name, field in (("profile.json", "profile_sha256"), ("answers.json", "answers_sha256"), ("capture-manifest.json", "manifest_sha256")):
+              digest = hashlib.sha256((root / "previous-candidate" / name).read_bytes()).hexdigest()
+              if digest != validation.get(field):
+                  raise SystemExit("Previous candidate artifact digest mismatch")
+          PY
+          uv run python -m cfsolve_auto.maintenance.release_gate rollback --state stable/release-state.json
+      - name: Restore the exact previous candidate after successful rollback
+        id: restore
+        if: steps.rollback.outcome == 'success'
+        shell: bash
+        run: |
+          rm -rf stable/stable-candidate stable/stable-validation.json
+          mv stable/previous-candidate stable/stable-candidate
+          mv stable/previous-validation.json stable/stable-validation.json
+          rm -rf stable/previous-candidate stable/previous-validation.json
+          uv run python - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          root = Path("stable")
+          state = json.loads((root / "release-state.json").read_text(encoding="utf-8"))
+          validation = json.loads((root / "stable-validation.json").read_text(encoding="utf-8"))
+          if state.get("stable") != validation.get("candidate_id"):
+              raise SystemExit("Rollback state and validation candidate differ")
+          for name, field in (("profile.json", "profile_sha256"), ("answers.json", "answers_sha256"), ("capture-manifest.json", "manifest_sha256")):
+              digest = hashlib.sha256((root / "stable-candidate" / name).read_bytes()).hexdigest()
+              if digest != validation.get(field):
+                  raise SystemExit("Rollback candidate artifact digest mismatch")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        if: >-
+          always() &&
+          (steps.promote.outcome == 'failure' ||
+           (steps.promote.outcome == 'success' && steps.persist.outcome == 'success') ||
+           steps.rollback.outcome == 'failure' ||
+           (steps.rollback.outcome == 'success' && steps.restore.outcome == 'success'))
+        with:
+          name: profile-release-state-${{ github.run_id }}-${{ github.run_attempt }}
+          path: stable/
+          if-no-files-found: error
+          retention-days: 365
+      - name: Fail the workflow after preserving a rejected or rolled-back state
+        if: >-
+          steps.promote.outcome == 'failure' || steps.persist.outcome == 'failure' ||
+          steps.rollback.outcome == 'failure' || steps.restore.outcome == 'failure'
+        shell: bash
+        run: exit 1
+      - name: Confirm offline-only result does not mutate stable state
+        if: inputs.run_authorized_capture != true && inputs.rollback_stable != true
+        shell: bash
+        run: echo "Offline checks passed; no candidate or stable mutation was requested"

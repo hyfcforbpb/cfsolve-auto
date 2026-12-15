@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cfsolve-auto"
+version = "0.1.0"
+description = "Lightweight native Cloudflare solving with a GitHub-maintained learning, verification, and release pipeline."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+dependencies = [
+    "cryptography",
+]
+
+[project.optional-dependencies]
+curl = [
+    "curl_cffi>=0.17,<0.18",
+]
+dev = [
+    "pytest",
+    "pytest-asyncio",
+    "jsonschema",
+    "tomli>=2.0; python_version < '3.11'",
+]
+
+[tool.setuptools]
+package-dir = { "" = "python" }
+
+[tool.setuptools.packages.find]
+where = ["python"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "no_fake_curl: use the installed curl_cffi against a loopback-only server",
+]
+
+[tool.uv]
+package = true

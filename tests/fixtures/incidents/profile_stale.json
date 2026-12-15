@@ -1,0 +1,12 @@
+{
+  "target_host": "example.com",
+  "kind": "clearance_failure",
+  "base_sha": "ef615cf63f3729f1734c2b6bcdc2917297f8180c",
+  "evidence": {
+    "signals": ["profile_stale"],
+    "profile_stale": true,
+    "profile_content_hash": "deadbeef",
+    "user_agent": "fixture-agent/1.0",
+    "raw_payload": "cookie: cf_clearance=SECRETVALUE; token=abc123; proxy_secret=hunter2"
+  }
+}

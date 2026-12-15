@@ -1,0 +1,32 @@
+cfsolve-auto
+============
+
+This repository vendors the upstream cfsolve-python native source snapshot and
+its third-party dependencies. The original copyright notices and license texts
+are preserved in their respective files and are NOT removed by this import.
+
+Upstream source
+---------------
+cfsolve-python — https://github.com/iqbalmh18/cfsolve-python
+Recorded commit: see upstream.lock
+License: MIT — Copyright (c) 2026 Christopher Tarry (see ./LICENSE)
+
+Vendored third-party components
+-------------------------------
+The following components are vendored under vendor/ and retain their own
+license texts and copyright notices:
+
+* vendor/wreq        — Apache License 2.0 (see vendor/wreq/LICENSE)
+* vendor/http2       — MIT License, Copyright (c) 2017 h2 authors
+                       (see vendor/http2/LICENSE)
+* vendor/btls-sys    — MIT License, Copyright (c) 2014 Alex Crichton,
+                       Copyright (c) 2020 Ivan Nikulin <ifaaan@gmail.com>,
+                       Copyright (c) 2025 0x676e67 <gngppz@gmail.com>
+                       (see vendor/btls-sys/LICENSE-MIT)
+* vendor/btls-sys/deps/boringssl — see vendor/btls-sys/deps/boringssl/LICENSE
+                       for the BoringSSL licensing terms (OpenSSL/SSLeay and
+                       Google contributions).
+
+Each vendored component's full license text remains in its own directory.
+This NOTICE is an aggregation pointer only and does not replace or alter any
+upstream copyright or license.

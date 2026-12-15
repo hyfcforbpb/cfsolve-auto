@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "targets": [
+    {
+      "id": "example-turnstile",
+      "url": "https://example.com/protected",
+      "challenge_type": "turnstile",
+      "authorization": {
+        "owner": "security-team@example.com",
+        "ticket": "SEC-1234",
+        "expires_at": "2099-01-01T00:00:00Z"
+      },
+      "acceptance_oracle": {
+        "kind": "cookie",
+        "name": "cf_clearance",
+        "secret": true
+      },
+      "expected_egress": "203.0.113.10"
+    }
+  ]
+}

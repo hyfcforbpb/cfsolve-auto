@@ -1,0 +1,18 @@
+# Upstream source snapshot lock for cfsolve-auto.
+#
+# This file records the exact upstream cfsolve-python source that was imported
+# into this repository root (excluding .git and the upstream README.md, so the
+# cfsolve-auto design README is preserved).
+#
+# source : upstream repository URL.
+# commit : exact 40-character commit that was cloned and imported.
+# sha256 : deterministic SHA256 over the imported upstream source tree.
+#          Computed by sorting every file (excluding .git and the root
+#          README.md) by POSIX relative path and feeding
+#          '<relpath>\0<sha256-of-contents>\0' into a running SHA256.
+# files  : number of upstream files included in the tree hash.
+
+source = "https://github.com/iqbalmh18/cfsolve-python"
+commit = "9a1ecd2b8ccb977e12886f1dcb16af8b40cd3af6"
+sha256 = "593ffb2501a96f4116e6b0b070d4ad42b1c518da494bf5f55dc36114853fccda"
+files = 1875

@@ -1,0 +1,38 @@
+# --- Upstream cfsolve-python ignores ---
+/target
+.env
+*.log
+# capture-proxy's default CA (with its private key) and capture directories.
+/proxy-ca/
+/captures/
+*.sh
+
+# --- cfsolve-auto Python scaffold ignores ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+**/*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+
+# Test / tooling caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+
+# Node / web artifacts (if any)
+node_modules/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Superpowers scratch workspace (ledger, review packages)
+.superpowers/

@@ -1,0 +1,45 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "cfsolve-python"
+version = "0.1.5"
+description = "Python bindings for cfsolve-python, solving Cloudflare Turnstile and challenge pages natively via a Rust execution engine."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "License :: OSI Approved :: MIT License",
+]
+dependencies = ["cryptography"]
+
+[project.optional-dependencies]
+curl = [
+    "curl_cffi>=0.17,<0.18",
+]
+
+[project.urls]
+Homepage = "https://github.com/hyfcforbpb/cfsolve-auto"
+Repository = "https://github.com/hyfcforbpb/cfsolve-auto"
+Issues = "https://github.com/hyfcforbpb/cfsolve-auto/issues"
+
+[tool.maturin]
+bindings = "pyo3"
+module-name = "cfsolve_auto_native._native"
+python-source = "../../python"
+include = [
+    { path = "cfsolve_auto/**/*", format = "wheel" },
+    { path = "cfsolve_auto_native/**/*", format = "wheel" },
+]
+exclude = ["**/__pycache__/**/*"]
+strip = true
+profile = "release"

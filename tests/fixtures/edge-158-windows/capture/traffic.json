@@ -1,0 +1,105 @@
+{
+  "connections": [
+    {
+      "host": "challenge.fixture.test",
+      "port": 443,
+      "clientHello": "16030100600100005c0303000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f000002130101000031000d001a00180a0a09040905090604030804040105030805050108060601ca34000600040346495844cd00050003026832",
+      "alpn": "h2",
+      "h2Opening": "505249202a20485454502f322e300d0a0d0a534d0d0a0d0a00001804000000000000010001000000020000000000040060000000060004000000000408000000000000ef0001000006012500000001000000000f82"
+    }
+  ],
+  "requests": [
+    {
+      "connection": 0,
+      "method": "GET",
+      "url": "https://challenge.fixture.test/fixture/page",
+      "version": "HTTP/2.0",
+      "headers": [
+        [
+          "sec-ch-ua-platform",
+          "\"Windows\""
+        ],
+        [
+          "user-agent",
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"
+        ],
+        [
+          "sec-fetch-site",
+          "none"
+        ],
+        [
+          "sec-fetch-mode",
+          "navigate"
+        ],
+        [
+          "sec-fetch-dest",
+          "document"
+        ],
+        [
+          "priority",
+          "u=0, i"
+        ]
+      ],
+      "receivedMs": 1700000000000,
+      "answeredMs": 1700000000100
+    },
+    {
+      "connection": 0,
+      "method": "POST",
+      "url": "https://challenge.fixture.test/cdn-cgi/challenge-platform/h/b/fo/fixture-build/fixture-ray",
+      "version": "HTTP/2.0",
+      "headers": [
+        [
+          "content-length",
+          "16"
+        ],
+        [
+          "sec-ch-ua-platform",
+          "\"Windows\""
+        ],
+        [
+          "user-agent",
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"
+        ],
+        [
+          "content-type",
+          "text/plain;charset=UTF-8"
+        ],
+        [
+          "cf-chl",
+          "FIXTURE_CF_CHL"
+        ],
+        [
+          "cookie",
+          "fixture_session=FIXTURE_COOKIE"
+        ],
+        [
+          "origin",
+          "https://challenge.fixture.test"
+        ],
+        [
+          "sec-fetch-site",
+          "same-origin"
+        ],
+        [
+          "sec-fetch-mode",
+          "cors"
+        ],
+        [
+          "sec-fetch-dest",
+          "empty"
+        ],
+        [
+          "referer",
+          "https://challenge.fixture.test/fixture/page"
+        ],
+        [
+          "priority",
+          "u=1, i"
+        ]
+      ],
+      "receivedMs": 1700000000200,
+      "answeredMs": 1700000000300
+    }
+  ]
+}

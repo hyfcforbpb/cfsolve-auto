@@ -1,0 +1,13 @@
+[project]
+name = "profile-lab-maintenance"
+version = "0.1.0"
+description = "Offline-testable, authorized maintenance capture tools; not a production dependency."
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+browser = ["playwright"]
+test = ["pytest", "pytest-asyncio", "jsonschema", "cryptography"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
