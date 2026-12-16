@@ -138,11 +138,19 @@ def compose_candidate_profile(
     require_clean_donor(turnstile_answers)
     require_clean_donor(challenge_answers)
     require_clean_frame(clean_frame)
-    if (
-        turnstile_profile.get("engine") != challenge_profile.get("engine")
-        or transport_identity(turnstile_profile) != transport_identity(challenge_profile)
-    ):
-        raise NormalChromeError("Capture donors have mismatched engine or transport")
+    turnstile_identity = transport_identity(turnstile_profile)
+    challenge_identity = transport_identity(challenge_profile)
+    differences = [
+        key
+        for key in ("profile", "platform", "headers")
+        if turnstile_identity.get(key) != challenge_identity.get(key)
+    ]
+    if turnstile_profile.get("engine") != challenge_profile.get("engine"):
+        differences.insert(0, "engine")
+    if differences:
+        raise NormalChromeError(
+            "Capture donors have mismatched engine or transport: " + ", ".join(differences)
+        )
     profile = copy.deepcopy(dict(turnstile_profile))
     profile["answers"] = "turnstile-answers.json"
     profile["challenge_page_answers"] = "challenge-page-answers.json"
