@@ -77,6 +77,8 @@ impl Codec {
         })
     }
 
+    /// Legacy base64 oracle used by tests to verify the shared formats path.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn encode(&self, payload: &JsObject, seed: [u8; SEED_LENGTH]) -> String {
         self.envelope(payload, seed).encode(&self.alphabet)
