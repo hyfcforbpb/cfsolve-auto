@@ -253,7 +253,7 @@ async def capture_clean_frame(
     chrome_path: str | None,
     raw_dir: Path,
     *,
-    debug_port: int = 0,
+    debug_port: int = 9445,
 ) -> dict[str, Any]:
     """Attach over CDP to headed normal Chrome and run the existing collector."""
     from playwright.async_api import async_playwright

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -145,6 +146,11 @@ def test_debug_arguments_only_add_loopback_cdp_to_normal_chrome() -> None:
     source = Path(normal_chrome.__file__).read_text(encoding="utf-8")
     assert "connect_over_cdp" in source
     assert ".launch(" not in source
+
+
+def test_clean_frame_uses_the_fixed_debug_port_from_the_verified_normal_chrome_path() -> None:
+    signature = inspect.signature(normal_chrome.capture_clean_frame)
+    assert signature.parameters["debug_port"].default == 9445
 
 
 @pytest.mark.parametrize(
