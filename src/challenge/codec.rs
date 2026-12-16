@@ -82,9 +82,21 @@ impl Codec {
         self.envelope(payload, seed).encode(&self.alphabet)
     }
 
-    /// Builds and encrypts one frame, then wraps its seed once for either wire representation.
+    /// Builds and encrypts one frame and wraps its seed once for both wire representations.
     #[must_use]
-    pub(crate) fn envelope(&self, payload: &JsObject, mut seed: [u8; SEED_LENGTH]) -> Envelope {
+    pub(crate) fn formats(
+        &self,
+        payload: &JsObject,
+        seed: [u8; SEED_LENGTH],
+    ) -> (String, Vec<u8>) {
+        let envelope = self.envelope(payload, seed);
+        (
+            envelope.encode(&self.alphabet),
+            envelope.encode_wire(WireFormat::Raw, &self.alphabet),
+        )
+    }
+
+    fn envelope(&self, payload: &JsObject, mut seed: [u8; SEED_LENGTH]) -> Envelope {
         let mut frame = frame(payload);
         let padded = frame.len().next_multiple_of(BLOCK_LENGTH);
         let padding = (padded - frame.len()) as u8;

@@ -595,6 +595,8 @@ impl WidgetSession<'_> {
 
 #[cfg(test)]
 mod tests {
+    use crate::http::BrowserClient;
+
     #[test]
     fn outcome_token_debug_shows_only_length() {
         let token = "turnstile-token-secret";

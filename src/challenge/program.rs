@@ -18,7 +18,7 @@ use oxc::semantic::{ScopeFlags, SymbolId};
 use serde::Serialize;
 use url::Url;
 
-use crate::challenge::codec::{Codec, KEY_LENGTH, SEED_LENGTH, WireFormat};
+use crate::challenge::codec::{Codec, KEY_LENGTH, SEED_LENGTH};
 use crate::challenge::expression;
 use crate::challenge::installed::{self, Installed};
 use crate::challenge::merge::Mapping;
@@ -657,11 +657,8 @@ pub struct SessionEncoder {
 impl SessionEncoder {
     #[must_use]
     pub fn encode(&self, payload: &Payload) -> EncodedBody {
-        let envelope = self.codec.envelope(payload, self.seed);
-        EncodedBody {
-            text: envelope.encode(&self.codec.alphabet),
-            raw: envelope.encode_wire(WireFormat::Raw, &self.codec.alphabet),
-        }
+        let (text, raw) = self.codec.formats(payload, self.seed);
+        EncodedBody { text, raw }
     }
 }
 
@@ -694,25 +691,22 @@ mod tests {
         assert_eq!(body.bytes(false), legacy.as_bytes());
 
         let raw = body.bytes(true);
+        let engine = engine(ALPHABET).unwrap();
         assert_ne!(raw, legacy.as_bytes());
-        assert_eq!(engine(ALPHABET).unwrap().encode(raw), legacy);
+        assert_eq!(engine.encode(raw), legacy);
         let (text_decoded, text_format) =
-            Envelope::decode_wire(body.bytes(false), &encoder.codec.alphabet).unwrap();
-        let (raw_decoded, raw_format) =
-            Envelope::decode_wire(raw, &encoder.codec.alphabet).unwrap();
+            Envelope::decode_wire(body.bytes(false), &engine).unwrap();
+        let (raw_decoded, raw_format) = Envelope::decode_wire(raw, &engine).unwrap();
         assert!(matches!(text_format, WireFormat::Base64));
         assert!(matches!(raw_format, WireFormat::Raw));
         assert_eq!(
-            text_decoded.encode_wire(text_format, &encoder.codec.alphabet),
+            text_decoded.encode_wire(text_format, &engine),
             body.bytes(false)
         );
+        assert_eq!(raw_decoded.encode_wire(raw_format, &engine), raw);
         assert_eq!(
-            raw_decoded.encode_wire(raw_format, &encoder.codec.alphabet),
-            raw
-        );
-        assert_eq!(
-            text_decoded.encode_wire(WireFormat::Raw, &encoder.codec.alphabet),
-            raw_decoded.encode_wire(WireFormat::Raw, &encoder.codec.alphabet)
+            text_decoded.encode_wire(WireFormat::Raw, &engine),
+            raw_decoded.encode_wire(WireFormat::Raw, &engine)
         );
 
         let mut seed = encoder.seed;
