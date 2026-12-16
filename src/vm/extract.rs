@@ -692,6 +692,19 @@ mod tests {
     }
 
     #[test]
+    fn names_an_arrow_function_runner_with_the_same_vm_shape() {
+        let parsed = ParsedScript::parse(
+            "t",
+            "function f(O) { class M {} function run(m, pc, key, cells) {} \
+             O.vlJM8 = (p) => run(new M(p), 0, 238, []); }",
+        )
+        .unwrap();
+        let script = parsed.script();
+        assert_eq!(runner_name(script).as_deref(), Some("vlJM8"));
+        assert_eq!(find(script).unwrap().entry, Position::new(0, 238));
+    }
+
+    #[test]
     fn names_the_runner_its_callers_call() {
         let parsed = ParsedScript::parse(
             "t",
