@@ -362,13 +362,22 @@ def test_capture_traffic_summary_distinguishes_unrecorded_posts_and_iframe_scope
             "url": "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/g/fo/build/ray/session",
             "answeredMs": None,
             "version": "HTTP/2.0",
-            "headers": [["cookie", canary]],
+            "headers": [
+                ["cookie", canary],
+                ["content-encoding", "gzip"],
+                ["content-type", "application/octet-stream"],
+                ["content-length", "123"],
+            ],
         },
         {
             "method": "POST",
             "url": "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/g/fo/build/ray2/session2",
             "answeredMs": 2,
             "version": "HTTP/2.0",
+            "headers": [
+                ["content-type", "text/plain;charset=UTF-8"],
+                ["content-length", "456"],
+            ],
         },
         {
             "method": "POST",
@@ -419,7 +428,26 @@ def test_capture_traffic_summary_distinguishes_unrecorded_posts_and_iframe_scope
     assert "traffic_posts=challenge:2,pending:1,site:1" in message
     assert "iframe_hosts=challenge:1,site:1,other:1" in message
     assert "alpn=h2:1,http1:1,other:1" in message
+    headers = normal_chrome.capture_challenge_post_header_summary(tmp_path)
+    assert headers == {
+        "encoding_gzip": 1,
+        "encoding_br": 0,
+        "encoding_zstd": 0,
+        "encoding_deflate": 0,
+        "encoding_identity": 1,
+        "encoding_other": 0,
+        "type_octet_stream": 1,
+        "type_text_plain": 1,
+        "type_form": 0,
+        "type_json": 0,
+        "type_other": 0,
+        "max_content_length": 456,
+    }
+    assert "post_encoding=gzip:1,identity:1" in message
+    assert "post_types=octet_stream:1,text_plain:1" in message
+    assert "post_max_bytes=456" in message
     assert canary not in json.dumps(summary)
+    assert canary not in json.dumps(headers)
     assert canary not in message
 
 
