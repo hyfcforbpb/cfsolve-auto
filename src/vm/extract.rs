@@ -7,9 +7,10 @@ use std::ptr;
 use anyhow::{Context, Result, bail, ensure};
 use oxc::ast::AstKind;
 use oxc::ast::ast::{
-    Argument as CallArgument, AssignmentExpression, AssignmentTarget, BindingIdentifier,
-    BindingPattern, CallExpression, Class, ClassElement, Expression, FormalParameters, Function,
-    FunctionBody, IdentifierReference, MemberExpression, MethodDefinitionKind, Statement,
+    Argument as CallArgument, ArrowFunctionBody, AssignmentExpression, AssignmentTarget,
+    BindingIdentifier, BindingPattern, CallExpression, Class, ClassElement, Expression,
+    FormalParameters, Function, FunctionBody, IdentifierReference, MemberExpression,
+    MethodDefinitionKind, Statement,
     SwitchStatement,
 };
 use oxc::ast_visit::{Visit, walk};
@@ -574,19 +575,28 @@ impl<'ast> Runner<'ast> {
         if matches!(target.object(), Expression::Super(_)) {
             return None;
         }
-        let body = match &assignment.right {
-            Expression::FunctionExpression(function) => function.body.as_deref(),
-            Expression::ArrowFunctionExpression(function) => function.body.as_deref(),
-            _ => return None,
-        }?;
-        if !body.directives.is_empty() {
-            return None;
+        fn returned(body: &FunctionBody) -> Option<&Expression> {
+            if !body.directives.is_empty() {
+                return None;
+            }
+            let [Statement::ReturnStatement(returned)] =
+                after_bare_declarations(&body.statements)
+            else {
+                return None;
+            };
+            returned.argument.as_ref()
         }
-        let [Statement::ReturnStatement(returned)] = after_bare_declarations(&body.statements)
-        else {
-            return None;
+        let returned = match &assignment.right {
+            Expression::FunctionExpression(function) => {
+                returned(function.body.as_deref()?)?
+            }
+            Expression::ArrowFunctionExpression(function) => match &function.body {
+                ArrowFunctionBody::FunctionBody(body) => returned(body)?,
+                body => body.as_expression()?,
+            },
+            _ => return None,
         };
-        let (run, [machine, pc, key, _]) = ast::direct_call(returned.argument.as_ref()?)? else {
+        let (run, [machine, pc, key, _]) = ast::direct_call(returned)? else {
             return None;
         };
         let (
