@@ -68,6 +68,43 @@ def test_cli_is_fail_closed_before_any_execution(
     assert not tmp_path.joinpath("candidate").exists()
 
 
+def test_protocol_cli_defaults_to_both_and_rejects_unknown_values() -> None:
+    args = normal_chrome.build_parser().parse_args(["--execute"])
+    assert args.protocol == "both"
+    with pytest.raises(SystemExit) as error:
+        normal_chrome.build_parser().parse_args(["--execute", "--protocol", "invalid"])
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize("protocol", ["turnstile", "challenge_page"])
+def test_single_protocol_cli_forwards_selection_and_reports_no_fake_pass(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    protocol: str,
+) -> None:
+    selected: list[str] = []
+
+    async def succeed(*args: object, **kwargs: object) -> dict[str, object]:
+        selected.append(kwargs["protocol"])
+        return {}
+
+    monkeypatch.setattr(normal_chrome, "run_candidate", succeed)
+    result = normal_chrome.main([
+        "--execute",
+        "--protocol",
+        protocol,
+        "--output",
+        str(tmp_path / "candidate"),
+    ])
+    output = json.loads(capsys.readouterr().out)
+    assert result == 0
+    assert selected == [protocol]
+    assert output[protocol] == "PASS"
+    other = "challenge_page" if protocol == "turnstile" else "turnstile"
+    assert other not in output
+
+
 def test_normal_chrome_arguments_do_not_enable_automation_or_headless() -> None:
     arguments = normal_chrome.chrome_arguments(
         "chrome.exe",
@@ -400,6 +437,52 @@ async def test_native_acceptance_requires_both_protocols_and_fresh_controls() ->
 
 
 @pytest.mark.asyncio
+async def test_turnstile_only_acceptance_skips_challenge_browser_and_evidence() -> None:
+    FakeBrowser.constructions = []
+    FakeBrowser.cleared_gets = 0
+    FakeBrowser.behavior = {"token": "secret", "status": 200, "body": "ordinary page"}
+
+    evidence = await normal_chrome.validate_native_candidate(
+        FakeNative(),
+        base_profile(),
+        answers(),
+        None,
+        timeout=5,
+        protocol="turnstile",
+    )
+
+    assert set(evidence) == {"turnstile"}
+    assert len(FakeBrowser.constructions) == 2
+    assert FakeBrowser.constructions[0][0] is not None
+    assert FakeBrowser.constructions[0][1] is None
+    assert FakeBrowser.constructions[1] == (None, None)
+    assert FakeBrowser.cleared_gets == 0
+
+
+@pytest.mark.asyncio
+async def test_challenge_only_acceptance_skips_turnstile_browser_and_evidence() -> None:
+    FakeBrowser.constructions = []
+    FakeBrowser.cleared_gets = 0
+    FakeBrowser.behavior = {"token": "secret", "status": 200, "body": "ordinary page"}
+
+    evidence = await normal_chrome.validate_native_candidate(
+        FakeNative(),
+        base_profile(),
+        None,
+        answers(),
+        timeout=5,
+        protocol="challenge_page",
+    )
+
+    assert set(evidence) == {"challenge_page"}
+    assert len(FakeBrowser.constructions) == 2
+    assert FakeBrowser.constructions[0][0] is None
+    assert FakeBrowser.constructions[0][1] is not None
+    assert FakeBrowser.constructions[1] == (None, None)
+    assert FakeBrowser.cleared_gets == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "behavior",
     [
@@ -468,6 +551,139 @@ async def test_fresh_challenge_token_outcome_rejects_candidate() -> None:
         await normal_chrome.validate_native_candidate(
             native(), base_profile(), answers(), answers(), timeout=5
         )
+
+
+def install_single_protocol_fakes(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    reject: bool = False,
+) -> dict[str, object]:
+    events: dict[str, object] = {
+        "captures": [],
+        "frames": 0,
+        "generated": [],
+        "validations": [],
+    }
+
+    async def capture(native: object, url: str, capture_dir: Path, **kwargs: object) -> Path:
+        events["captures"].append(url)  # type: ignore[union-attr]
+        capture_dir.mkdir(parents=True)
+        (capture_dir / "raw-session-body.txt").write_text("raw-secret", encoding="utf-8")
+        return capture_dir
+
+    async def frame(*args: object, **kwargs: object) -> dict[str, object]:
+        events["frames"] += 1  # type: ignore[operator]
+        return clean_frame()
+
+    def generate(capture_dir: Path, **kwargs: object) -> object:
+        events["generated"].append(capture_dir)  # type: ignore[union-attr]
+        return generated(base_profile(), answers())
+
+    async def validate(
+        native: object,
+        profile: dict[str, object],
+        turnstile_answers: object,
+        challenge_answers: object,
+        **kwargs: object,
+    ) -> dict[str, object]:
+        events["validations"].append({
+            "turnstile_answers": turnstile_answers,
+            "challenge_answers": challenge_answers,
+            "protocol": kwargs["protocol"],
+        })  # type: ignore[union-attr]
+        if reject:
+            raise normal_chrome.NormalChromeError("native acceptance rejected")
+        selected = kwargs["protocol"]
+        return {selected: {"native_acceptance": "PASS", "negative_control": "PASS"}}
+
+    monkeypatch.setattr(normal_chrome, "capture_complete_with_retry", capture)
+    monkeypatch.setattr(normal_chrome, "capture_clean_frame", frame)
+    monkeypatch.setattr(normal_chrome.NativeCapture, "generate_profile", generate)
+    monkeypatch.setattr(normal_chrome, "validate_native_candidate", validate)
+    return events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("protocol", "url", "expected_files", "frame_calls"),
+    [
+        (
+            "turnstile",
+            TURNSTILE,
+            {"profile.json", "turnstile-answers.json", "evidence.json"},
+            0,
+        ),
+        (
+            "challenge_page",
+            CHALLENGE,
+            {"profile.json", "challenge-page-answers.json", "clean-frame.json", "evidence.json"},
+            1,
+        ),
+    ],
+)
+async def test_single_protocol_candidate_isolates_capture_generation_and_files(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    protocol: str,
+    url: str,
+    expected_files: set[str],
+    frame_calls: int,
+) -> None:
+    events = install_single_protocol_fakes(monkeypatch)
+    output = tmp_path / "candidate"
+
+    evidence = await normal_chrome.run_candidate(
+        output,
+        native=object(),
+        chrome_path="chrome.exe",
+        protocol=protocol,
+    )
+
+    assert events["captures"] == [url]
+    assert events["frames"] == frame_calls
+    assert len(events["generated"]) == 1  # type: ignore[arg-type]
+    assert {path.name for path in output.iterdir()} == expected_files
+    assert list(tmp_path.iterdir()) == [output]
+    assert evidence["protocol"] == protocol
+    assert set(evidence["sha256"]) == expected_files - {"evidence.json"}
+    validation = events["validations"][0]  # type: ignore[index]
+    assert validation["protocol"] == protocol
+    if protocol == "turnstile":
+        assert validation["turnstile_answers"] is not None
+        assert validation["challenge_answers"] is None
+        assert "clean_frame" not in evidence
+    else:
+        assert validation["turnstile_answers"] is None
+        assert validation["challenge_answers"] is not None
+        assert evidence["clean_frame"]["webdriver"] is False
+    profile = json.loads((output / "profile.json").read_text(encoding="utf-8"))
+    if protocol == "turnstile":
+        assert profile["answers"] == "turnstile-answers.json"
+        assert "challenge_page_answers" not in profile
+        assert "jsd_clean_frame" not in profile
+        assert "jsd_profile_note" not in profile
+    else:
+        assert "answers" not in profile
+        assert profile["challenge_page_answers"] == "challenge-page-answers.json"
+        assert isinstance(profile["jsd_clean_frame"], dict)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["turnstile", "challenge_page"])
+async def test_single_protocol_failure_cleans_raw_and_emits_no_candidate(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, protocol: str
+) -> None:
+    install_single_protocol_fakes(monkeypatch, reject=True)
+    output = tmp_path / "candidate"
+    with pytest.raises(normal_chrome.NormalChromeError, match="native_acceptance"):
+        await normal_chrome.run_candidate(
+            output,
+            native=object(),
+            chrome_path="chrome.exe",
+            protocol=protocol,
+        )
+    assert not output.exists()
+    assert list(tmp_path.iterdir()) == []
 
 
 @pytest.mark.asyncio

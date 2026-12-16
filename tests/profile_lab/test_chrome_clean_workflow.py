@@ -11,6 +11,7 @@ WORKFLOW = ROOT / ".github" / "workflows" / "chrome-clean-capture.yml"
 CHECKOUT = "11bd71901bbe5b1630ceea73d27597364c9af683"
 SETUP_UV = "d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86"
 UPLOAD = "ea165f8d65b6e75b540449e92b4886f43607fa02"
+RUST_CACHE = "9d47c6ad4b02e050fd481d890b2ea34778fd09d6"
 
 
 def workflow() -> str:
@@ -101,7 +102,27 @@ def test_live_job_installs_requested_browser_and_locked_native_wheel() -> None:
         "uv pip install --python .venv/Scripts/python.exe --no-deps dist/*.whl",
     ):
         assert command in live
-    assert "python -m tools.profile_lab.normal_chrome --execute --output chrome-clean-candidate" in live
+    assert 'python -m tools.profile_lab.normal_chrome --execute --protocol "${{ matrix.protocol }}"' in live
+    assert '--output "chrome-clean-candidate-${{ matrix.protocol }}"' in live
+
+
+def test_live_protocol_matrix_legs_do_not_cancel_or_depend_on_each_other() -> None:
+    live = job("live-candidate")
+    assert "strategy:" in live
+    assert "fail-fast: false" in live
+    assert "protocol: [turnstile, challenge_page]" in live
+    assert live.count("needs:") == 1
+    assert "needs: [offline-tests]" in live
+    assert "needs.live-candidate" not in live
+    assert '--protocol "${{ matrix.protocol }}"' in live
+
+
+def test_rust_cache_uses_ci_pin_and_precedes_native_build() -> None:
+    live = job("live-candidate")
+    cache = f"uses: Swatinem/rust-cache@{RUST_CACHE}  # v2.7.8"
+    assert cache in live
+    assert live.index(cache) < live.index("maturin build --release --locked")
+    assert "Swatinem/rust-cache@" not in job("offline-tests")
 
 
 def test_capture_explicitly_uses_playwright_chromium_160_executable_without_launch() -> None:
@@ -121,13 +142,14 @@ def test_every_action_uses_a_verified_full_sha() -> None:
     assert f"actions/checkout@{CHECKOUT}" in text
     assert f"astral-sh/setup-uv@{SETUP_UV}" in text
     assert f"actions/upload-artifact@{UPLOAD}" in text
+    assert f"Swatinem/rust-cache@{RUST_CACHE}" in text
 
 
 def test_upload_is_success_only_and_strictly_candidate_scoped() -> None:
     upload = step("live-candidate", "Upload sanitized experimental candidate")
     assert "if: success()" in upload
-    assert "name: chrome-clean-candidate-${{ github.run_id }}-${{ github.run_attempt }}" in upload
-    assert "path: chrome-clean-candidate/" in upload
+    assert "name: chrome-clean-candidate-${{ matrix.protocol }}-${{ github.run_id }}-${{ github.run_attempt }}" in upload
+    assert "path: chrome-clean-candidate-${{ matrix.protocol }}/" in upload
     assert "if-no-files-found: error" in upload
     for forbidden in ("raw", "session", "bodies", "ca-key", "ca-cert", "dist/", ".venv"):
         assert forbidden not in upload

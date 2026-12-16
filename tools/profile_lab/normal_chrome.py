@@ -159,6 +159,51 @@ def compose_candidate_profile(
     return profile
 
 
+def compose_turnstile_candidate_profile(
+    turnstile_profile: Mapping[str, Any],
+    turnstile_answers: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Build a Turnstile-only candidate without unused answers or a clean-frame."""
+    require_clean_donor(turnstile_answers)
+    profile = copy.deepcopy(dict(turnstile_profile))
+    profile["answers"] = "turnstile-answers.json"
+    for unused in ("challenge_page_answers", "jsd_clean_frame", "jsd_profile_note"):
+        profile.pop(unused, None)
+    return profile
+
+
+def compose_challenge_candidate_profile(
+    challenge_profile: Mapping[str, Any],
+    challenge_answers: Mapping[str, Any],
+    clean_frame: dict[str, Any],
+) -> dict[str, Any]:
+    """Build a ChallengePage-only candidate without Turnstile answers."""
+    require_clean_donor(challenge_answers)
+    require_clean_frame(clean_frame)
+    profile = copy.deepcopy(dict(challenge_profile))
+    profile.pop("answers", None)
+    profile["challenge_page_answers"] = "challenge-page-answers.json"
+    profile["jsd_clean_frame"] = copy.deepcopy(clean_frame)
+    profile["jsd_profile_note"] = PROFILE_NOTE
+    return profile
+
+
+def candidate_filenames(protocol: str) -> set[str]:
+    """Return the exact export allowlist for one protocol matrix leg."""
+    if protocol == "both":
+        return set(CANDIDATE_FILENAMES)
+    if protocol == "turnstile":
+        return {"profile.json", "turnstile-answers.json", "evidence.json"}
+    if protocol == "challenge_page":
+        return {
+            "profile.json",
+            "challenge-page-answers.json",
+            "clean-frame.json",
+            "evidence.json",
+        }
+    raise NormalChromeError("Unknown capture protocol")
+
+
 def _find_chrome(configured: str | None) -> str:
     if configured is not None:
         path = Path(configured).expanduser()
@@ -401,11 +446,13 @@ async def _turnstile_acceptance(
     native: Any,
     profile: Mapping[str, Any],
     turnstile_answers: Mapping[str, Any],
-    challenge_answers: Mapping[str, Any],
+    challenge_answers: Mapping[str, Any] | None,
     timeout: float,
 ) -> None:
     candidate = native.Browser.from_json(
-        dict(profile), dict(turnstile_answers), dict(challenge_answers)
+        dict(profile),
+        dict(turnstile_answers),
+        dict(challenge_answers) if challenge_answers is not None else None,
     )
     token = await asyncio.wait_for(
         candidate.solve_turnstile(TURNSTILE_URL, options=native.Options()), timeout
@@ -426,12 +473,14 @@ async def _turnstile_acceptance(
 async def _challenge_acceptance(
     native: Any,
     profile: Mapping[str, Any],
-    turnstile_answers: Mapping[str, Any],
+    turnstile_answers: Mapping[str, Any] | None,
     challenge_answers: Mapping[str, Any],
     timeout: float,
 ) -> None:
     candidate = native.Browser.from_json(
-        dict(profile), dict(turnstile_answers), dict(challenge_answers)
+        dict(profile),
+        dict(turnstile_answers) if turnstile_answers is not None else None,
+        dict(challenge_answers),
     )
     outcome = await asyncio.wait_for(
         candidate.solve(CHALLENGE_PAGE_URL, options=native.Options()), timeout
@@ -471,38 +520,47 @@ async def _challenge_acceptance(
 async def validate_native_candidate(
     native: Any,
     profile: Mapping[str, Any],
-    turnstile_answers: Mapping[str, Any],
-    challenge_answers: Mapping[str, Any],
+    turnstile_answers: Mapping[str, Any] | None,
+    challenge_answers: Mapping[str, Any] | None,
     *,
     timeout: float,
+    protocol: str = "both",
 ) -> dict[str, Any]:
-    """Require both native acceptances and both fresh-session negative controls."""
+    """Run only the selected native acceptances and fresh negative controls."""
+    if protocol not in {"both", "turnstile", "challenge_page"}:
+        raise NormalChromeError("Unknown capture protocol")
+    evidence: dict[str, Any] = {}
     try:
-        await _turnstile_acceptance(
-            native, profile, turnstile_answers, challenge_answers, timeout
-        )
-        await _challenge_acceptance(
-            native, profile, turnstile_answers, challenge_answers, timeout
-        )
+        if protocol in {"both", "turnstile"}:
+            if turnstile_answers is None:
+                raise NormalChromeError("Turnstile answers are required")
+            await _turnstile_acceptance(
+                native, profile, turnstile_answers, challenge_answers, timeout
+            )
+            evidence["turnstile"] = {
+                "native_acceptance": "PASS",
+                "token_nonempty": True,
+                "negative_control": "PASS",
+            }
+        if protocol in {"both", "challenge_page"}:
+            if challenge_answers is None:
+                raise NormalChromeError("ChallengePage answers are required")
+            await _challenge_acceptance(
+                native, profile, turnstile_answers, challenge_answers, timeout
+            )
+            evidence["challenge_page"] = {
+                "native_acceptance": "PASS",
+                "clearance_nonempty": True,
+                "get_cleared_status": 200,
+                "normal_page_nonempty": True,
+                "challenge_markers_absent": True,
+                "negative_control": "PASS",
+            }
     except NormalChromeError:
         raise
     except Exception:
         raise NormalChromeError("Native candidate acceptance failed") from None
-    return {
-        "turnstile": {
-            "native_acceptance": "PASS",
-            "token_nonempty": True,
-            "negative_control": "PASS",
-        },
-        "challenge_page": {
-            "native_acceptance": "PASS",
-            "clearance_nonempty": True,
-            "get_cleared_status": 200,
-            "normal_page_nonempty": True,
-            "challenge_markers_absent": True,
-            "negative_control": "PASS",
-        },
-    }
+    return evidence
 
 
 def _generate(capture_dir: Path) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
@@ -535,8 +593,10 @@ async def run_candidate(
     chrome_path: str | None = None,
     wait_seconds: float = 45.0,
     acceptance_timeout: float = 120.0,
+    protocol: str = "both",
 ) -> dict[str, Any]:
-    """Execute the complete capture/acceptance transaction, then export once."""
+    """Execute one selected capture/acceptance transaction, then export once."""
+    filenames = candidate_filenames(protocol)
     output = Path(output_dir)
     if output.exists():
         raise NormalChromeError("Candidate output already exists")
@@ -556,36 +616,59 @@ async def run_candidate(
         raw.mkdir()
         staging = workspace / "candidate"
         staging.mkdir()
-        stage = "turnstile_capture"
+        stage = "turnstile_capture" if protocol == "turnstile" else "challenge_page_capture"
+        turnstile_dir = None
+        challenge_dir = None
+        turnstile_profile = None
+        challenge_profile = None
+        turnstile_answers = None
+        challenge_answers = None
+        frame = None
         try:
-            turnstile_dir = await capture_complete_with_retry(
-                native,
-                TURNSTILE_URL,
-                raw / "turnstile",
-                chrome_path=chrome_path,
-                wait_seconds=wait_seconds,
-            )
-            stage = "challenge_page_capture"
-            challenge_dir = await capture_complete_with_retry(
-                native,
-                CHALLENGE_PAGE_URL,
-                raw / "challenge-page",
-                chrome_path=chrome_path,
-                wait_seconds=wait_seconds,
-            )
-            stage = "clean_frame_capture"
-            frame = await capture_clean_frame(chrome_path, raw / "clean-frame")
+            if protocol in {"both", "turnstile"}:
+                stage = "turnstile_capture"
+                turnstile_dir = await capture_complete_with_retry(
+                    native,
+                    TURNSTILE_URL,
+                    raw / "turnstile",
+                    chrome_path=chrome_path,
+                    wait_seconds=wait_seconds,
+                )
+            if protocol in {"both", "challenge_page"}:
+                stage = "challenge_page_capture"
+                challenge_dir = await capture_complete_with_retry(
+                    native,
+                    CHALLENGE_PAGE_URL,
+                    raw / "challenge-page",
+                    chrome_path=chrome_path,
+                    wait_seconds=wait_seconds,
+                )
+            if protocol in {"both", "challenge_page"}:
+                stage = "clean_frame_capture"
+                frame = await capture_clean_frame(chrome_path, raw / "clean-frame")
+
             stage = "profile_generation"
-            turnstile_profile, turnstile_answers = _generate(turnstile_dir)
-            challenge_profile, challenge_answers = _generate(challenge_dir)
+            if turnstile_dir is not None:
+                turnstile_profile, turnstile_answers = _generate(turnstile_dir)
+            if challenge_dir is not None:
+                challenge_profile, challenge_answers = _generate(challenge_dir)
             stage = "candidate_composition"
-            profile = compose_candidate_profile(
-                turnstile_profile,
-                challenge_profile,
-                turnstile_answers,
-                challenge_answers,
-                frame,
-            )
+            if protocol == "both":
+                profile = compose_candidate_profile(
+                    turnstile_profile,
+                    challenge_profile,
+                    turnstile_answers,
+                    challenge_answers,
+                    frame,
+                )
+            elif protocol == "turnstile":
+                profile = compose_turnstile_candidate_profile(
+                    turnstile_profile, turnstile_answers
+                )
+            else:
+                profile = compose_challenge_candidate_profile(
+                    challenge_profile, challenge_answers, frame
+                )
             stage = "native_acceptance"
             acceptance = await validate_native_candidate(
                 native,
@@ -593,12 +676,16 @@ async def run_candidate(
                 turnstile_answers,
                 challenge_answers,
                 timeout=acceptance_timeout,
+                protocol=protocol,
             )
             stage = "candidate_export"
             _write_json(staging, "profile.json", profile)
-            _write_json(staging, "turnstile-answers.json", turnstile_answers)
-            _write_json(staging, "challenge-page-answers.json", challenge_answers)
-            _write_json(staging, "clean-frame.json", frame)
+            if turnstile_answers is not None:
+                _write_json(staging, "turnstile-answers.json", turnstile_answers)
+            if challenge_answers is not None:
+                _write_json(staging, "challenge-page-answers.json", challenge_answers)
+            if frame is not None:
+                _write_json(staging, "clean-frame.json", frame)
 
             # No candidate crosses this boundary until raw sessions, response
             # bodies, isolated browser profiles and CA keys are actually gone.
@@ -608,26 +695,28 @@ async def run_candidate(
                 raise NormalChromeError("Raw capture cleanup failed")
             evidence = {
                 "schema": "normal-chrome-candidate-evidence/v1",
+                "protocol": protocol,
                 "mode": "headed (not headless)",
-                "clean_frame": {
-                    "transport": "loopback HTML page; no CDP",
-                    "webdriver": False,
-                    "validation": require_clean_frame(frame),
-                },
                 "acceptance": acceptance,
                 "raw_capture_cleaned": True,
                 "raw_artifacts_emitted": False,
                 "promotion": "not requested; experimental candidate only",
                 "sha256": {
                     name: _digest(staging / name)
-                    for name in sorted(CANDIDATE_FILENAMES - {"evidence.json"})
+                    for name in sorted(filenames - {"evidence.json"})
                 },
             }
+            if frame is not None:
+                evidence["clean_frame"] = {
+                    "transport": "loopback HTML page; no CDP",
+                    "webdriver": False,
+                    "validation": require_clean_frame(frame),
+                }
             evidence_text = json.dumps(
                 evidence, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False
             )
             (staging / "evidence.json").write_text(evidence_text + "\n", encoding="utf-8")
-            if {path.name for path in staging.iterdir()} != CANDIDATE_FILENAMES:
+            if {path.name for path in staging.iterdir()} != filenames:
                 raise NormalChromeError("Candidate artifact allowlist failed")
             staging.replace(output)
             return evidence
@@ -649,6 +738,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="explicitly authorize real browser and network execution",
     )
     parser.add_argument("--output", type=Path, default=Path("chrome-clean-candidate"))
+    parser.add_argument(
+        "--protocol",
+        choices=("both", "turnstile", "challenge_page"),
+        default="both",
+        help="capture/validate both protocols or only one independent matrix leg",
+    )
     parser.add_argument("--chrome", help="path to an installed normal Google Chrome")
     parser.add_argument("--wait-seconds", type=float, default=45.0)
     parser.add_argument("--acceptance-timeout", type=float, default=120.0)
@@ -664,6 +759,7 @@ def main(argv: list[str] | None = None) -> int:
                 chrome_path=args.chrome,
                 wait_seconds=args.wait_seconds,
                 acceptance_timeout=args.acceptance_timeout,
+                protocol=args.protocol,
             )
         )
     except NormalChromeError as error:
@@ -673,21 +769,20 @@ def main(argv: list[str] | None = None) -> int:
     if 'reason' in locals():
         print(json.dumps({"status": "FAILED", "reason": reason}, sort_keys=True))
         return 1
-    print(
-        json.dumps(
-            {
-                "status": "PASS",
-                "candidate": str(args.output),
-                "mode": "headed (not headless)",
-                "webdriver": False,
-                "turnstile": "PASS",
-                "challenge_page": "PASS",
-                "negative_controls": "PASS",
-                "raw_artifacts_emitted": False,
-            },
-            sort_keys=True,
-        )
-    )
+    summary = {
+        "status": "PASS",
+        "candidate": str(args.output),
+        "protocol": args.protocol,
+        "mode": "headed (not headless)",
+        "webdriver": False,
+        "negative_controls": "PASS",
+        "raw_artifacts_emitted": False,
+    }
+    if args.protocol in {"both", "turnstile"}:
+        summary["turnstile"] = "PASS"
+    if args.protocol in {"both", "challenge_page"}:
+        summary["challenge_page"] = "PASS"
+    print(json.dumps(summary, sort_keys=True))
     return 0
 
 
