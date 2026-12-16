@@ -553,7 +553,8 @@ fn first_switch<'a>(statement: &'a Statement<'a>) -> Option<&'a SwitchStatement<
 }
 
 /// The program runner, installed by
-/// `<global>.<name> = function(p) { return <run>(new <Class>(p), pc, key, []); }`.
+/// `<global>.<name> = function(p) { return <run>(new <Class>(p), pc, key, []); }`,
+/// or the equivalent arrow function `(p) => <run>(...)`.
 struct Runner<'ast> {
     /// The global property the runner is installed under. The name is random.
     name: &'ast str,
@@ -573,10 +574,11 @@ impl<'ast> Runner<'ast> {
         if matches!(target.object(), Expression::Super(_)) {
             return None;
         }
-        let Expression::FunctionExpression(function) = &assignment.right else {
-            return None;
-        };
-        let body = function.body.as_deref()?;
+        let body = match &assignment.right {
+            Expression::FunctionExpression(function) => function.body.as_deref(),
+            Expression::ArrowFunctionExpression(function) => function.body.as_deref(),
+            _ => return None,
+        }?;
         if !body.directives.is_empty() {
             return None;
         }
