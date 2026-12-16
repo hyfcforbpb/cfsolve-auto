@@ -79,7 +79,7 @@ def chrome_arguments(
             ]
         )
     if log_path is not None:
-        arguments.extend(["--enable-logging=stderr", f"--log-file={log_path}"])
+        arguments.append("--enable-logging=stderr")
     arguments.append(target)
     return arguments
 
@@ -253,6 +253,21 @@ def _spawn(arguments: list[str]) -> subprocess.Popen[bytes]:
     )
 
 
+def _spawn_with_log(
+    arguments: list[str], log_path: Path
+) -> subprocess.Popen[bytes]:
+    """Direct child stderr into a raw-only file and close the parent handle."""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("wb") as stderr:
+        return subprocess.Popen(
+            arguments,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr,
+            shell=False,
+        )
+
+
 def has_complete_probe_session(capture_dir: Path) -> bool:
     """Require at least one completed session with a plaintext probe payload."""
     for session_file in capture_dir.glob("sessions/session-*/session.json"):
@@ -389,7 +404,7 @@ async def capture_normal_session(
             proxy_address=proxy.address,
             log_path=capture_dir / "chrome.log",
         )
-        process = _spawn(arguments)
+        process = _spawn_with_log(arguments, capture_dir / "chrome.log")
         await asyncio.sleep(wait_seconds)
         if process.poll() is not None:
             raise NormalChromeError("Normal Chrome exited before the capture wait completed")
