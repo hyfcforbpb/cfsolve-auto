@@ -288,6 +288,13 @@ class _LoopbackHandler(BaseHTTPRequestHandler):
         return
 
 
+async def receive_clean_frame(server: _LoopbackServer) -> dict[str, Any]:
+    """Keep serving the HTML page until its later POST supplies the profile."""
+    while server.captured is None:
+        await asyncio.to_thread(server.handle_request)
+    return server.captured
+
+
 async def capture_clean_frame(
     chrome_path: str | None,
     raw_dir: Path,
@@ -305,8 +312,7 @@ async def capture_clean_frame(
             target=clean_frame_url(port),
         )
         process = _spawn(arguments)
-        await asyncio.wait_for(asyncio.to_thread(server.handle_request), timeout=60)
-        captured = server.captured
+        captured = await asyncio.wait_for(receive_clean_frame(server), timeout=60)
         if captured is None:
             raise NormalChromeError("Loopback clean-frame collector returned no profile")
         if captured.get("evidence", {}).get("cookieValueRead") is not False:

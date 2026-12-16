@@ -144,6 +144,24 @@ def test_clean_frame_uses_loopback_http_page_without_debugging_or_automation() -
     assert normal_chrome.clean_frame_url(54321) == "http://127.0.0.1:54321/"
 
 
+@pytest.mark.asyncio
+async def test_loopback_receiver_waits_for_post_after_html_get() -> None:
+    class Server:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.captured = None
+
+        def handle_request(self) -> None:
+            self.calls += 1
+            if self.calls == 2:
+                self.captured = {"profile": {"properties": {"d.cookie": {"string": ""}}}}
+
+    server = Server()
+    result = await normal_chrome.receive_clean_frame(server)
+    assert result == server.captured
+    assert server.calls == 2
+
+
 def test_clean_frame_arguments_do_not_enable_debugging_or_automation() -> None:
     arguments = normal_chrome.chrome_arguments(
         "chrome.exe",
