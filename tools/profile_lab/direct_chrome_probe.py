@@ -1,9 +1,10 @@
 """GitHub-only headed Chrome direct-connection diagnostic.
 
 Importing this module has no browser or network side effects.  Real execution
-requires the CLI's explicit ``--execute`` flag.  Chrome writes an ephemeral
-local debugging port; a raw websocket evaluates one fixed expression whose
-result is reduced to booleans and an allowlisted host category inside the page.
+requires the CLI's explicit ``--execute`` flag.  The explicit CDP control uses
+an ephemeral local debugging port and one fixed page evaluation.  The visual
+mode has no debugging endpoint: it captures the X display and reduces in-memory
+OCR to fixed booleans, deleting the source image before returning.
 """
 
 from __future__ import annotations
@@ -31,7 +32,32 @@ TARGETS = {
 CLEANUP_TIMEOUT = 5.0
 POLL_INTERVAL = 0.1
 MAX_JSON_BYTES = 1_000_000
+MAX_OCR_BYTES = 1_000_000
+MAX_SCREENSHOT_BYTES = 25_000_000
 MAX_CDP_MESSAGES = 32
+VISUAL_SUCCESS_MARKERS = (
+    "success",
+    "verified",
+    "verification complete",
+    "challenge passed",
+)
+VISUAL_CHALLENGE_MARKERS = (
+    "just a moment",
+    "checking your browser",
+    "verify you are human",
+    "cf-chl",
+    "challenge-platform",
+    "checking if the site connection is secure",
+)
+VISUAL_NETWORK_ERROR_MARKERS = (
+    "this site can't",
+    "err_",
+    "access denied",
+    "403",
+    "429",
+    "connection refused",
+    "timed out",
+)
 HOST_CATEGORIES = frozenset(
     {"challenge_site", "cloudflare_challenge", "loopback", "other"}
 )
@@ -50,6 +76,8 @@ SAFE_ERROR_CATEGORIES = frozenset(
         "probe_timeout",
         "cdp_unavailable",
         "cdp_timeout",
+        "visual_unavailable",
+        "visual_timeout",
         "metadata_invalid",
         "cleanup_failed",
         "probe_failed",
@@ -116,9 +144,10 @@ def chrome_arguments(
     *,
     user_data_dir: Path,
     target: str,
+    debug: bool = True,
 ) -> list[str]:
-    """Build a normal headed browser command with an ephemeral local CDP port."""
-    return [
+    """Build a normal headed command; only the CDP control adds an endpoint."""
+    arguments = [
         executable,
         f"--user-data-dir={user_data_dir}",
         "--no-first-run",
@@ -126,10 +155,16 @@ def chrome_arguments(
         # Required only on the isolated GitHub maintenance runner. This module
         # never belongs to the production solver or its native HTTP runtime.
         "--no-sandbox",
-        "--remote-debugging-address=127.0.0.1",
-        "--remote-debugging-port=0",
-        target,
     ]
+    if debug:
+        arguments.extend(
+            [
+                "--remote-debugging-address=127.0.0.1",
+                "--remote-debugging-port=0",
+            ]
+        )
+    arguments.append(target)
+    return arguments
 
 
 def _find_chrome(configured: str) -> str:
@@ -283,6 +318,95 @@ def _wait_before_evaluation(
         time.sleep(min(POLL_INTERVAL, remaining, _remaining(deadline)))
 
 
+def _run_visual_command(
+    arguments: list[str],
+    deadline: float,
+    *,
+    capture_stdout: bool,
+) -> bytes | None:
+    """Run one screenshot/OCR command with no raw output and a hard timeout."""
+    try:
+        completed = subprocess.run(
+            arguments,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE if capture_stdout else subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            shell=False,
+            check=False,
+            timeout=_remaining(deadline),
+        )
+    except DirectChromeProbeError:
+        raise
+    except subprocess.TimeoutExpired:
+        raise DirectChromeProbeError("visual_timeout") from None
+    except Exception:
+        raise DirectChromeProbeError("visual_unavailable") from None
+    if completed.returncode != 0:
+        raise DirectChromeProbeError("visual_unavailable")
+    if capture_stdout and not isinstance(completed.stdout, bytes):
+        raise DirectChromeProbeError("visual_unavailable")
+    return completed.stdout if capture_stdout else None
+
+
+def visual_metadata_from_ocr(ocr_text: str) -> dict[str, bool]:
+    """Reduce OCR in memory to five fixed booleans, never returning its text."""
+    normalized = " ".join(ocr_text.lower().replace("\u2019", "'").split())
+    challenge_present = any(
+        marker in normalized for marker in VISUAL_CHALLENGE_MARKERS
+    )
+    network_error_present = any(
+        marker in normalized for marker in VISUAL_NETWORK_ERROR_MARKERS
+    )
+    return {
+        "ocr_nonempty": bool(normalized),
+        "turnstile_success_marker": any(
+            marker in normalized for marker in VISUAL_SUCCESS_MARKERS
+        ),
+        "challenge_markers_present": challenge_present,
+        "network_error_marker": network_error_present,
+        "normal_text_present": (
+            bool(normalized)
+            and any(character.isalpha() for character in normalized)
+            and not challenge_present
+            and not network_error_present
+        ),
+    }
+
+
+def _collect_visual_metadata(workspace: Path, deadline: float) -> dict[str, bool]:
+    """Capture the X root window, OCR it in memory, then delete the image."""
+    screenshot = workspace / "visual.png"
+    try:
+        _run_visual_command(
+            ["import", "-window", "root", str(screenshot)],
+            deadline,
+            capture_stdout=False,
+        )
+        if (
+            not screenshot.is_file()
+            or screenshot.stat().st_size <= 0
+            or screenshot.stat().st_size > MAX_SCREENSHOT_BYTES
+        ):
+            raise DirectChromeProbeError("visual_unavailable")
+        ocr_bytes = _run_visual_command(
+            ["tesseract", str(screenshot), "stdout"],
+            deadline,
+            capture_stdout=True,
+        )
+        if ocr_bytes is None or len(ocr_bytes) > MAX_OCR_BYTES:
+            raise DirectChromeProbeError("visual_unavailable")
+        return visual_metadata_from_ocr(ocr_bytes.decode("utf-8", errors="replace"))
+    except DirectChromeProbeError:
+        raise
+    except Exception:
+        raise DirectChromeProbeError("visual_unavailable") from None
+    finally:
+        try:
+            screenshot.unlink(missing_ok=True)
+        except OSError:
+            raise DirectChromeProbeError("cleanup_failed") from None
+
+
 def _create_websocket(websocket_url: str, timeout: float) -> Any:
     # Imported lazily so the pure-offline contract tests need no extra package.
     import websocket
@@ -362,12 +486,14 @@ def run_probe(
     *,
     chrome_path: str,
     protocol: str = "turnstile",
+    observation: str = "cdp",
     timeout: float = 60.0,
     wait_seconds: float = 15.0,
 ) -> dict[str, Any]:
     """Run one bounded direct protocol leg and return only safe metadata."""
     if (
         protocol not in TARGETS
+        or observation not in {"cdp", "visual"}
         or not isinstance(chrome_path, str)
         or not chrome_path.strip()
         or isinstance(timeout, bool)
@@ -393,15 +519,30 @@ def run_probe(
                         executable,
                         user_data_dir=user_data_dir,
                         target=TARGETS[protocol],
+                        debug=observation == "cdp",
                     )
                 )
-                port = _wait_for_devtools(user_data_dir, process, deadline)
-                websocket_url = _wait_for_page(port, process, deadline)
+                websocket_url: str | None = None
+                if observation == "cdp":
+                    port = _wait_for_devtools(user_data_dir, process, deadline)
+                    websocket_url = _wait_for_page(port, process, deadline)
                 _wait_before_evaluation(process, deadline, wait_seconds)
-                metadata = _collect_metadata(websocket_url, _remaining(deadline))
+                if observation == "cdp":
+                    if websocket_url is None:
+                        raise DirectChromeProbeError("cdp_unavailable")
+                    metadata: dict[str, Any] = _collect_metadata(
+                        websocket_url,
+                        _remaining(deadline),
+                    )
+                else:
+                    metadata = _collect_visual_metadata(
+                        Path(temporary),
+                        deadline,
+                    )
                 return {
-                    "status": "PASS",
+                    "status": "OBSERVED",
                     "protocol": protocol,
+                    "observation": observation,
                     "mode": "headed",
                     "transport": "direct",
                     "metadata": metadata,
@@ -429,6 +570,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=tuple(TARGETS),
         default="turnstile",
     )
+    parser.add_argument(
+        "--observation",
+        choices=("cdp", "visual"),
+        default="cdp",
+        help="CDP control or interference-free visual observation",
+    )
     parser.add_argument("--timeout", type=float, default=60.0)
     parser.add_argument("--wait-seconds", type=float, default=15.0)
     return parser
@@ -440,6 +587,7 @@ def main(argv: list[str] | None = None) -> int:
         result = run_probe(
             chrome_path=args.chrome,
             protocol=args.protocol,
+            observation=args.observation,
             timeout=args.timeout,
             wait_seconds=args.wait_seconds,
         )
