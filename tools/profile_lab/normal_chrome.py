@@ -1,0 +1,586 @@
+"""Fail-closed GitHub Actions entrypoint for a normal-Chrome candidate.
+
+Nothing in this module starts a browser or performs network I/O until the CLI's
+explicit ``--execute`` flag reaches :func:`run_candidate`.  Chrome itself is
+started with ``subprocess``; Playwright is used only to attach to the separate,
+debug-only headed clean-frame browser.  Raw recordings, browser profiles and CA
+material stay in a temporary workspace and are removed before candidate export.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import time
+from collections.abc import Mapping
+from typing import Any
+
+from tools.profile_lab.jsd_clean_frame import COLLECTOR, validate_clean_frame
+from tools.profile_lab.native_capture import NativeCapture, NativeCapabilityStatus
+
+
+TURNSTILE_URL = "https://challenge.buytea.xyz/resources/turnstile"
+CHALLENGE_PAGE_URL = "https://challenge.buytea.xyz/resources/js-protected"
+CAPTURE_HOST = "challenge.buytea.xyz"
+BASE_PROFILE = "chrome-149-linux"
+AUDIT_PROBE = "2"
+ENVIRONMENT_AUDIT_GROUPS = "_d519ada7d0702fb9350985af"
+CANDIDATE_FILENAMES = {
+    "profile.json",
+    "turnstile-answers.json",
+    "challenge-page-answers.json",
+    "clean-frame.json",
+    "evidence.json",
+}
+PROFILE_NOTE = (
+    "BuyTea experimental normal-Chrome candidate: headed (not headless); "
+    "debug-only CDP attach clean-frame; navigator.webdriver=false; "
+    "not a production or stable identity."
+)
+
+
+class NormalChromeError(RuntimeError):
+    """A public, deliberately detail-free capture or acceptance failure."""
+
+
+def chrome_arguments(
+    executable: str,
+    *,
+    user_data_dir: Path,
+    target: str,
+    proxy_address: str | None = None,
+    debug_port: int | None = None,
+) -> list[str]:
+    """Build normal headed Chrome arguments, never automation/headless flags."""
+    arguments = [
+        executable,
+        f"--user-data-dir={user_data_dir}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        # Required only on the isolated maintenance capture runner (notably
+        # Windows E:-drive ACLs); this is not a production browser parameter.
+        "--no-sandbox",
+    ]
+    if proxy_address is not None:
+        arguments.extend(
+            [
+                f"--proxy-server=http://{proxy_address}",
+                # The recording proxy uses a temporary CA.  It and every raw
+                # session are deleted before any candidate is emitted.
+                "--ignore-certificate-errors",
+            ]
+        )
+    if debug_port is not None:
+        if not 0 <= debug_port <= 65535:
+            raise ValueError("debug port must be between 0 and 65535")
+        arguments.append(f"--remote-debugging-port={debug_port}")
+    arguments.append(target)
+    return arguments
+
+
+def require_clean_donor(answers: Mapping[str, Any]) -> None:
+    """Mirror the native probe-2 donor gate before answers can be combined."""
+    try:
+        groups = answers["probes"][AUDIT_PROBE]["fields"][ENVIRONMENT_AUDIT_GROUPS]  # type: ignore[index]
+        true_fields = groups["T"]
+        false_fields = groups["F"]
+        if not isinstance(true_fields, list) or not isinstance(false_fields, list):
+            raise TypeError("environment audit groups must be arrays")
+        true = "n.webdriver" in true_fields
+        false = "n.webdriver" in false_fields
+    except (KeyError, IndexError, TypeError):
+        raise NormalChromeError(
+            "Capture donor lacks explicit navigator.webdriver=false evidence"
+        ) from None
+    if true:
+        raise NormalChromeError("Capture donor reports navigator.webdriver=true")
+    if not false:
+        raise NormalChromeError(
+            "Capture donor lacks explicit navigator.webdriver=false evidence"
+        )
+
+
+def require_clean_frame(profile: dict[str, Any]) -> dict[str, Any]:
+    """Require both the existing safe collector shape and explicit false."""
+    validation = validate_clean_frame(profile)
+    webdriver = profile["properties"].get("n.webdriver")
+    if (
+        not isinstance(webdriver, dict)
+        or set(webdriver) != {"boolean"}
+        or type(webdriver["boolean"]) is not bool
+        or webdriver["boolean"] is not False
+    ):
+        raise NormalChromeError(
+            "Headed clean-frame lacks explicit navigator.webdriver=false evidence"
+        )
+    return validation
+
+
+def compose_candidate_profile(
+    turnstile_profile: Mapping[str, Any],
+    challenge_profile: Mapping[str, Any],
+    turnstile_answers: Mapping[str, Any],
+    challenge_answers: Mapping[str, Any],
+    clean_frame: dict[str, Any],
+) -> dict[str, Any]:
+    """Combine two matching donors with an inline headed clean-frame."""
+    require_clean_donor(turnstile_answers)
+    require_clean_donor(challenge_answers)
+    require_clean_frame(clean_frame)
+    if (
+        turnstile_profile.get("engine") != challenge_profile.get("engine")
+        or turnstile_profile.get("transport") != challenge_profile.get("transport")
+    ):
+        raise NormalChromeError("Capture donors have mismatched engine or transport")
+    profile = copy.deepcopy(dict(turnstile_profile))
+    profile["answers"] = "turnstile-answers.json"
+    profile["challenge_page_answers"] = "challenge-page-answers.json"
+    profile["jsd_clean_frame"] = copy.deepcopy(clean_frame)
+    profile["jsd_profile_note"] = PROFILE_NOTE
+    return profile
+
+
+def _find_chrome(configured: str | None) -> str:
+    if configured is not None:
+        path = Path(configured).expanduser()
+        if path.is_file():
+            return str(path)
+        discovered = shutil.which(configured)
+        if discovered:
+            return discovered
+        raise NormalChromeError("Configured normal Chrome executable is unavailable")
+    discovered = shutil.which("chrome") or shutil.which("google-chrome")
+    if discovered:
+        return discovered
+    roots = [
+        os.environ.get("PROGRAMFILES"),
+        os.environ.get("PROGRAMFILES(X86)"),
+        os.environ.get("LOCALAPPDATA"),
+    ]
+    for root in roots:
+        if not root:
+            continue
+        candidate = Path(root) / "Google" / "Chrome" / "Application" / "chrome.exe"
+        if candidate.is_file():
+            return str(candidate)
+    raise NormalChromeError("Normal Google Chrome is unavailable")
+
+
+async def _stop_process(process: subprocess.Popen[bytes]) -> None:
+    if process.poll() is None:
+        process.terminate()
+    try:
+        await asyncio.to_thread(process.wait, timeout=15)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        await asyncio.to_thread(process.wait, timeout=15)
+
+
+def _spawn(arguments: list[str]) -> subprocess.Popen[bytes]:
+    return subprocess.Popen(
+        arguments,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        shell=False,
+    )
+
+
+async def capture_normal_session(
+    native: Any,
+    url: str,
+    capture_dir: Path,
+    *,
+    chrome_path: str | None,
+    wait_seconds: float,
+) -> Path:
+    """Record one URL using only normal Chrome startup, waiting and stopping."""
+    executable = _find_chrome(chrome_path)
+    proxy = None
+    process: subprocess.Popen[bytes] | None = None
+    try:
+        proxy = await native.CaptureProxy.start(
+            str(capture_dir),
+            sites=[CAPTURE_HOST],
+            base_profile=BASE_PROFILE,
+        )
+        arguments = chrome_arguments(
+            executable,
+            user_data_dir=capture_dir.with_name(capture_dir.name + "-browser-profile"),
+            target=url,
+            proxy_address=proxy.address,
+        )
+        process = _spawn(arguments)
+        await asyncio.sleep(wait_seconds)
+        if process.poll() is not None:
+            raise NormalChromeError("Normal Chrome exited before the capture wait completed")
+        return capture_dir
+    finally:
+        try:
+            if process is not None:
+                await _stop_process(process)
+        finally:
+            if proxy is not None:
+                await proxy.stop()
+
+
+async def _devtools_port(user_data_dir: Path, process: subprocess.Popen[bytes]) -> int:
+    port_file = user_data_dir / "DevToolsActivePort"
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise NormalChromeError("Debug-only Chrome exited before CDP attach")
+        try:
+            lines = port_file.read_text(encoding="utf-8").splitlines()
+            port = int(lines[0])
+            if 1 <= port <= 65535:
+                return port
+        except (OSError, ValueError, IndexError):
+            pass
+        await asyncio.sleep(0.1)
+    raise NormalChromeError("Debug-only Chrome did not expose a loopback CDP port")
+
+
+async def capture_clean_frame(
+    chrome_path: str | None,
+    raw_dir: Path,
+    *,
+    debug_port: int = 0,
+) -> dict[str, Any]:
+    """Attach over CDP to headed normal Chrome and run the existing collector."""
+    from playwright.async_api import async_playwright
+
+    executable = _find_chrome(chrome_path)
+    user_data_dir = raw_dir / "debug-browser-profile"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    arguments = chrome_arguments(
+        executable,
+        user_data_dir=user_data_dir,
+        target="about:blank",
+        debug_port=debug_port,
+    )
+    process = _spawn(arguments)
+    try:
+        port = await _devtools_port(user_data_dir, process)
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.connect_over_cdp(
+                f"http://127.0.0.1:{port}"
+            )
+            try:
+                pages = [
+                    page
+                    for context in browser.contexts
+                    for page in context.pages
+                    if page.url == "about:blank"
+                ]
+                if not pages:
+                    raise NormalChromeError("Debug-only Chrome has no headed blank page")
+                captured = await pages[0].evaluate(f"({COLLECTOR})()")
+                if captured.get("evidence", {}).get("cookieValueRead") is not False:
+                    raise NormalChromeError("Clean-frame collector cookie policy failed")
+                profile = captured["profile"]
+                require_clean_frame(profile)
+                return profile
+            finally:
+                await browser.close()
+    finally:
+        await _stop_process(process)
+
+
+async def _turnstile_acceptance(
+    native: Any,
+    profile: Mapping[str, Any],
+    turnstile_answers: Mapping[str, Any],
+    challenge_answers: Mapping[str, Any],
+    timeout: float,
+) -> None:
+    candidate = native.Browser.from_json(
+        dict(profile), dict(turnstile_answers), dict(challenge_answers)
+    )
+    token = await asyncio.wait_for(
+        candidate.solve_turnstile(TURNSTILE_URL, options=native.Options()), timeout
+    )
+    if not isinstance(token, str) or not token.strip():
+        raise NormalChromeError("Turnstile native acceptance returned an empty token")
+
+    control = native.Browser.from_json(dict(profile), None, None)
+    try:
+        await asyncio.wait_for(
+            control.solve_turnstile(TURNSTILE_URL, options=native.Options()), timeout
+        )
+    except Exception:
+        return
+    raise NormalChromeError("Turnstile fresh no-answers negative control succeeded")
+
+
+async def _challenge_acceptance(
+    native: Any,
+    profile: Mapping[str, Any],
+    turnstile_answers: Mapping[str, Any],
+    challenge_answers: Mapping[str, Any],
+    timeout: float,
+) -> None:
+    candidate = native.Browser.from_json(
+        dict(profile), dict(turnstile_answers), dict(challenge_answers)
+    )
+    outcome = await asyncio.wait_for(
+        candidate.solve(CHALLENGE_PAGE_URL, options=native.Options()), timeout
+    )
+    clearance = outcome.clearance if outcome.is_cleared else None
+    value = getattr(clearance, "clearance", None)
+    if clearance is None or not isinstance(value, str) or not value.strip():
+        raise NormalChromeError("ChallengePage native acceptance returned no clearance")
+    response = await asyncio.wait_for(
+        candidate.get_cleared(CHALLENGE_PAGE_URL, clearance), timeout
+    )
+    html = response.text()
+    if (
+        response.status != 200
+        or not html.strip()
+        or not NativeCapture._accepted_page(html)
+        or not NativeCapture._same_origin(CHALLENGE_PAGE_URL, response.url)
+    ):
+        raise NormalChromeError("ChallengePage get_cleared did not return a normal HTTP 200 page")
+
+    control = native.Browser.from_json(dict(profile), None, None)
+    try:
+        negative = await asyncio.wait_for(
+            control.solve(CHALLENGE_PAGE_URL, options=native.Options()), timeout
+        )
+    except Exception:
+        return
+    negative_token = getattr(negative, "token", None)
+    if (
+        negative.is_cleared
+        or negative.clearance is not None
+        or (isinstance(negative_token, str) and bool(negative_token.strip()))
+    ):
+        raise NormalChromeError("ChallengePage fresh no-answers negative control succeeded")
+
+
+async def validate_native_candidate(
+    native: Any,
+    profile: Mapping[str, Any],
+    turnstile_answers: Mapping[str, Any],
+    challenge_answers: Mapping[str, Any],
+    *,
+    timeout: float,
+) -> dict[str, Any]:
+    """Require both native acceptances and both fresh-session negative controls."""
+    try:
+        await _turnstile_acceptance(
+            native, profile, turnstile_answers, challenge_answers, timeout
+        )
+        await _challenge_acceptance(
+            native, profile, turnstile_answers, challenge_answers, timeout
+        )
+    except NormalChromeError:
+        raise
+    except Exception:
+        raise NormalChromeError("Native candidate acceptance failed") from None
+    return {
+        "turnstile": {
+            "native_acceptance": "PASS",
+            "token_nonempty": True,
+            "negative_control": "PASS",
+        },
+        "challenge_page": {
+            "native_acceptance": "PASS",
+            "clearance_nonempty": True,
+            "get_cleared_status": 200,
+            "normal_page_nonempty": True,
+            "challenge_markers_absent": True,
+            "negative_control": "PASS",
+        },
+    }
+
+
+def _generate(capture_dir: Path) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
+    result = NativeCapture.generate_profile(capture_dir, base_profile=BASE_PROFILE)
+    if (
+        result.status is not NativeCapabilityStatus.AVAILABLE
+        or not isinstance(result.profile, Mapping)
+        or not isinstance(result.answers, Mapping)
+    ):
+        raise NormalChromeError("Native profile generation failed")
+    require_clean_donor(result.answers)
+    return result.profile, result.answers
+
+
+def _write_json(directory: Path, name: str, value: Mapping[str, Any]) -> None:
+    if name not in CANDIDATE_FILENAMES or name == "evidence.json":
+        raise NormalChromeError("Refusing a non-candidate artifact filename")
+    text = json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False)
+    (directory / name).write_text(text + "\n", encoding="utf-8")
+
+
+def _digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+async def run_candidate(
+    output_dir: str | Path,
+    *,
+    native: Any | None = None,
+    chrome_path: str | None = None,
+    wait_seconds: float = 45.0,
+    acceptance_timeout: float = 120.0,
+) -> dict[str, Any]:
+    """Execute the complete capture/acceptance transaction, then export once."""
+    output = Path(output_dir)
+    if output.exists():
+        raise NormalChromeError("Candidate output already exists")
+    if wait_seconds <= 0 or acceptance_timeout <= 0:
+        raise NormalChromeError("Capture and acceptance timeouts must be positive")
+    if native is None:
+        import cfsolve_auto_native as native_module
+
+        native = native_module
+    if not getattr(native, "_NATIVE_AVAILABLE", True):
+        raise NormalChromeError("Native extension is unavailable")
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".normal-chrome-", dir=output.parent) as temporary:
+        workspace = Path(temporary)
+        raw = workspace / "raw"
+        raw.mkdir()
+        staging = workspace / "candidate"
+        staging.mkdir()
+        try:
+            turnstile_dir = await capture_normal_session(
+                native,
+                TURNSTILE_URL,
+                raw / "turnstile",
+                chrome_path=chrome_path,
+                wait_seconds=wait_seconds,
+            )
+            challenge_dir = await capture_normal_session(
+                native,
+                CHALLENGE_PAGE_URL,
+                raw / "challenge-page",
+                chrome_path=chrome_path,
+                wait_seconds=wait_seconds,
+            )
+            frame = await capture_clean_frame(chrome_path, raw / "clean-frame")
+            turnstile_profile, turnstile_answers = _generate(turnstile_dir)
+            challenge_profile, challenge_answers = _generate(challenge_dir)
+            profile = compose_candidate_profile(
+                turnstile_profile,
+                challenge_profile,
+                turnstile_answers,
+                challenge_answers,
+                frame,
+            )
+            acceptance = await validate_native_candidate(
+                native,
+                profile,
+                turnstile_answers,
+                challenge_answers,
+                timeout=acceptance_timeout,
+            )
+            _write_json(staging, "profile.json", profile)
+            _write_json(staging, "turnstile-answers.json", turnstile_answers)
+            _write_json(staging, "challenge-page-answers.json", challenge_answers)
+            _write_json(staging, "clean-frame.json", frame)
+
+            # No candidate crosses this boundary until raw sessions, response
+            # bodies, isolated browser profiles and CA keys are actually gone.
+            shutil.rmtree(raw)
+            if raw.exists():
+                raise NormalChromeError("Raw capture cleanup failed")
+            evidence = {
+                "schema": "normal-chrome-candidate-evidence/v1",
+                "mode": "headed (not headless)",
+                "clean_frame": {
+                    "cdp": "debug-only attach",
+                    "webdriver": False,
+                    "validation": require_clean_frame(frame),
+                },
+                "acceptance": acceptance,
+                "raw_capture_cleaned": True,
+                "raw_artifacts_emitted": False,
+                "promotion": "not requested; experimental candidate only",
+                "sha256": {
+                    name: _digest(staging / name)
+                    for name in sorted(CANDIDATE_FILENAMES - {"evidence.json"})
+                },
+            }
+            evidence_text = json.dumps(
+                evidence, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False
+            )
+            (staging / "evidence.json").write_text(evidence_text + "\n", encoding="utf-8")
+            if {path.name for path in staging.iterdir()} != CANDIDATE_FILENAMES:
+                raise NormalChromeError("Candidate artifact allowlist failed")
+            staging.replace(output)
+            return evidence
+        except NormalChromeError:
+            raise
+        except Exception:
+            raise NormalChromeError("Normal-Chrome candidate capture failed") from None
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--execute",
+        action="store_true",
+        required=True,
+        help="explicitly authorize real browser and network execution",
+    )
+    parser.add_argument("--output", type=Path, default=Path("chrome-clean-candidate"))
+    parser.add_argument("--chrome", help="path to an installed normal Google Chrome")
+    parser.add_argument("--wait-seconds", type=float, default=45.0)
+    parser.add_argument("--acceptance-timeout", type=float, default=120.0)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        asyncio.run(
+            run_candidate(
+                args.output,
+                chrome_path=args.chrome,
+                wait_seconds=args.wait_seconds,
+                acceptance_timeout=args.acceptance_timeout,
+            )
+        )
+    except Exception:
+        print(
+            json.dumps(
+                {
+                    "status": "FAILED",
+                    "reason": "Normal-Chrome capture, acceptance, or negative control failed; no candidate was emitted.",
+                },
+                sort_keys=True,
+            )
+        )
+        return 1
+    print(
+        json.dumps(
+            {
+                "status": "PASS",
+                "candidate": str(args.output),
+                "mode": "headed (not headless)",
+                "webdriver": False,
+                "turnstile": "PASS",
+                "challenge_page": "PASS",
+                "negative_controls": "PASS",
+                "raw_artifacts_emitted": False,
+            },
+            sort_keys=True,
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

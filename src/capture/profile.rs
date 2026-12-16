@@ -41,7 +41,7 @@ use crate::stage2::interaction::{self, click};
 use crate::stage2::probes::ice;
 use crate::stage2::probes::media::Measurement;
 use crate::stage2::reference;
-use crate::stage2::registry::{Kind, Operation};
+use crate::stage2::registry::{AUDIT_PROBE, Kind, Operation};
 use crate::stage2::replay::Answers;
 
 /// Updates measured profile values from `recordings`. Returns notes about the sources used and data
@@ -689,6 +689,39 @@ impl GeneratedProfile {
     }
 }
 
+fn ensure_normal_browser_donor(answers: &Answers) -> Result<()> {
+    let audit = answers.probes.get(&AUDIT_PROBE).context(
+        "capture donor lacks the environment audit required to prove navigator.webdriver=false",
+    )?;
+    let groups = audit
+        .fields
+        .get(reference::ENVIRONMENT_AUDIT_GROUPS)
+        .and_then(JsValue::as_object)
+        .context("capture donor lacks the environment-audit groups")?;
+    let group = |name: &str| {
+        groups
+            .get(name)
+            .and_then(JsValue::as_array)
+            .is_some_and(|fields| {
+                fields
+                    .iter()
+                    .any(|field| field.as_str() == Some("n.webdriver"))
+            })
+    };
+    // T/F are value categories in the reference audit, not session-specific field names.
+    if group("T") {
+        bail!(
+            "capture donor reports navigator.webdriver=true; recapture with a normal non-automation browser instead of generating a Profile"
+        );
+    }
+    if !group("F") {
+        bail!(
+            "capture donor lacks explicit navigator.webdriver=false evidence; recapture with a normal non-automation browser"
+        );
+    }
+    Ok(())
+}
+
 /// Builds and validates a complete device profile + answers from a capture directory and a base
 /// template profile (used for unmeasured settings like TLS/HTTP2 and viewport layout).
 pub fn generate(
@@ -719,6 +752,7 @@ pub fn generate(
             Some(Answers::capture(&source, &program, payload))
         })
         .context("no session in the capture directory has a complete probe payload")??;
+    ensure_normal_browser_donor(&answers)?;
 
     let validated_answers: Answers = serde_json::from_value(serde_json::to_value(&answers)?)?;
     Browser::try_new(base_profile.clone(), Some(validated_answers), None)
@@ -737,6 +771,44 @@ mod tests {
 
     use super::*;
     use crate::capture::traffic::Request;
+
+    fn webdriver_answers(fields: Value) -> Answers {
+        let fields = serde_json::json!({ (reference::ENVIRONMENT_AUDIT_GROUPS): fields });
+        serde_json::from_value(serde_json::json!({
+            "reference": "f60d35ea941bf6cb",
+            "probes": {
+                AUDIT_PROBE.to_string(): { "duration": 1, "fields": fields }
+            },
+            "navigator": {}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn automation_donor_cannot_become_a_normal_browser_profile() {
+        let answers = webdriver_answers(serde_json::json!({
+            "T": ["isSecureContext", "n.webdriver"],
+            "F": []
+        }));
+        let error = ensure_normal_browser_donor(&answers).unwrap_err();
+        assert!(format!("{error:#}").contains("webdriver=true"));
+    }
+
+    #[test]
+    fn donor_without_explicit_clean_webdriver_evidence_fails_closed() {
+        let answers = webdriver_answers(serde_json::json!({ "T": [], "F": [] }));
+        let error = ensure_normal_browser_donor(&answers).unwrap_err();
+        assert!(format!("{error:#}").contains("webdriver=false"));
+    }
+
+    #[test]
+    fn clean_donor_with_webdriver_false_is_accepted() {
+        let answers = webdriver_answers(serde_json::json!({
+            "T": ["isSecureContext"],
+            "F": ["n.webdriver"]
+        }));
+        ensure_normal_browser_donor(&answers).unwrap();
+    }
 
     #[test]
     fn legacy_manual_profiles_cannot_load_fixed_authorization_credentials() {

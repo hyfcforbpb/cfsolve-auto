@@ -41,6 +41,9 @@ def main() -> None:
     edge = native.Browser.impersonate("edge-158-windows")
     if not edge.has_jsd_clean_frame():
         raise AssertionError("packaged Edge clean-frame is missing")
+    experimental = native.Browser.impersonate("safari-26-ios-jsd-webkit27-2-headless-experimental")
+    if not experimental.has_jsd_clean_frame():
+        raise AssertionError("packaged experimental WebKit clean-frame is missing")
     if not hasattr(native.Browser, "probe_egress"):
         raise AssertionError("maintenance egress API is missing")
     if not hasattr(native.Browser, "clear_fetched_with_cookie_sources"):

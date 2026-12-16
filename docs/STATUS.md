@@ -8,14 +8,14 @@ The complete audit scope, fixes, and remaining blockers are recorded in [RELEASE
 
 | Check | Command | Result |
 |-------|---------|--------|
-| Python test suite (3.12) | `.venv\Scripts\python.exe -m pytest -q` | **PASS** — 568 passed, 2 skipped after the full multi-agent release audit |
-| Python test suite (3.10) | `E:\code\cfsolve-auto\.agents\venvs\py310\Scripts\python.exe -m pytest -q` | **PASS** — 568 passed, 2 skipped on real Python 3.10.19 |
+| Python test suite (3.12) | `.venv\Scripts\python.exe -m pytest -q` | **PASS** — 608 passed, 2 skipped after the WebKit JSD and normal-Chrome Action additions |
+| Python test suite (3.10) | `E:\code\cfsolve-auto\.agents\venvs\py310\Scripts\python.exe -m pytest -q` | **PASS** — 608 passed, 2 skipped on real Python 3.10.19 |
 | Workflow contracts | `.venv\Scripts\python.exe -m pytest -q tests/test_workflows.py tests/profile_lab/test_workflow.py` | **PASS** — 44 passed, including read-only CI token permissions, matrices, native host architecture, locked/toolchain-pinned builds, tool discovery, interpreter isolation, artifact names, Action SHAs, and dependency gates |
 | actionlint | `actionlint 1.7.12` with ShellCheck and Pyflakes | **PASS** — all four workflows, 0 errors; YAML 1.2 parsing passed and all 20 Action references resolved to their pinned full SHAs |
 | Lockfile | `uv lock --check --offline` | **PASS** — current lockfile includes the optional curl dependency |
-| Native library | `cargo test --offline --all-features --locked` | **PASS** — 381 library + 4 capture-proxy + 3 challenge + 1 doctest |
+| Native library | `cargo test --offline --all-features --locked` | **PASS** — 384 library + 4 capture-proxy + 3 challenge + 1 doctest |
 | Python binding library | `cargo test --offline --manifest-path bindings/python/Cargo.toml --lib` | **PASS** — 8 tests including sink/proxy/CA and sensitive-repr boundaries |
-| ProfileLab offline tests | `uv run pytest tests/profile_lab -v` | **PASS** — 122 passed: registry, evidence, lifecycle, redaction, schema, fake native artifacts, CLI, real-driver fakes, smoke, and workflow contracts |
+| ProfileLab offline tests | `uv run pytest tests/profile_lab -q` | **PASS** — 212 passed: registry, evidence, lifecycle, redaction, schema, fake native artifacts, CLI, WebKit clean-frame, normal-Chrome donor/acceptance, and workflow contracts |
 | Playwright driver tests | `uv run pytest tests/profile_lab/test_playwright_driver.py -v` | **PASS** — 37 passed, including the shared-request retry-lifecycle regression |
 | Native backend tests | `.venv\Scripts\python.exe -m pytest tests/test_native_backend.py --no-header -q` | **PASS** — 27 passed in 0.08s |
 | Legacy binding tests | Wheel environment with `cfsolve_auto_native` aliased as `cfsolve` for the test process | **PASS** — 16 passed, 1 skipped; stale Chrome fails closed as asserted |
@@ -72,7 +72,7 @@ solve or other network operation was invoked.
 | Check | Command | Result | Notes |
 |-------|---------|--------|-------|
 | Native toolchain discovery | `& .\scripts\native-windows.ps1 -Task Check` | **PASS** | From the isolated `local-runtime-foundation` worktree, resolved the main `E:\code\cfsolve-auto\.agents` toolchain; validated signed Microsoft compiler/linker/SDK tools, libclang, NASM, Ninja, CMake, and generated the BOM-free CMake toolchain file. |
-| Rust tests | `& .\scripts\native-windows.ps1 -Task Test -Offline` | **PASS** | Locked all-features tests passed: 381 library tests, 4 capture-proxy tests, 3 challenge tests, and 1 doctest; 0 failures. |
+| Rust tests | `& .\scripts\native-windows.ps1 -Task Test -Offline` | **PASS** | Locked all-features tests passed: 384 library tests, 4 capture-proxy tests, 3 challenge tests, and 1 doctest; 0 failures. |
 | Clippy | `& .\scripts\native-windows.ps1 -Task Clippy` | **PASS** | Real runner execution of `cargo clippy --all-targets --all-features --locked -- -D warnings` exited 0 in 0.45s after the shared command-plan refactor. Only the existing btls-sys patch warnings were emitted. |
 | Maturin build | `& .\scripts\native-windows.ps1 -Task Wheel -Offline` | **PASS** | Maturin built `E:\code\cfsolve-auto\.agents\dist\cfsolve_python-0.1.5-cp312-cp312-win_amd64.whl` in 3m 08s with `CARGO_NET_OFFLINE=true` and the locked cache. Maturin included both `cfsolve_auto/**/*` and `cfsolve_auto_native/**/*`; the wheel contains the high-level runtime, native extension, type information, and profile resources. |
 | Unified wheel-only import | New `E:\code\cfsolve-auto\.agents\venvs\native-wheel-only` Python 3.12.1 environment | **PASS** | Only `cfsolve-python==0.1.5` is installed, using the wheel with `--no-deps`. From outside the repository, both packages imported from the venv's `site-packages`; `from cfsolve_auto import AutoSolver` succeeded; `_NATIVE_AVAILABLE=True`; direct Safari-profile construction and `CfsolveNativeBackend()._ensure_browser()` both returned `<class 'builtins.Browser'>`. |
@@ -113,6 +113,12 @@ solve or other network operation was invoked.
   Stable history is recovered across runs through the GitHub Artifacts API and
   includes the exact stable candidate and validation evidence. Candidate failure
   never automatically downgrades stable; rollback is a separate explicit input.
+- `chrome-clean-capture.yml` now provides an explicit opt-in GitHub-only path for
+  normal Chrome 160: no Playwright launch or `--enable-automation`, a clean-donor
+  `webdriver=false` gate, debug-only headed clean-frame capture, native Turnstile
+  and ChallengePage acceptance, fresh negative controls, and raw-capture cleanup.
+  Only five sanitized candidate files are uploaded. It never promotes stable and
+  has not yet been executed online in this update.
 - Release wheel verification covers every OS/Python matrix entry with native
   import and built-in Profile load checks. PyPI publication additionally requires
   the protected `production` environment. No publication has been run.
@@ -379,6 +385,36 @@ Packaged Edge resource SHA256 (source and wheel copies match):
 - `edge-158-windows.json`: `bbf370ab95c5cfa1d34ed8db979d69773d55e689df2401f8c10fc49ea80f5a77`
 - `edge-158-windows/answers.json`: `287bc8a619d82766cb953074d4a77d1de0991d2f9181345f2f4162f5a4393175`
 - `edge-158-windows/clean-frame.json`: `7e69f0c6e0dd8a941f8eb7d524f486e25887256e320cda0b160d80f6473cc388`
+
+### Experimental WebKit JSD Profile (2026-12-16)
+
+A new opt-in `safari-26-ios-jsd-webkit27-2-headless-experimental` Profile reuses the
+existing Safari answers and binds a real Playwright WebKit 27.2 clean-frame. Its
+source clean-frame SHA256 is `453fb61440114cc0e166c04d7ba0f5bacf7cf23140938fb566454a1564ceeb25`.
+The note explicitly records desktop headless mode, `webdriver=true`, and the
+intentional WebKit 27.2 / Safari 26.6.3 iOS version and platform mismatch. It is a
+BuyTea protocol experiment, not a stable Safari/Chrome identity.
+
+- Homepage: `cleared`, HTTP 200, 17,528 bytes, no challenge markers, 1.516 seconds.
+- Interstitial attempt 1: `cleared`, HTTP 200, 19,006 bytes, no markers, 102.375 seconds.
+- Interstitial attempt 2: `cleared`, HTTP 200, 19,006 bytes, no markers, 147.766 seconds.
+- Attempt 2's metadata-only artifact sequence proves orchestrator second POST,
+  clearance form, a JSD follow-up document, `jsd-payload`/`jsd-response`, and the
+  final normal document. Redacted placeholder byte counts are not original sizes.
+- `tools.profile_lab.jsd_clean_frame` regenerates a maintenance candidate from
+  `about:blank` without reading Cookie values. The production package does not
+  import Playwright. These new resources postdate the `3E73…8E` wheel; a rebuilt
+  wheel must verify the added Profile before it is considered packaged.
+
+The Chrome160 root-cause investigation also found that every older diagnostic
+Chrome donor recorded `n.webdriver` in the true group. `capture::profile::generate`
+now requires explicit `n.webdriver` in the false group and rejects true or missing
+evidence. A normal non-CDP/non-Playwright Chrome 160 window did reach real Turnstile
+success and produced a complete clean two-POST capture. Its candidate has **not**
+yet been promoted: the first three native replay attempts failed before navigation
+with TCP connect error 10060, while a same-target Safari control returned a token
+and the older Chrome160 transport reached the challenge. No Chrome native success
+is claimed from that candidate.
 
 ## Known Limitations
 

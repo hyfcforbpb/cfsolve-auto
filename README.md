@@ -368,6 +368,14 @@ sitekey + action + cdata + page_source + html/referrer_policy（适用时）
 
 独立、实验性的 `edge-158-windows` Profile 已加入 JSD-only 原生路径：动态解析当前 main.js、提交 clean-frame 报告并用同一会话验证最终页面。它在 BuyTea 首页获得真实 HTTP 200 清关，但其 Turnstile/interaction 仍被拒绝；clean-frame 明确来自 Headless Edge 且 `webdriver=true`，不是普通非 headless Chrome/Edge 身份，也不是通用 Chrome 修复或所有 JSD build 的兼容保证。
 
+另一个独立 opt-in `safari-26-ios-jsd-webkit27-2-headless-experimental` Profile 保留 Safari answers，并绑定真实 Playwright WebKit 27.2 clean-frame。它在 BuyTea 首页及 interstitial 均完成原生清关；interstitial 两次复测均为 HTTP 200、19,006 bytes、无 challenge 标记，阶段记录包含 `orchestrator-second-*`、clearance form、`jsd-payload` 和最终正常页。该 Profile 明确标注桌面 headless、`webdriver=true`、WebKit 27.2 与 Safari 26.6.3 iOS 传输/答案的版本及平台不匹配，只作为 BuyTea 协议实验，不是生产真实 Safari 身份或通用兼容声明。默认 Safari、AutoSolver 和生产浏览器无关约束不变。
+
+维护环境可用以下命令重新采集候选 clean-frame；命令只打开 `about:blank`，不读取 Cookie，不进入生产依赖，候选未经原生接受与负面对照不得替换 stable：
+
+```powershell
+python -m tools.profile_lab.jsd_clean_frame --output candidate-clean-frame.json --evidence candidate-evidence.json
+```
+
 
 ```python
 import asyncio

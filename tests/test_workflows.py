@@ -233,6 +233,7 @@ def test_release_verifies_installed_wheel_outside_source_tree() -> None:
     script = (REPO_ROOT / "scripts" / "verify_wheel.py").read_text(encoding="utf-8")
     assert '"cfsolve_auto.bundle"' in script
     assert '"cfsolve_auto_native._native"' in script
+    assert '"safari-26-ios-jsd-webkit27-2-headless-experimental"' in script
 
 
 def test_release_requires_full_ci_and_a_mainline_versioned_tag() -> None:

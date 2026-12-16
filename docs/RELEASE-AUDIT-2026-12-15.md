@@ -54,7 +54,7 @@ Production remains native-only. Browser/Playwright/CDP code is restricted to `to
 
 ## GitHub Execution Evidence
 
-- Private repository: `https://github.com/hyfcforbpb/cfsolve-auto`.
+- Repository: `https://github.com/hyfcforbpb/cfsolve-auto` (initially private; the user changed it to public on 2026-12-16).
 - Main CI run `49590794148` at `bb0591a`: Python 3.10–3.13, root and binding Cargo tests, Clippy, and CI Gate all passed.
 - Offline ProfileLab run `49575419324`: offline tests and the promotion/stable rollback gate passed; authorized capture and native acceptance were skipped, and stable was not modified.
 - Release run `49591591369`: 10/12 wheels built successfully (all Ubuntu/Windows plus macOS 3.10/3.12). macOS 3.11/3.13 were cancelled before steps after two queue waits, so verify-wheels did not run. PyPI publish was skipped.
