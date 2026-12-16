@@ -15,7 +15,7 @@ pub(crate) use decode::{decode_body, encode_body};
 pub use header_order::HeaderOrder;
 pub(crate) use header_order::RequestKind;
 pub use referrer::ReferrerPolicy;
-pub(crate) use requests::validate_cleared_origin;
+pub(crate) use requests::{challenge_body_uses_binary, validate_cleared_origin};
 pub use requests::{
     FetchOptions, GetResponse, Iframe, PageDocument, ScriptLoad, fetch_from_worker, fetch_iframe,
     fetch_image, fetch_jsd_script, fetch_orchestrator, fetch_page_image, fetch_script, get,

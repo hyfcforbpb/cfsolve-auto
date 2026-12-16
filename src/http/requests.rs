@@ -270,6 +270,28 @@ pub async fn post_jsd(
         .context("sending the JSD one-shot POST")
 }
 
+/// Returns whether the active Profile's fixed measured Content-Type for the selected request
+/// kind has MIME main type `application/octet-stream` (ASCII case-insensitive, parameters
+/// after `;` are ignored). Selects `ChallengePost` when `orchestrator` is false,
+/// `OrchestratorPost` when true. Missing order or other values default to false for legacy
+/// compatibility. Does not override any Profile/default headers.
+pub(crate) fn challenge_body_uses_binary(client: &BrowserClient, orchestrator: bool) -> bool {
+    let kind = if orchestrator {
+        RequestKind::OrchestratorPost
+    } else {
+        RequestKind::ChallengePost
+    };
+    client
+        .requests
+        .headers
+        .fixed_content_type(kind)
+        .is_some_and(|ct| {
+            ct.split(';')
+                .next()
+                .is_some_and(|main| main.trim().eq_ignore_ascii_case("application/octet-stream"))
+        })
+}
+
 /// Posts an encoded challenge body to `post_url` from `document` using `referer`. Does not
 /// follow redirects, preserving the response for the caller.
 async fn encoded_post(
@@ -279,7 +301,7 @@ async fn encoded_post(
     referer: &str,
     post_url: &Url,
     cf_chl: &str,
-    encoded_body: String,
+    encoded_body: Vec<u8>,
 ) -> Result<Response, wreq::Error> {
     let length = encoded_body.len().to_string();
     let origin = document.origin().ascii_serialization();
@@ -302,7 +324,7 @@ pub async fn post_orchestrator(
     page: &Url,
     post_url: &Url,
     cf_chl: &str,
-    encoded_body: String,
+    encoded_body: Vec<u8>,
 ) -> Result<Response> {
     encoded_post(
         client,
@@ -469,7 +491,7 @@ pub async fn post_challenge(
     iframe: &Iframe,
     post_url: &Url,
     cf_chl: &str,
-    encoded_body: String,
+    encoded_body: Vec<u8>,
 ) -> Result<Response> {
     let referer = iframe_referrer(client, iframe);
     encoded_post(
@@ -573,7 +595,15 @@ mod tests {
     struct Received {
         /// The request line and headers, each ending in CRLF.
         head: String,
-        body: String,
+        body: Vec<u8>,
+    }
+
+    /// Returns the value of the first header with the given name (case-insensitive), if present.
+    fn header_value<'head>(head: &'head str, name: &str) -> Option<&'head str> {
+        head.lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim())
     }
 
     fn read_request(stream: &mut TcpStream) -> Received {
@@ -592,7 +622,6 @@ mod tests {
             .map_or(0, |(_, value)| value.trim().parse().unwrap());
         let mut body = vec![0; length];
         reader.read_exact(&mut body).unwrap();
-        let body = String::from_utf8(body).unwrap();
         Received { head, body }
     }
 
@@ -786,7 +815,7 @@ mod tests {
             .await
             .unwrap();
         let url = iframe.url.join("/resource").unwrap();
-        post_challenge(client, &iframe, &url, "token", "body".into())
+        post_challenge(client, &iframe, &url, "token", b"body".to_vec())
             .await
             .unwrap();
         fetch_image(client, &iframe, &url).await.unwrap();
@@ -961,13 +990,13 @@ mod tests {
             &iframe,
             &iframe.url.join("/fo/build/ray/token").unwrap(),
             "token",
-            "abc+$-123".into(),
+            b"abc+$-123".to_vec(),
         )
         .await
         .unwrap();
         assert_eq!(response.status().as_u16(), 302);
         let Received { head, body } = server.join().unwrap().remove(0);
-        assert_eq!(body, "abc+$-123");
+        assert_eq!(body, b"abc+$-123");
         let headers = head.to_ascii_lowercase();
         for expected in [
             "content-type: text/plain;charset=utf-8",
@@ -1006,9 +1035,9 @@ mod tests {
         assert!(received[0].head.starts_with("POST /submit "));
         assert!(received[1].head.starts_with("POST /repeat "));
         assert!(received[2].head.starts_with("GET /cleared "));
-        assert_eq!(received[0].body, "token=secret");
-        assert_eq!(received[1].body, "token=secret");
-        assert_eq!(received[2].body, "");
+        assert_eq!(received[0].body, b"token=secret");
+        assert_eq!(received[1].body, b"token=secret");
+        assert_eq!(received[2].body, b"");
         let redirected_get = received[2].head.to_ascii_lowercase();
         assert!(
             !redirected_get.contains("content-type:"),
@@ -1094,5 +1123,221 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("5 redirects"), "{error:#}");
         assert_eq!(server.join().unwrap().len(), 6);
+    }
+
+    /// Creates a `BrowserClient` whose Profile uses `application/octet-stream` for both
+    /// `ChallengePost` and `OrchestratorPost`, with all other headers matching the default
+    /// Safari profile.
+    fn binary_client() -> BrowserClient {
+        let mut profile: serde_json::Value =
+            serde_json::from_str(include_str!("../../profiles/safari-26-ios.json")).unwrap();
+        let requests = profile
+            .pointer_mut("/transport/requests/headers")
+            .unwrap()
+            .as_object_mut()
+            .unwrap();
+        for kind in ["challenge_post", "orchestrator_post"] {
+            let entries = requests.get_mut(kind).unwrap().as_array_mut().unwrap();
+            for entry in entries.iter_mut() {
+                if entry.as_str().unwrap().starts_with("content-type:") {
+                    *entry = serde_json::Value::String(
+                        "content-type: application/octet-stream".to_owned(),
+                    );
+                }
+            }
+        }
+        let requests: Requests = serde_json::from_value(profile["transport"]["requests"].clone())
+            .expect("binary profile requests are valid");
+        BrowserClient {
+            http: Client::new(),
+            jar: std::sync::Arc::default(),
+            own: HeaderMap::new(),
+            requests,
+            engine: Engine::WebKit,
+        }
+    }
+
+    #[test]
+    fn challenge_body_uses_binary_defaults_to_false_for_text_profiles() {
+        let client = BrowserClient::from_http(Client::new());
+        // The default Safari profile uses text/plain for both POST kinds.
+        assert!(!challenge_body_uses_binary(&client, false));
+        assert!(!challenge_body_uses_binary(&client, true));
+    }
+
+    #[test]
+    fn challenge_body_uses_binary_returns_true_for_binary_profile() {
+        let client = binary_client();
+        assert!(challenge_body_uses_binary(&client, false));
+        assert!(challenge_body_uses_binary(&client, true));
+    }
+
+    #[test]
+    fn challenge_body_uses_binary_accepts_parameters_and_case() {
+        // Build a profile with parameters and mixed case.
+        let mut profile: serde_json::Value =
+            serde_json::from_str(include_str!("../../profiles/safari-26-ios.json")).unwrap();
+        let requests = profile
+            .pointer_mut("/transport/requests/headers")
+            .unwrap()
+            .as_object_mut()
+            .unwrap();
+        for kind in ["challenge_post", "orchestrator_post"] {
+            let entries = requests.get_mut(kind).unwrap().as_array_mut().unwrap();
+            for entry in entries.iter_mut() {
+                if entry.as_str().unwrap().starts_with("content-type:") {
+                    *entry = serde_json::Value::String(
+                        "content-type: Application/Octet-Stream; charset=binary".to_owned(),
+                    );
+                }
+            }
+        }
+        let requests: Requests = serde_json::from_value(profile["transport"]["requests"].clone())
+            .expect("binary profile requests are valid");
+        let client = BrowserClient {
+            http: Client::new(),
+            jar: std::sync::Arc::default(),
+            own: HeaderMap::new(),
+            requests,
+            engine: Engine::WebKit,
+        };
+        assert!(challenge_body_uses_binary(&client, false));
+        assert!(challenge_body_uses_binary(&client, true));
+    }
+
+    #[test]
+    fn challenge_body_uses_binary_rejects_similar_mime_types() {
+        let mut profile: serde_json::Value =
+            serde_json::from_str(include_str!("../../profiles/safari-26-ios.json")).unwrap();
+        let requests = profile
+            .pointer_mut("/transport/requests/headers")
+            .unwrap()
+            .as_object_mut()
+            .unwrap();
+        for kind in ["challenge_post", "orchestrator_post"] {
+            let entries = requests.get_mut(kind).unwrap().as_array_mut().unwrap();
+            for entry in entries.iter_mut() {
+                if entry.as_str().unwrap().starts_with("content-type:") {
+                    *entry = serde_json::Value::String(
+                        "content-type: application/octet-stream-evil".to_owned(),
+                    );
+                }
+            }
+        }
+        let requests: Requests = serde_json::from_value(profile["transport"]["requests"].clone())
+            .expect("binary profile requests are valid");
+        let client = BrowserClient {
+            http: Client::new(),
+            jar: std::sync::Arc::default(),
+            own: HeaderMap::new(),
+            requests,
+            engine: Engine::WebKit,
+        };
+        assert!(!challenge_body_uses_binary(&client, false));
+        assert!(!challenge_body_uses_binary(&client, true));
+    }
+
+    #[tokio::test]
+    async fn post_challenge_sends_exact_raw_bytes_with_matching_content_length() {
+        let (address, server) = serve(vec![
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        ]);
+        let iframe = Iframe {
+            url: Url::parse(&format!("http://{address}/iframe")).unwrap(),
+            html: String::new(),
+            navigation: ResponseMetrics::default(),
+        };
+        let client = BrowserClient::from_http(Client::new());
+        let raw_bytes: Vec<u8> = vec![0x00, 0x01, 0xFF, 0xFE, 0x80, 0x7F, 0x0A, 0x0D];
+        let expected_len = raw_bytes.len();
+        let response = post_challenge(
+            &client,
+            &iframe,
+            &iframe.url.join("/fo/build/ray/token").unwrap(),
+            "token",
+            raw_bytes.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        let Received { head, body } = server.join().unwrap().remove(0);
+        // The body must be exact raw bytes, not a lossy UTF-8 conversion.
+        assert_eq!(body, raw_bytes);
+        let content_length = header_value(&head, "content-length")
+            .expect("Content-Length header must be present");
+        assert_eq!(
+            content_length,
+            expected_len.to_string(),
+            "Content-Length must exactly match raw byte count"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_orchestrator_sends_exact_raw_bytes_with_matching_content_length() {
+        let (address, server) = serve(vec![
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        ]);
+        let client = BrowserClient::from_http(Client::new());
+        let page = Url::parse(&format!("http://{address}/page")).unwrap();
+        let raw_bytes: Vec<u8> = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0xFF];
+        let expected_len = raw_bytes.len();
+        let response = post_orchestrator(
+            &client,
+            &page,
+            &page.join("/fo/build/ray/token").unwrap(),
+            "token",
+            raw_bytes.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        let Received { head, body } = server.join().unwrap().remove(0);
+        assert_eq!(body, raw_bytes);
+        let content_length = header_value(&head, "content-length")
+            .expect("Content-Length header must be present");
+        assert_eq!(
+            content_length,
+            expected_len.to_string(),
+            "Content-Length must exactly match raw byte count"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_challenge_legacy_text_body_preserves_byte_for_byte_behavior() {
+        let (address, server) = serve(vec![
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        ]);
+        let iframe = Iframe {
+            url: Url::parse(&format!("http://{address}/iframe")).unwrap(),
+            html: String::new(),
+            navigation: ResponseMetrics::default(),
+        };
+        let client = BrowserClient::from_http(Client::new());
+        let text_body = "abc+$-123";
+        let response = post_challenge(
+            &client,
+            &iframe,
+            &iframe.url.join("/fo/build/ray/token").unwrap(),
+            "token",
+            text_body.as_bytes().to_vec(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        let Received { head, body } = server.join().unwrap().remove(0);
+        assert_eq!(body, text_body.as_bytes());
+        let content_type = header_value(&head, "content-type")
+            .expect("Content-Type header must be present");
+        assert_eq!(
+            content_type, "text/plain;charset=UTF-8",
+            "legacy text Content-Type must be preserved"
+        );
+        let content_length = header_value(&head, "content-length")
+            .expect("Content-Length header must be present");
+        assert_eq!(
+            content_length,
+            text_body.len().to_string(),
+            "Content-Length must exactly match text byte count"
+        );
     }
 }

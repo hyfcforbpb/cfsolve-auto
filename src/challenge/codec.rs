@@ -78,7 +78,13 @@ impl Codec {
     }
 
     #[must_use]
-    pub(crate) fn encode(&self, payload: &JsObject, mut seed: [u8; SEED_LENGTH]) -> String {
+    pub(crate) fn encode(&self, payload: &JsObject, seed: [u8; SEED_LENGTH]) -> String {
+        self.envelope(payload, seed).encode(&self.alphabet)
+    }
+
+    /// Builds and encrypts one frame, then wraps its seed once for either wire representation.
+    #[must_use]
+    pub(crate) fn envelope(&self, payload: &JsObject, mut seed: [u8; SEED_LENGTH]) -> Envelope {
         let mut frame = frame(payload);
         let padded = frame.len().next_multiple_of(BLOCK_LENGTH);
         let padding = (padded - frame.len()) as u8;
@@ -92,7 +98,6 @@ impl Codec {
             padding,
             frame,
         }
-        .encode(&self.alphabet)
     }
 }
 
@@ -422,12 +427,16 @@ mod tests {
     }
 
     #[test]
-    fn wire_decode_rejects_malformed_raw_binary() {
+    fn wire_decode_rejects_malformed_text_and_raw_binary() {
         let engine = engine(ALPHABET).unwrap();
         let raw = raw_wire_fixture();
         let mut bad_padding = raw.clone();
         bad_padding[SEED_LENGTH] = 8;
+        let mut bad_text = engine.encode(&raw).into_bytes();
+        bad_text[0] = b'!';
         for body in [
+            bad_text,
+            b"not base64!".to_vec(),
             raw[..SEED_LENGTH - 1].to_vec(),
             raw[..SEED_LENGTH].to_vec(),
             raw[..raw.len() - 1].to_vec(),
@@ -435,7 +444,7 @@ mod tests {
         ] {
             assert!(
                 Envelope::decode_wire(&body, &engine).is_err(),
-                "accepted a malformed raw envelope"
+                "accepted a malformed text or raw envelope"
             );
         }
     }

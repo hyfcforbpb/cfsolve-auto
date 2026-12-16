@@ -706,16 +706,32 @@ mod tests {
     }
 
     #[test]
-    fn names_an_arrow_function_runner_with_the_same_vm_shape() {
-        let parsed = ParsedScript::parse(
-            "t",
-            "function f(O) { class M {} function run(m, pc, key, cells) {} \
-             O.vlJM8 = (p) => run(new M(p), 0, 238, []); }",
-        )
-        .unwrap();
-        let script = parsed.script();
-        assert_eq!(runner_name(script).as_deref(), Some("vlJM8"));
-        assert_eq!(find(script).unwrap().entry, Position::new(0, 238));
+    fn function_and_arrow_runners_preserve_class_run_and_entry_validation() {
+        for (runner, valid) in [
+            ("function(p) { return run(new M(p), 0, 238, []); }", true),
+            ("(p) => run(new M(p), 0, 238, [])", true),
+            ("(p) => { return run(new M(p), 0, 238, []); }", true),
+            ("(p) => { var a; return run(new M(p), 0, 238, []); }", true),
+            ("(p) => { var a = g(); return run(new M(p), 0, 238, []); }", false),
+            ("(p) => run(M(p), 0, 238, [])", false),
+            ("(p) => run(new M(p), 0, 238)", false),
+        ] {
+            let source = format!(
+                "function f(O) {{ class M {{}} function run(m, pc, key, cells) {{}} \
+                 O.vlJM8 = {runner}; }}"
+            );
+            let parsed = ParsedScript::parse("t", &source).unwrap();
+            let script = parsed.script();
+            let found = find(script);
+            assert_eq!(found.is_ok(), valid, "{source}");
+            if valid {
+                let found = found.unwrap();
+                assert_eq!(found.entry, Position::new(0, 238), "{source}");
+                assert_eq!(found.class.id.as_ref().unwrap().name, "M");
+                assert_eq!(found.run.id.as_ref().unwrap().name, "run");
+                assert_eq!(runner_name(script).as_deref(), Some("vlJM8"));
+            }
+        }
     }
 
     #[test]

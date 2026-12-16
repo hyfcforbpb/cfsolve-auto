@@ -49,6 +49,7 @@
 ### Task 2: Native byte-body HTTP and diagnostics
 
 **Files:**
+- Modify: `src/http.rs` (crate-visible helper re-export only)
 - Modify: `src/http/requests.rs`
 - Modify: `src/session/channel.rs`
 - Modify: `src/session/widget.rs`
@@ -56,6 +57,7 @@
 
 **Interfaces:**
 - Consumes: Task 1 `EncodedBody` and `SessionEncoder::encode`.
+- Produces: `challenge_body_uses_binary(client: &BrowserClient, orchestrator: bool) -> bool`, selecting `ChallengePost` when false and `OrchestratorPost` when true; compare the trimmed MIME main type exactly (case-insensitive), allowing `;` parameters and rejecting lookalike suffixes.
 - Produces: `post_challenge`/`post_orchestrator` accepting byte bodies; Profile-driven binary selection for `ChallengePost` versus `OrchestratorPost`.
 - Produces: request diagnostics that retain legacy text bodies but never lossy-convert raw bodies; binary request Content-Type is `application/octet-stream`.
 

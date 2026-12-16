@@ -9,7 +9,7 @@ use url::Url;
 use super::Sink;
 use super::timing::{self, Timer};
 use crate::challenge::codec;
-use crate::challenge::program::SessionEncoder;
+use crate::challenge::program::{EncodedBody, SessionEncoder};
 use crate::challenge::source::InitialRequest;
 use crate::error::Refused;
 use crate::http::{self, BrowserClient, Iframe};
@@ -113,20 +113,28 @@ impl Channel<'_> {
         self.post(body, stage).await
     }
 
+    /// Selects the byte representation for the given origin and profile.
+    fn select_bytes(client: &BrowserClient, origin: &Origin<'_>, body: &EncodedBody) -> Vec<u8> {
+        let orchestrator = matches!(origin, Origin::Page(_));
+        let binary = http::challenge_body_uses_binary(client, orchestrator);
+        body.bytes(binary).to_vec()
+    }
+
     /// Posts encoded `body` and decodes the returned program. Saves each part of the response
     /// before checking it, so failures leave diagnostics.
-    pub(super) async fn post(&self, body: String, stage: Stage) -> Result<PostResult> {
+    pub(super) async fn post(&self, body: EncodedBody, stage: Stage) -> Result<PostResult> {
         use base64::Engine as _;
 
         let (client, sink, request) = (self.client, self.sink, self.request);
         let (url, cf_chl) = (&request.url, &request.cf_chl);
         let name = format!("{}response", stage.prefix());
         let timer = Timer::start();
+        let bytes = Self::select_bytes(client, &self.origin, &body);
         let response = match self.origin {
             Origin::Iframe(iframe) => {
-                http::post_challenge(client, iframe, url, cf_chl, body).await?
+                http::post_challenge(client, iframe, url, cf_chl, bytes).await?
             }
-            Origin::Page(page) => http::post_orchestrator(client, page, url, cf_chl, body).await?,
+            Origin::Page(page) => http::post_orchestrator(client, page, url, cf_chl, bytes).await?,
         };
         let waiting_ms = timer.elapsed_ms();
         let status = response.status();
@@ -168,5 +176,112 @@ impl Channel<'_> {
             received_ms,
             fetch,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use wreq::Client;
+    use wreq::header::HeaderMap;
+
+    use super::*;
+    use crate::challenge::program::EncodedBody;
+    use crate::engine::Engine;
+    use crate::http::{BrowserClient, Requests};
+
+    /// Creates a `BrowserClient` whose Profile uses `application/octet-stream` for both
+    /// `ChallengePost` and `OrchestratorPost`.
+    fn binary_client() -> Arc<BrowserClient> {
+        let mut profile: serde_json::Value =
+            serde_json::from_str(include_str!("../../profiles/safari-26-ios.json")).unwrap();
+        let requests = profile
+            .pointer_mut("/transport/requests/headers")
+            .unwrap()
+            .as_object_mut()
+            .unwrap();
+        for kind in ["challenge_post", "orchestrator_post"] {
+            let entries = requests.get_mut(kind).unwrap().as_array_mut().unwrap();
+            for entry in entries.iter_mut() {
+                if entry.as_str().unwrap().starts_with("content-type:") {
+                    *entry = serde_json::Value::String(
+                        "content-type: application/octet-stream".to_owned(),
+                    );
+                }
+            }
+        }
+        let requests: Requests = serde_json::from_value(profile["transport"]["requests"].clone())
+            .expect("binary profile requests are valid");
+        Arc::new(BrowserClient {
+            http: Client::new(),
+            jar: Arc::default(),
+            own: HeaderMap::new(),
+            requests,
+            engine: Engine::WebKit,
+        })
+    }
+
+    fn text_client() -> Arc<BrowserClient> {
+        Arc::new(BrowserClient::from_http(Client::new()))
+    }
+
+    fn test_body() -> EncodedBody {
+        EncodedBody::from_parts(
+            "base64text".to_owned(),
+            vec![0x00, 0xFF, 0x80, 0x01],
+        )
+    }
+
+    #[test]
+    fn channel_select_bytes_uses_raw_for_binary_iframe_origin() {
+        let client = binary_client();
+        let body = test_body();
+        let iframe = Iframe {
+            url: Url::parse("https://example.com/iframe").unwrap(),
+            html: String::new(),
+            navigation: crate::http::ResponseMetrics::default(),
+        };
+        let origin = Origin::Iframe(&iframe);
+        let bytes = Channel::select_bytes(&client, &origin, &body);
+        assert_eq!(bytes, body.bytes(true));
+        assert_ne!(bytes, body.bytes(false));
+    }
+
+    #[test]
+    fn channel_select_bytes_uses_raw_for_binary_orchestrator_origin() {
+        let client = binary_client();
+        let body = test_body();
+        let page = Url::parse("https://example.com/page").unwrap();
+        let origin = Origin::Page(&page);
+        let bytes = Channel::select_bytes(&client, &origin, &body);
+        assert_eq!(bytes, body.bytes(true));
+        assert_ne!(bytes, body.bytes(false));
+    }
+
+    #[test]
+    fn channel_select_bytes_uses_text_for_text_iframe_origin() {
+        let client = text_client();
+        let body = test_body();
+        let iframe = Iframe {
+            url: Url::parse("https://example.com/iframe").unwrap(),
+            html: String::new(),
+            navigation: crate::http::ResponseMetrics::default(),
+        };
+        let origin = Origin::Iframe(&iframe);
+        let bytes = Channel::select_bytes(&client, &origin, &body);
+        assert_eq!(bytes, body.bytes(false));
+        assert_ne!(bytes, body.bytes(true));
+    }
+
+    #[test]
+    fn channel_select_bytes_uses_text_for_text_orchestrator_origin() {
+        let client = text_client();
+        let body = test_body();
+        let page = Url::parse("https://example.com/page").unwrap();
+        let origin = Origin::Page(&page);
+        let bytes = Channel::select_bytes(&client, &origin, &body);
+        assert_eq!(bytes, body.bytes(false));
+        assert_ne!(bytes, body.bytes(true));
     }
 }

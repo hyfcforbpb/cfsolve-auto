@@ -18,7 +18,7 @@ use oxc::semantic::{ScopeFlags, SymbolId};
 use serde::Serialize;
 use url::Url;
 
-use crate::challenge::codec::{Codec, KEY_LENGTH, SEED_LENGTH};
+use crate::challenge::codec::{Codec, KEY_LENGTH, SEED_LENGTH, WireFormat};
 use crate::challenge::expression;
 use crate::challenge::installed::{self, Installed};
 use crate::challenge::merge::Mapping;
@@ -617,6 +617,36 @@ impl<'a> Visit<'a> for Components<'_, 'a> {
     }
 }
 
+/// One encrypted envelope in its equivalent legacy base64 and raw binary representations.
+pub struct EncodedBody {
+    text: String,
+    raw: Vec<u8>,
+}
+
+impl EncodedBody {
+    /// The legacy base64 request body.
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Base64 text bytes for a text request, or the exact envelope bytes for a binary request.
+    #[must_use]
+    pub fn bytes(&self, binary: bool) -> &[u8] {
+        if binary {
+            &self.raw
+        } else {
+            self.text.as_bytes()
+        }
+    }
+
+    /// Creates an `EncodedBody` from explicit text and raw parts for testing.
+    #[cfg(test)]
+    pub(crate) fn from_parts(text: String, raw: Vec<u8>) -> Self {
+        Self { text, raw }
+    }
+}
+
 /// Encoder state shared by all session POSTs. The browser generates one seed; each payload's
 /// padding length selects a symmetric key from that seed.
 pub struct SessionEncoder {
@@ -626,15 +656,77 @@ pub struct SessionEncoder {
 
 impl SessionEncoder {
     #[must_use]
-    pub fn encode(&self, payload: &Payload) -> String {
-        self.codec.encode(payload, self.seed)
+    pub fn encode(&self, payload: &Payload) -> EncodedBody {
+        let envelope = self.codec.envelope(payload, self.seed);
+        EncodedBody {
+            text: envelope.encode(&self.codec.alphabet),
+            raw: envelope.encode_wire(WireFormat::Raw, &self.codec.alphabet),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine;
+
     use super::*;
+    use crate::challenge::codec::{Envelope, WireFormat, engine};
     use crate::js::ast::ParsedScript;
+
+    const ALPHABET: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    fn session_encoder() -> SessionEncoder {
+        let modulus = BigUint::from(1u8) << (SEED_LENGTH * 8 - 1);
+        let codec = Codec::try_new(ALPHABET, modulus, [7; KEY_LENGTH], 2).unwrap();
+        SessionEncoder {
+            codec,
+            seed: [11; SEED_LENGTH],
+        }
+    }
+
+    #[test]
+    fn encoded_body_exposes_one_envelope_as_legacy_text_and_raw_bytes() {
+        let encoder = session_encoder();
+        let payload = Payload::from_iter([("answer".to_owned(), JsValue::from("native"))]);
+        let body = encoder.encode(&payload);
+        let legacy = encoder.codec.encode(&payload, encoder.seed);
+        assert_eq!(body.text(), legacy);
+        assert_eq!(body.bytes(false), legacy.as_bytes());
+
+        let raw = body.bytes(true);
+        assert_ne!(raw, legacy.as_bytes());
+        assert_eq!(engine(ALPHABET).unwrap().encode(raw), legacy);
+        let (text_decoded, text_format) =
+            Envelope::decode_wire(body.bytes(false), &encoder.codec.alphabet).unwrap();
+        let (raw_decoded, raw_format) =
+            Envelope::decode_wire(raw, &encoder.codec.alphabet).unwrap();
+        assert!(matches!(text_format, WireFormat::Base64));
+        assert!(matches!(raw_format, WireFormat::Raw));
+        assert_eq!(
+            text_decoded.encode_wire(text_format, &encoder.codec.alphabet),
+            body.bytes(false)
+        );
+        assert_eq!(
+            raw_decoded.encode_wire(raw_format, &encoder.codec.alphabet),
+            raw
+        );
+        assert_eq!(
+            text_decoded.encode_wire(WireFormat::Raw, &encoder.codec.alphabet),
+            raw_decoded.encode_wire(WireFormat::Raw, &encoder.codec.alphabet)
+        );
+
+        let mut seed = encoder.seed;
+        seed[0] = encoder.codec.seed_marker;
+        assert_eq!(raw_decoded.wrapped_seed, text_decoded.wrapped_seed);
+        assert_eq!(
+            raw_decoded.wrapped_seed,
+            crate::challenge::codec::wrap_seed(&seed, &encoder.codec.modulus)
+        );
+        assert_eq!(
+            raw_decoded.payload(&seed, &encoder.codec.secret).unwrap(),
+            serde_json::json!({"answer": "native"})
+        );
+    }
 
     /// Whether the first statement of `source` defines the global `P3`.
     fn defines_p3(source: &str) -> bool {

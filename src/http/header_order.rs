@@ -210,6 +210,20 @@ impl HeaderOrder {
         self.0.get(&kind).map(Vec::as_slice)
     }
 
+    /// The fixed Content-Type for `kind` requests, if the profile specifies one.
+    #[must_use]
+    pub(super) fn fixed_content_type(&self, kind: RequestKind) -> Option<&str> {
+        let slots = self.get(kind)?;
+        for slot in slots {
+            if let Slot::Fixed(name, value) = slot
+                && name.as_str().eq_ignore_ascii_case("content-type")
+            {
+                return value.to_str().ok();
+            }
+        }
+        None
+    }
+
     /// Checks that browser headers in `own` supply values for bare names that no request
     /// supplies.
     pub(super) fn check_own(&self, own: &HeaderMap) -> Result<()> {

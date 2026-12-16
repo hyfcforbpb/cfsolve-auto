@@ -14,7 +14,7 @@ use super::timing::Timer;
 use super::{Sink, interaction, probes};
 use crate::browser::{Page, Solve};
 use crate::challenge::orchestrator::ChallengePage;
-use crate::challenge::program::{ExtractedProgram, PreparedSession, SessionEncoder};
+use crate::challenge::program::{EncodedBody, ExtractedProgram, PreparedSession, SessionEncoder};
 use crate::challenge::source::InitialRequest;
 use crate::embedding_page::extra_params;
 use crate::embedding_page::page::Widget;
@@ -114,7 +114,7 @@ pub(crate) async fn prepare(client: &BrowserClient, sink: &dyn Sink, iframe: Url
     let fetched = initial::fetch(client, sink, iframe, None).await?;
     let program = PreparedSession::try_new(&fetched.source, &fetched.iframe.url)?.into_program();
     save_encoder(sink, &program)?;
-    save_request(sink, &program.request, &fetched.iframe.url, None)?;
+    save_request(sink, client, &program.request, &fetched.iframe.url, None)?;
     sink.progress(
         "Prepared the session encoder and payload field map; no payload was built, so no POST was sent",
     );
@@ -335,7 +335,7 @@ async fn start_widget<'caller>(
     save_encoder(sink, &program)?;
     let encoder = program.session_encoder()?;
     let body = encoder.encode(&merged.first);
-    save_request(sink, &program.request, &fetched.iframe.url, Some(&body))?;
+    save_request(sink, client, &program.request, &fetched.iframe.url, Some(&body))?;
     let channel = Channel {
         client,
         sink,
@@ -391,20 +391,35 @@ fn save_encoder(sink: &dyn Sink, program: &ExtractedProgram) -> Result<()> {
 /// Saves the first-payload request for `iframe_url`, including `body` once built.
 fn save_request(
     sink: &dyn Sink,
+    client: &BrowserClient,
     request: &InitialRequest,
     iframe_url: &Url,
-    body: Option<&str>,
+    body: Option<&EncodedBody>,
 ) -> Result<()> {
+    let binary = http::challenge_body_uses_binary(client, false);
+    let content_type = if binary {
+        "application/octet-stream"
+    } else {
+        "text/plain;charset=UTF-8"
+    };
+    let body_text = body.map(|b| {
+        if binary {
+            // Binary bodies are not emitted as lossy strings; record only the length.
+            format!("<{} raw bytes>", b.bytes(true).len())
+        } else {
+            b.text().to_owned()
+        }
+    });
     let saved = RequestJson {
         url: request.url.as_str(),
         iframe_url: iframe_url.as_str(),
         headers: RequestHeaders {
             cf_chl: &request.cf_chl,
             cf_chl_ra: "0",
-            content_type: "text/plain;charset=UTF-8",
+            content_type,
         },
         options: &request.options,
-        body,
+        body: body_text.as_deref(),
     };
     sink.json("request.json", &saved)?;
     sink.progress("Saved fresh iframe and JavaScript");
@@ -663,6 +678,160 @@ mod tests {
                 })
             ),
             "{error:#}"
+        );
+    }
+
+    /// A recording sink that captures saved artifacts for assertion.
+    struct RecordingSink {
+        artifacts: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
+    }
+
+    impl RecordingSink {
+        fn new() -> Self {
+            Self {
+                artifacts: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn get(&self, name: &str) -> Option<Vec<u8>> {
+            self.artifacts
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, data)| data.clone())
+        }
+    }
+
+    impl super::Sink for RecordingSink {
+        fn artifact(&self, name: &str, contents: &[u8]) -> anyhow::Result<()> {
+            self.artifacts
+                .lock()
+                .unwrap()
+                .push((name.to_owned(), contents.to_vec()));
+            Ok(())
+        }
+
+        fn progress(&self, _: &str) {}
+    }
+
+    /// Creates a `BrowserClient` whose Profile uses `application/octet-stream` for both
+    /// `ChallengePost` and `OrchestratorPost`.
+    fn binary_client() -> BrowserClient {
+        use wreq::header::HeaderMap;
+
+        let mut profile: serde_json::Value =
+            serde_json::from_str(include_str!("../../profiles/safari-26-ios.json")).unwrap();
+        let requests = profile
+            .pointer_mut("/transport/requests/headers")
+            .unwrap()
+            .as_object_mut()
+            .unwrap();
+        for kind in ["challenge_post", "orchestrator_post"] {
+            let entries = requests.get_mut(kind).unwrap().as_array_mut().unwrap();
+            for entry in entries.iter_mut() {
+                if entry.as_str().unwrap().starts_with("content-type:") {
+                    *entry = serde_json::Value::String(
+                        "content-type: application/octet-stream".to_owned(),
+                    );
+                }
+            }
+        }
+        let requests: crate::http::Requests =
+            serde_json::from_value(profile["transport"]["requests"].clone())
+                .expect("binary profile requests are valid");
+        BrowserClient {
+            http: wreq::Client::new(),
+            jar: std::sync::Arc::default(),
+            own: HeaderMap::new(),
+            requests,
+            engine: crate::engine::Engine::WebKit,
+        }
+    }
+
+    fn test_initial_request() -> crate::challenge::source::InitialRequest {
+        crate::challenge::source::InitialRequest {
+            url: url::Url::parse("https://example.com/fo/build/ray/token").unwrap(),
+            cf_chl: "test-token".to_owned(),
+            options: crate::js::Options::default(),
+        }
+    }
+
+    #[test]
+    fn save_request_binary_diagnostics_emit_content_type_and_byte_count() {
+        use crate::challenge::program::EncodedBody;
+
+        let client = binary_client();
+        let request = test_initial_request();
+        let iframe_url = url::Url::parse("https://example.com/iframe").unwrap();
+        let body = EncodedBody::from_parts(
+            "base64text".to_owned(),
+            vec![0x00, 0xFF, 0x80, 0x01],
+        );
+        let sink = RecordingSink::new();
+
+        super::save_request(&sink, &client, &request, &iframe_url, Some(&body)).unwrap();
+
+        let json = sink.get("request.json").expect("request.json was saved");
+        let parsed: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(
+            parsed["headers"]["content-type"],
+            "application/octet-stream",
+            "binary diagnostics must use application/octet-stream"
+        );
+        let body_str = parsed["body"].as_str().unwrap();
+        assert_eq!(
+            body_str, "<4 raw bytes>",
+            "binary diagnostics must emit byte count, not lossy string"
+        );
+        // Must not contain any raw bytes or lossy conversion.
+        assert!(!body_str.contains('\u{FFFD}'), "no replacement characters");
+        assert!(!body_str.contains("base64text"), "no legacy text in binary mode");
+    }
+
+    #[test]
+    fn save_request_text_diagnostics_preserve_legacy_body_and_content_type() {
+        use crate::challenge::program::EncodedBody;
+
+        let client = BrowserClient::from_http(wreq::Client::new());
+        let request = test_initial_request();
+        let iframe_url = url::Url::parse("https://example.com/iframe").unwrap();
+        let body = EncodedBody::from_parts(
+            "base64text".to_owned(),
+            vec![0x00, 0xFF, 0x80, 0x01],
+        );
+        let sink = RecordingSink::new();
+
+        super::save_request(&sink, &client, &request, &iframe_url, Some(&body)).unwrap();
+
+        let json = sink.get("request.json").expect("request.json was saved");
+        let parsed: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(
+            parsed["headers"]["content-type"],
+            "text/plain;charset=UTF-8",
+            "text diagnostics must preserve legacy Content-Type"
+        );
+        assert_eq!(
+            parsed["body"], "base64text",
+            "text diagnostics must preserve legacy body"
+        );
+    }
+
+    #[test]
+    fn save_request_no_body_emits_null_body() {
+        let client = BrowserClient::from_http(wreq::Client::new());
+        let request = test_initial_request();
+        let iframe_url = url::Url::parse("https://example.com/iframe").unwrap();
+        let sink = RecordingSink::new();
+
+        super::save_request(&sink, &client, &request, &iframe_url, None).unwrap();
+
+        let json = sink.get("request.json").expect("request.json was saved");
+        let parsed: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert!(
+            parsed["body"].is_null(),
+            "prepare path must emit null body, got: {}",
+            parsed["body"]
         );
     }
 }
