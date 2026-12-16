@@ -418,17 +418,13 @@ impl CaptureProxy {
             );
             return self.forward(url, headers, body).await;
         };
-        let Ok(encrypted) = std::str::from_utf8(&body) else {
-            self.sessions.lock()[session].poison("the POST body is not UTF-8");
-            return self.forward(url, headers, body).await;
-        };
         let mut post = Post {
             url: url.to_owned(),
             cf_chl: header_value(&headers, "cf-chl"),
-            encrypted_body: encrypted.to_owned(),
+            encrypted_body: body.to_vec(),
             ..Post::default()
         };
-        let rewrapped = match self.sessions.rewrap(session, encrypted) {
+        let rewrapped = match self.sessions.rewrap(session, &body) {
             Ok(rewrapped) => rewrapped,
             Err(error) => {
                 let error = format!("re-wrap failed: {error:#}");

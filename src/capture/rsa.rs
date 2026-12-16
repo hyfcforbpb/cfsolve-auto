@@ -32,8 +32,8 @@ pub(super) struct ProxyKey {
 
 /// A rewrapped body and the values decrypted for logging.
 pub(super) struct Rewrapped {
-    /// The body to forward upstream, encoded with the session's alphabet.
-    pub(super) body: String,
+    /// The body to forward upstream, in the same wire format as the browser's body.
+    pub(super) body: Vec<u8>,
     pub(super) seed: [u8; SEED_LENGTH],
     pub(super) padding: u8,
 }
@@ -61,13 +61,13 @@ impl ProxyKey {
     /// marker, seeds that do not start with it.
     pub(super) fn rewrap(
         &self,
-        body: &str,
+        body: &[u8],
         alphabet: &str,
         real: &BigUint,
         seed_marker: Option<u8>,
     ) -> Result<Rewrapped> {
         let engine = codec::engine(alphabet)?;
-        let envelope = Envelope::decode(body, &engine)?;
+        let (envelope, format) = Envelope::decode_wire(body, &engine)?;
         let seed = codec::rsa(&envelope.wrapped_seed, &self.private, &self.modulus);
         let marked = seed_marker.is_none_or(|marker| seed[0] == marker);
         ensure!(
@@ -81,7 +81,7 @@ impl ProxyKey {
             ..envelope
         };
         Ok(Rewrapped {
-            body: rewrapped.encode(&engine),
+            body: rewrapped.encode_wire(format, &engine),
             seed,
             padding,
         })
@@ -90,11 +90,11 @@ impl ProxyKey {
     /// Decrypts a body's payload with the session's alphabet and key-transform secret.
     pub(super) fn read_payload(
         &self,
-        body: &str,
+        body: &[u8],
         alphabet: &str,
         secret: &[u8; KEY_LENGTH],
     ) -> Result<Value> {
-        let envelope = Envelope::decode(body, &codec::engine(alphabet)?)?;
+        let (envelope, _) = Envelope::decode_wire(body, &codec::engine(alphabet)?)?;
         let seed = codec::rsa(&envelope.wrapped_seed, &self.private, &self.modulus);
         envelope.payload(&seed, secret)
     }
@@ -206,6 +206,7 @@ fn is_prime(candidate: &BigUint) -> Result<bool> {
 mod tests {
     use std::sync::OnceLock;
 
+    use base64::Engine;
     use serde_json::json;
 
     use super::*;
@@ -250,40 +251,78 @@ mod tests {
         let other_body = encode(&other.modulus, &json!({"a": 1}), [3; SEED_LENGTH]);
         let body = encode(&proxy.modulus, &json!({"a": 1}), [3; SEED_LENGTH]);
         let narrow = BigUint::from(1u8) << (SEED_LENGTH * 8 - 8);
-        let rewrap = |body, real, marker| proxy.rewrap(body, ALPHABET, real, marker).is_ok();
-        assert!(!rewrap("!!!", &real.modulus, None));
+        let rewrap = |body: &[u8], real: &BigUint, marker| {
+            proxy.rewrap(body, ALPHABET, real, marker).is_ok()
+        };
+        assert!(!rewrap(b"!!!", &real.modulus, None));
+        let mut bad_binary = vec![0xff; SEED_LENGTH];
+        bad_binary.push(8);
+        bad_binary.extend([0; 8]);
+        assert!(!rewrap(&bad_binary, &real.modulus, None));
         assert!(
-            !rewrap(&other_body, &real.modulus, Some(2)),
+            !rewrap(other_body.as_bytes(), &real.modulus, Some(2)),
             "opens under another key"
         );
-        assert!(rewrap(&body, &real.modulus, Some(2)));
+        assert!(rewrap(body.as_bytes(), &real.modulus, Some(2)));
         assert!(
-            !rewrap(&body, &real.modulus, Some(3)),
+            !rewrap(body.as_bytes(), &real.modulus, Some(3)),
             "lacks the build's marker"
         );
         assert!(
-            !rewrap(&body, &narrow, None),
+            !rewrap(body.as_bytes(), &narrow, None),
             "cannot be rewrapped without loss"
         );
     }
 
     /// Rewrapping matches the session encoder's output for the same seed, padding, and frame, and
-    /// both raw and DEFLATE-compressed payloads read back.
+    /// both uncompressed and DEFLATE-compressed payloads read back in either wire format.
     #[test]
     fn rewrap_matches_encoding_under_the_real_modulus() {
         let [proxy, real, _] = keys();
+        let engine = codec::engine(ALPHABET).unwrap();
         let payloads = [
             json!({"1": {"a": [1, 2, {"b": "x"}]}, "counter": 39}),
             json!({"1": {"a": "x".repeat(500)}, "2": [1, 2, 3]}),
         ];
         for payload in payloads {
-            let body = encode(&proxy.modulus, &payload, [11; SEED_LENGTH]);
-            let rewrapped = proxy.rewrap(&body, ALPHABET, &real.modulus, None).unwrap();
+            let mut seed = [11; SEED_LENGTH];
+            let (body, binary) = loop {
+                let body = encode(&proxy.modulus, &payload, seed);
+                let binary = engine.decode(&body).unwrap();
+                if std::str::from_utf8(&binary).is_err() {
+                    break (body, binary);
+                }
+                seed[1] = seed[1]
+                    .checked_add(1)
+                    .expect("no generated envelope was non-UTF-8");
+            };
+            let rewrapped = proxy
+                .rewrap(body.as_bytes(), ALPHABET, &real.modulus, None)
+                .unwrap();
             assert_eq!(
-                rewrapped.body,
-                encode(&real.modulus, &payload, rewrapped.seed)
+                rewrapped.body.as_slice(),
+                encode(&real.modulus, &payload, rewrapped.seed).as_bytes()
             );
-            let read = proxy.read_payload(&body, ALPHABET, &SECRET).unwrap();
+            let read = proxy
+                .read_payload(body.as_bytes(), ALPHABET, &SECRET)
+                .unwrap();
+            assert_eq!(read, payload);
+
+            let binary_rewrapped = proxy
+                .rewrap(&binary, ALPHABET, &real.modulus, None)
+                .unwrap();
+            let expected = engine
+                .decode(encode(
+                    &real.modulus,
+                    &payload,
+                    binary_rewrapped.seed,
+                ))
+                .unwrap();
+            assert_eq!(binary_rewrapped.body, expected);
+            assert_eq!(binary_rewrapped.seed, rewrapped.seed);
+            let read = proxy
+                .read_payload(&binary, ALPHABET, &SECRET)
+                .unwrap();
             assert_eq!(read, payload);
         }
     }

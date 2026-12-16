@@ -85,7 +85,7 @@ impl Loopback {
     }
 
     /// Sends `request` over TLS through a CONNECT tunnel to `authority`.
-    async fn tls(&self, authority: &str, request: &str) -> (String, Vec<u8>) {
+    async fn tls(&self, authority: &str, request: impl AsRef<[u8]>) -> (String, Vec<u8>) {
         let mut stream = TcpStream::connect(self.address).await.unwrap();
         let connect = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
         let (head, _) = exchange(&mut stream, &connect).await;
@@ -125,9 +125,9 @@ async fn read_message(stream: &mut (impl AsyncRead + Unpin)) -> (String, Vec<u8>
 
 async fn exchange(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
-    request: &str,
+    request: impl AsRef<[u8]>,
 ) -> (String, Vec<u8>) {
-    stream.write_all(request.as_bytes()).await.unwrap();
+    stream.write_all(request.as_ref()).await.unwrap();
     read_message(stream).await
 }
 
@@ -146,7 +146,7 @@ fn masked_response() -> String {
 
 /// Runs a fake origin. `/iframe` serves HTML, `/iframe-gzip` serves compressed HTML, and POSTs
 /// are recorded and answered with a compressed masked program.
-async fn run_upstream(listener: TcpListener, posts: Arc<Mutex<Vec<String>>>, html: String) {
+async fn run_upstream(listener: TcpListener, posts: Arc<Mutex<Vec<Vec<u8>>>>, html: String) {
     loop {
         let (mut stream, _) = listener.accept().await.unwrap();
         let (head, body) = read_message(&mut stream).await;
@@ -156,7 +156,7 @@ async fn run_upstream(listener: TcpListener, posts: Arc<Mutex<Vec<String>>>, htm
         } else if request.starts_with("GET /iframe") {
             ("identity", html.clone().into_bytes())
         } else if request.starts_with("POST ") {
-            posts.lock().unwrap().push(String::from_utf8(body).unwrap());
+            posts.lock().unwrap().push(body);
             let masked = http::encode_body(masked_response().as_bytes(), "gzip").unwrap();
             ("gzip", masked)
         } else {
@@ -213,7 +213,10 @@ async fn mitm_rewrites_iframes_and_rewraps_posts() {
     );
     let (head, response) = loopback.tls(&host, &post).await;
     assert!(head.contains(" 200 "), "{head}");
-    assert_eq!(*posts.lock().unwrap(), [encode(real.modulus.clone())]);
+    assert_eq!(
+        *posts.lock().unwrap(),
+        [encode(real.modulus.clone()).into_bytes()]
+    );
     // The encoded response goes back untouched.
     assert!(head.contains("content-encoding: gzip"), "{head}");
     let decoded = http::decode_body(&response, "gzip").unwrap();
@@ -235,7 +238,7 @@ async fn mitm_rewrites_iframes_and_rewraps_posts() {
     );
     let (head, _) = loopback.tls(&host, &plain).await;
     assert!(head.contains(" 200 "), "{head}");
-    assert_eq!(posts.lock().unwrap()[1], "plain");
+    assert_eq!(posts.lock().unwrap()[1].as_slice(), b"plain");
 
     // The session log uses the format expected by `build_profile`, including the decoded
     // response body.
@@ -292,6 +295,86 @@ async fn mitm_rewrites_iframes_and_rewraps_posts() {
     std::fs::remove_dir_all(out).unwrap();
 }
 
+/// A binary challenge POST keeps its wire format while its seed changes to the real modulus.
+#[tokio::test]
+async fn mitm_rewraps_non_utf8_octet_stream_posts() {
+    let real = ProxyKey::generate().unwrap();
+    let html = iframe_html(&real.modulus.to_str_radix(16));
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_port = upstream.local_addr().unwrap().port();
+    let host = format!("localhost:{upstream_port}");
+    let posts = Arc::new(Mutex::new(Vec::new()));
+    tokio::spawn(run_upstream(upstream, Arc::clone(&posts), html));
+    let loopback = Loopback::start(vec!["localhost".to_owned()]).await;
+    let proxy = &loopback.proxy;
+    let proxy_modulus = proxy.sessions.proxy_key.modulus.clone();
+
+    let get = format!("GET /iframe HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    let (head, _) = loopback.tls(&host, &get).await;
+    assert!(head.contains(" 200 "), "{head}");
+
+    let payload_value = json!({"1": {"a": [1, 2, {"b": "x"}]}, "counter": 39});
+    let payload: JsObject = serde_json::from_value(payload_value.clone()).unwrap();
+    let encode = |modulus, seed| {
+        let encoder = Codec::try_new(ALPHABET, modulus, SECRET, 2).unwrap();
+        encoder.encode(&payload, seed)
+    };
+    let engine = crate::challenge::codec::engine(ALPHABET).unwrap();
+    let mut seed = [42; SEED_LENGTH];
+    seed[0] = 2;
+    // Select a valid encoded envelope that exercises the binary path rather than assuming that
+    // arbitrary RSA output is non-UTF-8.
+    let browser_body = loop {
+        let body = engine
+            .decode(encode(proxy_modulus.clone(), seed))
+            .unwrap();
+        if std::str::from_utf8(&body).is_err() {
+            break body;
+        }
+        seed[1] = seed[1]
+            .checked_add(1)
+            .expect("no generated envelope was non-UTF-8");
+    };
+    let expected = engine
+        .decode(encode(real.modulus.clone(), seed))
+        .unwrap();
+    let post_path = "/cdn-cgi/challenge-platform/h/g/fo/sess/RAY123/tok456";
+    let post_url = format!("http://{host}{post_path}");
+    let mut post = format!(
+        "POST {post_path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/octet-stream\r\ncf-chl: tok456\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        browser_body.len()
+    )
+    .into_bytes();
+    post.extend_from_slice(&browser_body);
+    let (head, response) = loopback.tls(&host, &post).await;
+    assert!(head.contains(" 200 "), "{head}");
+    assert_eq!(*posts.lock().unwrap(), [expected]);
+    let expected_response = http::encode_body(masked_response().as_bytes(), "gzip").unwrap();
+    assert_eq!(response, expected_response);
+
+    // The minimal fake iframe cannot be extracted by the full solver, so install the same codec
+    // after its extraction attempt to exercise production payload logging.
+    proxy.sessions.finish_extractions().await;
+    let codec = Codec::try_new(ALPHABET, real.modulus.clone(), SECRET, 2).unwrap();
+    proxy.sessions.lock()[0].set_codec(Ok(codec));
+    let out = &proxy.config.out_dir;
+    proxy.sessions.write_all(out);
+    let session = out.join("sessions/session-0000");
+    let log: Value =
+        serde_json::from_slice(&std::fs::read(session.join("session.json")).unwrap()).unwrap();
+    let logged = &log["posts"][0];
+    assert_eq!(logged["seed"].as_str().unwrap(), super::hex(&seed));
+    assert_eq!(logged["payload"], payload_value);
+    assert_eq!(logged["encryptedBody"], json!(browser_body));
+    let capture: Value =
+        serde_json::from_slice(&std::fs::read(session.join("capture.json")).unwrap()).unwrap();
+    assert_eq!(
+        capture["payloads"],
+        json!([{"url": post_url, "payload": payload_value}])
+    );
+    std::fs::remove_dir_all(out).unwrap();
+}
+
 /// A challenge POST that cannot be bound must remain visible and poison its session.
 #[tokio::test]
 async fn unbound_challenge_posts_are_logged_and_fail_closed() {
@@ -314,7 +397,7 @@ async fn unbound_challenge_posts_are_logged_and_fail_closed() {
     );
     let (head, _) = loopback.tls(&host, &post).await;
     assert!(head.contains(" 200 "), "{head}");
-    assert_eq!(*posts.lock().unwrap(), ["body"]);
+    assert_eq!(*posts.lock().unwrap(), [b"body".to_vec()]);
     proxy.sessions.finish_extractions().await;
     let out = &proxy.config.out_dir;
     proxy.sessions.write_all(out);

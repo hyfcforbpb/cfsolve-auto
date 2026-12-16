@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::{fs, str};
 
 use anyhow::{Context, Result, ensure};
+use base64::engine::GeneralPurpose;
 use bytes::Bytes;
 use num_bigint::BigUint;
 use oxc::ast::ast::Program;
@@ -64,7 +65,7 @@ pub(super) struct Post {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) padding: Option<u8>,
     /// The body as the browser encrypted it, under the proxy modulus.
-    pub(super) encrypted_body: String,
+    pub(super) encrypted_body: Vec<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) error: Option<String>,
     pub(super) response_body: String,
@@ -209,14 +210,14 @@ impl Sessions {
         session.record(Post {
             url: url.to_string(),
             cf_chl,
-            encrypted_body: String::from_utf8_lossy(&body).into_owned(),
+            encrypted_body: body.to_vec(),
             error: Some(error),
             ..Post::default()
         });
     }
 
     /// Re-encrypts session `index`'s POST seed with the real modulus.
-    pub(super) fn rewrap(&self, index: usize, body: &str) -> Result<Rewrapped> {
+    pub(super) fn rewrap(&self, index: usize, body: &[u8]) -> Result<Rewrapped> {
         let sessions = self.lock();
         let session = &sessions[index];
         let iframe = &session.iframe;
@@ -262,7 +263,7 @@ impl Session {
 
     /// Accepts extracted parameters after checking them against the replaced modulus and
     /// scanned alphabet.
-    fn set_codec(&mut self, codec: Result<Codec>) {
+    pub(super) fn set_codec(&mut self, codec: Result<Codec>) {
         let codec = match codec {
             Ok(codec) => codec,
             Err(error) => {
@@ -390,6 +391,26 @@ pub(super) fn scan_alphabet(program: &Program<'_>, strings: &[Encoded]) -> Resul
     program::base64_alphabet(candidates)
 }
 
+/// Reads one logged POST using its seed. Current logs store the raw body as a JSON byte array;
+/// legacy logs store base64 text.
+fn read_logged_post(
+    post: &Value,
+    engine: &GeneralPurpose,
+    secret: &[u8; KEY_LENGTH],
+) -> Result<Value> {
+    let seed = post["seed"]
+        .as_str()
+        .context("the POST has no logged seed")?;
+    let body = &post["encryptedBody"];
+    let body = if let Some(body) = body.as_str() {
+        body.as_bytes().to_vec()
+    } else {
+        serde_json::from_value(body.clone()).context("the POST has no text or byte-array body")?
+    };
+    let (envelope, _) = Envelope::decode_wire(&body, engine)?;
+    envelope.payload(&seed_bytes(seed)?, secret)
+}
+
 /// Reads the payloads of a session the proxy logged without them, as when extraction failed
 /// during capture, using each POST's logged seed and the parameters extraction recovers from
 /// `original.html`. Writes the completed session to `out_dir` and returns how many payloads were
@@ -418,16 +439,7 @@ pub fn reread(session_dir: &Path, out_dir: &Path) -> Result<usize> {
         .context("the log has no posts")?
     {
         let url = post["url"].as_str().unwrap_or_default().to_owned();
-        let read_post = || -> Result<Value> {
-            let seed = post["seed"]
-                .as_str()
-                .context("the POST has no logged seed")?;
-            let body = post["encryptedBody"]
-                .as_str()
-                .context("the POST has no body")?;
-            Envelope::decode(body, &engine)?.payload(&seed_bytes(seed)?, &codec.secret)
-        };
-        match read_post() {
+        match read_logged_post(post, &engine, &codec.secret) {
             Ok(payload) => {
                 post["payload"] = payload.clone();
                 payloads.push(json!({"url": url, "payload": payload}));
@@ -472,4 +484,64 @@ fn seed_bytes(hex: &str) -> Result<[u8; SEED_LENGTH]> {
         *byte = u8::from_str_radix(str::from_utf8(pair)?, 16)?;
     }
     Ok(seed)
+}
+
+#[cfg(test)]
+mod tests {
+    use base64::Engine;
+
+    use super::*;
+    use crate::js::JsObject;
+
+    const ALPHABET: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const SECRET: [u8; KEY_LENGTH] = *b"0123456789abcdef";
+
+    fn codec() -> Codec {
+        let modulus = BigUint::from(1u8) << (SEED_LENGTH * 8 - 1);
+        Codec::try_new(ALPHABET, modulus, SECRET, 2).unwrap()
+    }
+
+    #[test]
+    fn reread_accepts_legacy_text_and_current_byte_arrays() {
+        let codec = codec();
+        let engine = challenge::codec::engine(ALPHABET).unwrap();
+        let expected = json!({"1": {"a": [1, 2, {"b": "x"}]}, "counter": 39});
+        let payload: JsObject = serde_json::from_value(expected.clone()).unwrap();
+        let mut seed = [11; SEED_LENGTH];
+        seed[0] = 2;
+        let mut raw = engine.decode(codec.encode(&payload, seed)).unwrap();
+        // The logged seed, not the wrapped seed, is used by reread. This makes the fixture
+        // deterministically non-UTF-8 without changing its encrypted frame.
+        raw[..SEED_LENGTH].fill(0xff);
+        assert!(std::str::from_utf8(&raw).is_err());
+        let logged_seed: String = seed.iter().map(|byte| format!("{byte:02x}")).collect();
+
+        let text = engine.encode(&raw);
+        for encrypted_body in [
+            Value::String(text.clone()),
+            json!(text.into_bytes()),
+            json!(raw),
+        ] {
+            let post = json!({
+                "seed": logged_seed.clone(),
+                "encryptedBody": encrypted_body,
+            });
+            assert_eq!(
+                read_logged_post(&post, &engine, &SECRET).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn reread_rejects_invalid_body_byte_arrays() {
+        let engine = challenge::codec::engine(ALPHABET).unwrap();
+        for encrypted_body in [json!([0, -1]), json!([256]), json!([1.5]), json!({})] {
+            let post = json!({
+                "seed": "00".repeat(SEED_LENGTH),
+                "encryptedBody": encrypted_body,
+            });
+            assert!(read_logged_post(&post, &engine, &SECRET).is_err());
+        }
+    }
 }

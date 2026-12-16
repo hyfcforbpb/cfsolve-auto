@@ -96,6 +96,14 @@ impl Codec {
     }
 }
 
+/// A request body's wire encoding. Newer challenge pages send the envelope bytes directly;
+/// older ones send base64 text.
+#[derive(Clone, Copy)]
+pub(crate) enum WireFormat {
+    Base64,
+    Raw,
+}
+
 /// A request body's parts: the RSA-wrapped seed, the padding byte, and the encrypted frame.
 pub(crate) struct Envelope {
     pub(crate) wrapped_seed: [u8; SEED_LENGTH],
@@ -106,7 +114,21 @@ pub(crate) struct Envelope {
 impl Envelope {
     pub(crate) fn decode(body: &str, engine: &GeneralPurpose) -> Result<Self> {
         let envelope = engine.decode(body).context("decoding the POST envelope")?;
-        let (wrapped_seed, rest) = envelope
+        Self::decode_raw(&envelope)
+    }
+
+    /// Decodes base64 text first, falling back to the same envelope's raw binary representation.
+    pub(crate) fn decode_wire(body: &[u8], engine: &GeneralPurpose) -> Result<(Self, WireFormat)> {
+        if let Ok(body) = std::str::from_utf8(body)
+            && let Ok(envelope) = Self::decode(body, engine)
+        {
+            return Ok((envelope, WireFormat::Base64));
+        }
+        Self::decode_raw(body).map(|envelope| (envelope, WireFormat::Raw))
+    }
+
+    fn decode_raw(body: &[u8]) -> Result<Self> {
+        let (wrapped_seed, rest) = body
             .split_first_chunk()
             .context("the POST envelope is shorter than a wrapped seed")?;
         let (&padding, frame) = rest
@@ -131,6 +153,15 @@ impl Envelope {
     #[must_use]
     pub(crate) fn encode(&self, engine: &GeneralPurpose) -> String {
         engine.encode([&self.wrapped_seed[..], &[self.padding], &self.frame].concat())
+    }
+
+    #[must_use]
+    pub(crate) fn encode_wire(&self, format: WireFormat, engine: &GeneralPurpose) -> Vec<u8> {
+        let body = [&self.wrapped_seed[..], &[self.padding], &self.frame].concat();
+        match format {
+            WireFormat::Base64 => engine.encode(body).into_bytes(),
+            WireFormat::Raw => body,
+        }
     }
 
     /// Decrypts the frame with the key derived from `seed` and the session's key-transform
@@ -359,6 +390,54 @@ mod tests {
         encoder.write_all(json).unwrap();
         let compressed = encoder.finish().unwrap();
         [&FRAME_MARKER[..], &[1], &compressed].concat()
+    }
+
+    fn raw_wire_fixture() -> Vec<u8> {
+        let mut body = vec![0xff; SEED_LENGTH];
+        body.push(7);
+        body.extend([0x5a; 2664]);
+        body
+    }
+
+    #[test]
+    fn wire_decode_supports_base64_text_and_raw_binary() {
+        let engine = engine(ALPHABET).unwrap();
+        let raw = raw_wire_fixture();
+        assert_eq!(raw.len(), 2793);
+
+        let text = engine.encode(&raw);
+        let (decoded, format) = Envelope::decode_wire(text.as_bytes(), &engine).unwrap();
+        assert!(matches!(format, WireFormat::Base64));
+        assert_eq!(decoded.wrapped_seed, [0xff; SEED_LENGTH]);
+        assert_eq!(decoded.padding, 7);
+        assert_eq!(decoded.frame, raw[SEED_LENGTH + 1..]);
+        assert_eq!(decoded.encode_wire(format, &engine), text.into_bytes());
+
+        let (decoded, format) = Envelope::decode_wire(&raw, &engine).unwrap();
+        assert!(matches!(format, WireFormat::Raw));
+        assert_eq!(decoded.wrapped_seed, [0xff; SEED_LENGTH]);
+        assert_eq!(decoded.padding, 7);
+        assert_eq!(decoded.frame, raw[SEED_LENGTH + 1..]);
+        assert_eq!(decoded.encode_wire(format, &engine), raw);
+    }
+
+    #[test]
+    fn wire_decode_rejects_malformed_raw_binary() {
+        let engine = engine(ALPHABET).unwrap();
+        let raw = raw_wire_fixture();
+        let mut bad_padding = raw.clone();
+        bad_padding[SEED_LENGTH] = 8;
+        for body in [
+            raw[..SEED_LENGTH - 1].to_vec(),
+            raw[..SEED_LENGTH].to_vec(),
+            raw[..raw.len() - 1].to_vec(),
+            bad_padding,
+        ] {
+            assert!(
+                Envelope::decode_wire(&body, &engine).is_err(),
+                "accepted a malformed raw envelope"
+            );
+        }
     }
 
     #[test]
