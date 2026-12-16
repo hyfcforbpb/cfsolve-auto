@@ -404,6 +404,78 @@ def capture_traffic_summary(capture_dir: Path) -> dict[str, int]:
     return counts
 
 
+def _request_header(request: Mapping[str, Any], name: str) -> str | None:
+    headers = request.get("headers")
+    if not isinstance(headers, list):
+        return None
+    for item in headers:
+        if (
+            isinstance(item, (list, tuple))
+            and len(item) == 2
+            and isinstance(item[0], str)
+            and item[0].lower() == name
+            and isinstance(item[1], str)
+        ):
+            return item[1]
+    return None
+
+
+def capture_challenge_post_header_summary(capture_dir: Path) -> dict[str, int]:
+    """Classify challenge POST transport metadata, never its values or body."""
+    counts = {
+        "encoding_gzip": 0,
+        "encoding_br": 0,
+        "encoding_zstd": 0,
+        "encoding_deflate": 0,
+        "encoding_identity": 0,
+        "encoding_other": 0,
+        "type_octet_stream": 0,
+        "type_text_plain": 0,
+        "type_form": 0,
+        "type_json": 0,
+        "type_other": 0,
+        "max_content_length": 0,
+    }
+    traffic = _read_json_object(capture_dir / "traffic.json")
+    requests = traffic.get("requests")
+    if not isinstance(requests, list):
+        return counts
+    for request in requests:
+        if not isinstance(request, dict) or request.get("method") != "POST":
+            continue
+        host, path = _url_host_and_path(request.get("url"))
+        if host != "challenges.cloudflare.com" or not (
+            path.startswith("/cdn-cgi/challenge-platform/") and "/fo/" in path
+        ):
+            continue
+        encoding = (_request_header(request, "content-encoding") or "identity").lower()
+        encoding_key = {
+            "gzip": "encoding_gzip",
+            "br": "encoding_br",
+            "zstd": "encoding_zstd",
+            "deflate": "encoding_deflate",
+            "identity": "encoding_identity",
+        }.get(encoding, "encoding_other")
+        counts[encoding_key] += 1
+        content_type = (_request_header(request, "content-type") or "").lower()
+        type_key = (
+            "type_octet_stream"
+            if content_type.startswith("application/octet-stream")
+            else "type_text_plain"
+            if content_type.startswith("text/plain")
+            else "type_form"
+            if content_type.startswith("application/x-www-form-urlencoded")
+            else "type_json"
+            if "json" in content_type
+            else "type_other"
+        )
+        counts[type_key] += 1
+        length = _request_header(request, "content-length")
+        if length is not None and length.isascii() and length.isdigit():
+            counts["max_content_length"] = max(counts["max_content_length"], int(length))
+    return counts
+
+
 def capture_session_note_summary(capture_dir: Path) -> dict[str, int]:
     """Classify known capture failures without returning raw note text."""
     counts = {"non_utf8_posts": 0, "extraction_errors": 0, "other_notes": 0}
@@ -557,6 +629,17 @@ def require_complete_probe_session(capture_dir: Path) -> None:
     )
     traffic = capture_traffic_summary(capture_dir)
     notes = capture_session_note_summary(capture_dir)
+    post_headers = capture_challenge_post_header_summary(capture_dir)
+    encoding_text = ",".join(
+        f"{key.removeprefix('encoding_')}:{value}"
+        for key, value in post_headers.items()
+        if key.startswith("encoding_") and value
+    ) or "none"
+    type_text = ",".join(
+        f"{key.removeprefix('type_')}:{value}"
+        for key, value in post_headers.items()
+        if key.startswith("type_") and value
+    ) or "none"
     raise NormalChromeError(
         "Capture has no complete probe session; "
         f"sessions={summary['sessions']} "
@@ -574,7 +657,9 @@ def require_complete_probe_session(capture_dir: Path) -> None:
         f"alpn=h2:{traffic['alpn_h2']},http1:{traffic['alpn_http1']},"
         f"other:{traffic['alpn_other']} "
         f"session_notes=non_utf8:{notes['non_utf8_posts']},"
-        f"extraction:{notes['extraction_errors']},other:{notes['other_notes']}"
+        f"extraction:{notes['extraction_errors']},other:{notes['other_notes']} "
+        f"post_encoding={encoding_text} post_types={type_text} "
+        f"post_max_bytes={post_headers['max_content_length']}"
     )
 
 
