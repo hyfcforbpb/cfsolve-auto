@@ -83,6 +83,7 @@ def test_chrome_is_normal_headed_direct_with_ephemeral_debug_port() -> None:
     assert arguments[0] == "chrome"
     assert arguments[-1] == probe.TURNSTILE_URL
     assert "--remote-debugging-port=0" in arguments
+    assert "--no-sandbox" in arguments  # isolated maintenance runner only
     assert f"--user-data-dir={Path('isolated-profile')}" in arguments
     joined = " ".join(arguments)
     for forbidden in (
