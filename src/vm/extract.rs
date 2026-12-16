@@ -670,18 +670,23 @@ impl RunnerShapeSummary {
             Some(_) => {}
             None => self.identifier += 1,
         }
+        fn returned<'body, 'ast>(
+            body: &'body FunctionBody<'ast>,
+        ) -> Option<&'body Expression<'ast>> {
+            if !body.directives.is_empty() {
+                return None;
+            }
+            let [Statement::ReturnStatement(returned)] =
+                after_bare_declarations(&body.statements)
+            else {
+                return None;
+            };
+            returned.argument.as_ref()
+        }
         let returned = match body {
-            InstalledBody::Function(body)
-            | InstalledBody::Arrow(ArrowFunctionBody::FunctionBody(body)) => {
-                if !body.directives.is_empty() {
-                    return;
-                }
-                let [Statement::ReturnStatement(returned)] =
-                    after_bare_declarations(&body.statements)
-                else {
-                    return;
-                };
-                returned.argument.as_ref()
+            InstalledBody::Function(body) => returned(body),
+            InstalledBody::Arrow(ArrowFunctionBody::FunctionBody(body)) => {
+                returned(body.as_ref())
             }
             InstalledBody::Arrow(body) => body.as_expression(),
         };
