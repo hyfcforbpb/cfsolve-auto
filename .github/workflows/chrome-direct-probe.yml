@@ -45,7 +45,7 @@ jobs:
           uv sync --extra dev
           uv pip install --python ".venv/bin/python" playwright==1.66.0 websocket-client==1.9.0
           sudo apt-get update
-          sudo apt-get install -y xvfb
+          sudo apt-get install -y xvfb imagemagick tesseract-ocr
           uv run playwright install --with-deps chromium
       - name: Run direct normal-Chrome A/B probe
         shell: bash
@@ -57,4 +57,4 @@ jobs:
           PY
           )"
           test -x "$CHROME_PATH"
-          xvfb-run -a uv run python -m tools.profile_lab.direct_chrome_probe --execute --chrome "$CHROME_PATH" --protocol "${{ matrix.protocol }}" --timeout 60 --wait-seconds 20 2>/dev/null
+          xvfb-run -a -s "-screen 0 1280x1024x24" uv run python -m tools.profile_lab.direct_chrome_probe --execute --observation visual --chrome "$CHROME_PATH" --protocol "${{ matrix.protocol }}" --timeout 60 --wait-seconds 20 2>/dev/null

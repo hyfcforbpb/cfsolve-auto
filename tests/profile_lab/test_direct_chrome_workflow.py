@@ -63,7 +63,14 @@ def test_offline_tests_are_the_unconditional_gate_for_live() -> None:
         "tests/profile_lab/test_direct_chrome_probe.py "
         "tests/profile_lab/test_direct_chrome_workflow.py -v"
     ) in offline
-    for forbidden in ("--execute", "playwright", "websocket-client", "xvfb-run"):
+    for forbidden in (
+        "--execute",
+        "playwright",
+        "websocket-client",
+        "xvfb-run",
+        "imagemagick",
+        "tesseract",
+    ):
         assert forbidden not in offline
 
     live = job("live-direct")
@@ -80,16 +87,29 @@ def test_live_is_ubuntu_only_xvfb_headed_protocol_ab_matrix() -> None:
     assert "protocol: [turnstile, challenge_page]" in live
     install = step("live-direct", "Install browser and display dependencies")
     assert "sudo apt-get install -y xvfb" in install
+    assert "imagemagick" in install
+    assert "tesseract-ocr" in install
     assert "playwright==1.66.0" in install
     assert "websocket-client==1.9.0" in install
     assert "uv run playwright install --with-deps chromium" in install
 
     run = step("live-direct", "Run direct normal-Chrome A/B probe")
-    assert "xvfb-run -a" in run
+    assert 'xvfb-run -a -s "-screen 0 1280x1024x24"' in run
     assert "--execute" in run
+    assert "--observation visual" in run
+    assert "--observation cdp" not in run
     assert '--protocol "${{ matrix.protocol }}"' in run
     assert '--chrome "$CHROME_PATH"' in run
-    for forbidden in ("--headless", "--enable-automation", "--proxy-server", "CaptureProxy"):
+    for forbidden in (
+        "--headless",
+        "--enable-automation",
+        "--proxy-server",
+        "CaptureProxy",
+        "remote-debugging",
+        "DevToolsActivePort",
+        "Runtime.evaluate",
+        "connect_over_cdp",
+    ):
         assert forbidden not in live
 
 

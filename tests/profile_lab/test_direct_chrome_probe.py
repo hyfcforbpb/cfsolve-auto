@@ -40,6 +40,18 @@ def metadata(**changes: object) -> dict[str, object]:
     return value
 
 
+def visual_metadata(**changes: object) -> dict[str, object]:
+    value: dict[str, object] = {
+        "ocr_nonempty": True,
+        "turnstile_success_marker": False,
+        "challenge_markers_present": False,
+        "network_error_marker": False,
+        "normal_text_present": True,
+    }
+    value.update(changes)
+    return value
+
+
 def test_cli_is_fail_closed_without_explicit_execute(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -56,10 +68,12 @@ def test_cli_defaults_to_turnstile_and_supports_challenge_page(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     selected: list[str] = []
+    observations: list[object] = []
 
     def succeed(**kwargs: object) -> dict[str, object]:
         selected.append(str(kwargs["protocol"]))
-        return {"status": "PASS", "protocol": kwargs["protocol"], "metadata": metadata()}
+        observations.append(kwargs["observation"])
+        return {"status": "OBSERVED", "protocol": kwargs["protocol"], "metadata": metadata()}
 
     monkeypatch.setattr(probe, "run_probe", succeed)
     assert probe.main(["--execute", "--chrome", "chrome"]) == 0
@@ -71,7 +85,33 @@ def test_cli_defaults_to_turnstile_and_supports_challenge_page(
         "challenge_page",
     ]) == 0
     assert selected == ["turnstile", "challenge_page"]
-    assert json.loads(capsys.readouterr().out.splitlines()[0])["protocol"] == "turnstile"
+    assert observations == ["cdp", "cdp"]
+    first_output = json.loads(capsys.readouterr().out.splitlines()[0])
+    assert first_output["protocol"] == "turnstile"
+    assert first_output["status"] == "OBSERVED"
+
+
+def test_cli_supports_explicit_visual_observation(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    observed: dict[str, object] = {}
+
+    def succeed(**kwargs: object) -> dict[str, object]:
+        observed.update(kwargs)
+        return {"status": "OBSERVED", "metadata": visual_metadata()}
+
+    monkeypatch.setattr(probe, "run_probe", succeed)
+    assert probe.main([
+        "--execute",
+        "--chrome",
+        "chrome",
+        "--observation",
+        "visual",
+    ]) == 0
+    assert observed["observation"] == "visual"
+    output = json.loads(capsys.readouterr().out)
+    assert output["status"] == "OBSERVED"
+    assert output["status"] != "PASS"
 
 
 def test_chrome_is_normal_headed_direct_with_ephemeral_debug_port() -> None:
@@ -79,6 +119,7 @@ def test_chrome_is_normal_headed_direct_with_ephemeral_debug_port() -> None:
         "chrome",
         user_data_dir=Path("isolated-profile"),
         target=probe.TURNSTILE_URL,
+        debug=True,
     )
     assert arguments[0] == "chrome"
     assert arguments[-1] == probe.TURNSTILE_URL
@@ -93,6 +134,20 @@ def test_chrome_is_normal_headed_direct_with_ephemeral_debug_port() -> None:
         "--remote-debugging-port=9222",
     ):
         assert forbidden not in joined
+
+
+def test_visual_chrome_arguments_have_no_cdp_or_automation_surface() -> None:
+    arguments = probe.chrome_arguments(
+        "chrome",
+        user_data_dir=Path("visual-profile"),
+        target=probe.TURNSTILE_URL,
+        debug=False,
+    )
+    joined = " ".join(arguments)
+    assert "remote-debugging" not in joined
+    for forbidden in ("--enable-automation", "--headless", "--proxy-server"):
+        assert forbidden not in joined
+    assert arguments[-1] == probe.TURNSTILE_URL
 
 
 def test_probe_uses_subprocess_and_raw_cdp_not_browser_automation() -> None:
@@ -217,6 +272,154 @@ def test_devtools_active_port_parser_accepts_only_a_numeric_port(tmp_path: Path)
     assert probe._read_devtools_port(tmp_path) is None
 
 
+def test_visual_metadata_is_fixed_booleans_and_never_returns_ocr() -> None:
+    raw_ocr = (
+        "Success verified just a moment checking your browser verify you are human "
+        f"cf-chl this site can't be reached ERR_FAILED access denied 403 429 {CANARY}"
+    )
+    result = probe.visual_metadata_from_ocr(raw_ocr)
+    assert result == visual_metadata(
+        turnstile_success_marker=True,
+        challenge_markers_present=True,
+        network_error_marker=True,
+        normal_text_present=False,
+    )
+    assert all(type(value) is bool for value in result.values())
+    serialized = json.dumps(result)
+    assert CANARY not in serialized
+    assert raw_ocr not in serialized
+
+    normal = probe.visual_metadata_from_ocr("Verified ordinary page")
+    assert normal["turnstile_success_marker"] is True
+    assert normal["normal_text_present"] is True
+    assert normal["challenge_markers_present"] is False
+    assert normal["network_error_marker"] is False
+    assert probe.visual_metadata_from_ocr(" \n") == visual_metadata(
+        ocr_nonempty=False,
+        normal_text_present=False,
+    )
+
+
+def test_visual_capture_uses_bounded_subprocess_and_deletes_source_image(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    screenshot = tmp_path / "visual.png"
+    calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def run(arguments: list[str], **kwargs: object) -> SimpleNamespace:
+        calls.append((arguments, kwargs))
+        if arguments[0] == "import":
+            screenshot.write_bytes(b"raw-image-secret-canary")
+            return SimpleNamespace(returncode=0, stdout=None)
+        assert arguments[0] == "tesseract"
+        assert screenshot.exists()
+        return SimpleNamespace(
+            returncode=0,
+            stdout=f"Verified ordinary page {CANARY}".encode("utf-8"),
+        )
+
+    monkeypatch.setattr(probe.subprocess, "run", run)
+    result = probe._collect_visual_metadata(
+        tmp_path,
+        probe.time.monotonic() + 5,
+    )
+
+    assert result["ocr_nonempty"] is True
+    assert result["turnstile_success_marker"] is True
+    assert result["normal_text_present"] is True
+    assert not screenshot.exists()
+    assert CANARY not in json.dumps(result)
+    assert [call[0] for call in calls] == [
+        ["import", "-window", "root", str(screenshot)],
+        ["tesseract", str(screenshot), "stdout"],
+    ]
+    for index, (_, kwargs) in enumerate(calls):
+        assert isinstance(kwargs["timeout"], float)
+        assert kwargs["timeout"] > 0
+        assert kwargs["stdin"] is probe.subprocess.DEVNULL
+        assert kwargs["stderr"] is probe.subprocess.DEVNULL
+        assert kwargs["shell"] is False
+        assert kwargs["check"] is False
+        expected_stdout = probe.subprocess.DEVNULL if index == 0 else probe.subprocess.PIPE
+        assert kwargs["stdout"] is expected_stdout
+
+
+def test_visual_subprocess_timeout_is_safe_and_deletes_source_image(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    screenshot = tmp_path / "visual.png"
+
+    def timeout(arguments: list[str], **kwargs: object) -> None:
+        screenshot.write_bytes(b"raw-image-secret-canary")
+        raise subprocess.TimeoutExpired(arguments, float(kwargs["timeout"]))
+
+    monkeypatch.setattr(probe.subprocess, "run", timeout)
+    with pytest.raises(probe.DirectChromeProbeError, match="visual_timeout") as error:
+        probe._collect_visual_metadata(tmp_path, probe.time.monotonic() + 5)
+    assert not screenshot.exists()
+    assert CANARY not in str(error.value)
+
+
+def test_visual_run_never_calls_cdp_and_reports_observed_not_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Process:
+        def __init__(self) -> None:
+            self.returncode: int | None = None
+            self.terminated = False
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        def wait(self, timeout: float) -> int:
+            self.returncode = 0
+            return 0
+
+    process = Process()
+    observed: dict[str, object] = {}
+
+    def spawn(arguments: list[str]) -> Process:
+        observed["arguments"] = arguments
+        profile = Path(arguments[1].split("=", 1)[1])
+        observed["temporary_root"] = profile.parent
+        return process
+
+    def unexpected(*args: object) -> None:
+        raise AssertionError("visual observation reached a CDP helper")
+
+    monkeypatch.setattr(probe, "_find_chrome", lambda path: "chrome")
+    monkeypatch.setattr(probe, "_spawn", spawn)
+    monkeypatch.setattr(probe, "_wait_before_evaluation", lambda *args: None)
+    monkeypatch.setattr(probe, "_wait_for_devtools", unexpected)
+    monkeypatch.setattr(probe, "_wait_for_page", unexpected)
+    monkeypatch.setattr(probe, "_collect_metadata", unexpected)
+    monkeypatch.setattr(
+        probe,
+        "_collect_visual_metadata",
+        lambda *args: visual_metadata(turnstile_success_marker=True),
+    )
+
+    result = probe.run_probe(
+        chrome_path="chrome",
+        observation="visual",
+        wait_seconds=0,
+    )
+
+    assert result["status"] == "OBSERVED"
+    assert result["status"] != "PASS"
+    assert result["observation"] == "visual"
+    assert result["metadata"] == visual_metadata(turnstile_success_marker=True)
+    assert "remote-debugging" not in " ".join(observed["arguments"])  # type: ignore[arg-type]
+    assert process.terminated is True
+    assert not Path(observed["temporary_root"]).exists()  # type: ignore[arg-type]
+
+
 def test_bounded_deadline_and_configuration_fail_closed(tmp_path: Path) -> None:
     with pytest.raises(probe.DirectChromeProbeError, match="probe_timeout"):
         probe._remaining(probe.time.monotonic() - 1)
@@ -224,6 +427,8 @@ def test_bounded_deadline_and_configuration_fail_closed(tmp_path: Path) -> None:
         probe.run_probe(chrome_path="chrome", timeout=0)
     with pytest.raises(probe.DirectChromeProbeError, match="invalid_configuration"):
         probe.run_probe(chrome_path="chrome", protocol="unknown")
+    with pytest.raises(probe.DirectChromeProbeError, match="invalid_configuration"):
+        probe.run_probe(chrome_path="chrome", observation="unknown")
 
 
 def test_failure_stops_chrome_and_removes_temporary_profile(
