@@ -132,7 +132,12 @@ impl<'source> PreparedSession<'source> {
 
         let script = source.script();
         let request = InitialRequest::from_script(script, iframe_url)?;
-        let runner = vm::runner_name(script).context("the script installs no program runner")?;
+        let runner = vm::runner_name(script).with_context(|| {
+            format!(
+                "the script installs no program runner [{}]",
+                vm::runner_shape_summary(script)
+            )
+        })?;
         let mut components = Components {
             script,
             options: &request.options,

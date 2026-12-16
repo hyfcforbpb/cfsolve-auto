@@ -513,6 +513,46 @@ def capture_extraction_error_summary(capture_dir: Path) -> dict[str, int]:
     return counts
 
 
+RUNNER_SHAPE_FIELDS = (
+    "function",
+    "arrow",
+    "member",
+    "identifier",
+    "return_call",
+    "new_machine",
+    "args4",
+    "numeric_entry",
+    "array_cells",
+    "declaration",
+    "constructor4",
+    "try_finally",
+)
+RUNNER_SHAPE_PATTERN = re.compile(
+    r"the script installs no program runner \["
+    + ",".join(rf"{field}=([0-9]+)" for field in RUNNER_SHAPE_FIELDS)
+    + r"\]"
+)
+
+
+def capture_runner_shape_summary(capture_dir: Path) -> dict[str, int]:
+    """Extract only complete, allowlisted runner diagnostics, never raw notes."""
+    counts = dict.fromkeys(RUNNER_SHAPE_FIELDS, 0)
+    for session_file in capture_dir.glob("sessions/session-*/session.json"):
+        session = _read_json_object(session_file)
+        notes = session.get("notes")
+        if not isinstance(notes, list):
+            continue
+        for note in notes:
+            if not isinstance(note, str):
+                continue
+            match = RUNNER_SHAPE_PATTERN.search(note)
+            if match is None:
+                continue
+            for field, value in zip(RUNNER_SHAPE_FIELDS, match.groups(), strict=True):
+                counts[field] += int(value)
+    return counts
+
+
 def capture_session_note_summary(capture_dir: Path) -> dict[str, int]:
     """Classify known capture failures without returning raw note text."""
     counts = {"non_utf8_posts": 0, "extraction_errors": 0, "other_notes": 0}
@@ -668,6 +708,10 @@ def require_complete_probe_session(capture_dir: Path) -> None:
     notes = capture_session_note_summary(capture_dir)
     post_headers = capture_challenge_post_header_summary(capture_dir)
     extraction = capture_extraction_error_summary(capture_dir)
+    runner_shapes = capture_runner_shape_summary(capture_dir)
+    runner_shape_text = ",".join(
+        f"{field}:{count}" for field, count in runner_shapes.items()
+    )
     extraction_text = ",".join(
         f"{category}:{count}" for category, count in extraction.items() if count
     ) or "none"
@@ -700,6 +744,7 @@ def require_complete_probe_session(capture_dir: Path) -> None:
         f"session_notes=non_utf8:{notes['non_utf8_posts']},"
         f"extraction:{notes['extraction_errors']},other:{notes['other_notes']} "
         f"extraction_details={extraction_text} "
+        f"runner_shapes={runner_shape_text} "
         f"post_encoding={encoding_text} post_types={type_text} "
         f"post_max_bytes={post_headers['max_content_length']}"
     )

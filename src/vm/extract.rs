@@ -626,6 +626,151 @@ impl<'ast> Runner<'ast> {
     }
 }
 
+/// Counts function/arrow installation candidates and their structural runner features. This is
+/// diagnostic only: it deliberately does not affect which runner [`runners`] accepts.
+#[derive(Default)]
+struct RunnerShapeSummary {
+    function: usize,
+    arrow: usize,
+    member: usize,
+    identifier: usize,
+    return_call: usize,
+    new_machine: usize,
+    args4: usize,
+    numeric_entry: usize,
+    array_cells: usize,
+    declaration: usize,
+    constructor4: usize,
+    try_finally: usize,
+}
+
+impl RunnerShapeSummary {
+    fn candidate(&mut self, target: Option<&AssignmentTarget<'_>>, value: &Expression<'_>) {
+        enum InstalledBody<'body, 'ast> {
+            Function(&'body FunctionBody<'ast>),
+            Arrow(&'body ArrowFunctionBody<'ast>),
+        }
+        let body = match value {
+            Expression::FunctionExpression(function) => {
+                self.function += 1;
+                let Some(body) = function.body.as_deref() else {
+                    return;
+                };
+                InstalledBody::Function(body)
+            }
+            Expression::ArrowFunctionExpression(function) => {
+                self.arrow += 1;
+                InstalledBody::Arrow(&function.body)
+            }
+            _ => return,
+        };
+        match target {
+            Some(AssignmentTarget::AssignmentTargetIdentifier(_)) => self.identifier += 1,
+            Some(target) if target.as_member_expression().is_some() => self.member += 1,
+            Some(_) => {}
+            None => self.identifier += 1,
+        }
+        let returned = match body {
+            InstalledBody::Function(body)
+            | InstalledBody::Arrow(ArrowFunctionBody::FunctionBody(body)) => {
+                if !body.directives.is_empty() {
+                    return;
+                }
+                let [Statement::ReturnStatement(returned)] =
+                    after_bare_declarations(&body.statements)
+                else {
+                    return;
+                };
+                returned.argument.as_ref()
+            }
+            InstalledBody::Arrow(body) => body.as_expression(),
+        };
+        let Some((_, arguments)) = returned.and_then(ast::direct_call) else {
+            return;
+        };
+        self.return_call += 1;
+        if arguments.len() == 4 {
+            self.args4 += 1;
+        }
+        if arguments.first().is_some_and(|argument| {
+            matches!(
+                ast::argument_expression(argument),
+                Expression::NewExpression(_)
+            )
+        }) {
+            self.new_machine += 1;
+        }
+        if arguments.get(1..3).is_some_and(|entry| {
+            entry.iter().all(|argument| {
+                matches!(
+                    ast::argument_expression(argument),
+                    Expression::NumericLiteral(_)
+                )
+            })
+        }) {
+            self.numeric_entry += 1;
+        }
+        if arguments.get(3).is_some_and(|argument| {
+            matches!(
+                ast::argument_expression(argument),
+                Expression::ArrayExpression(_)
+            )
+        }) {
+            self.array_cells += 1;
+        }
+    }
+}
+
+/// A fixed-order, name-free structural summary for diagnosing a missing runner.
+pub(crate) fn runner_shape_summary(script: Script<'_>) -> String {
+    let mut summary = RunnerShapeSummary::default();
+    for node in script.nodes.iter() {
+        match node.kind() {
+            AstKind::AssignmentExpression(assignment) => {
+                summary.candidate(Some(&assignment.left), &assignment.right);
+            }
+            AstKind::VariableDeclarator(declarator) => {
+                if let Some(init) = &declarator.init {
+                    summary.candidate(None, init);
+                }
+            }
+            AstKind::Function(function) if function.is_declaration() => {
+                summary.declaration += 1;
+            }
+            AstKind::NewExpression(new) if new.arguments.len() == 4 => {
+                for ancestor in script.nodes.ancestor_kinds(node.id()) {
+                    let AstKind::Function(function) = ancestor else {
+                        continue;
+                    };
+                    if function.is_declaration() {
+                        summary.constructor4 += 1;
+                    }
+                    break;
+                }
+            }
+            AstKind::TryStatement(attempt) if attempt.finalizer.is_some() => {
+                summary.try_finally += 1;
+            }
+            _ => {}
+        }
+    }
+    format!(
+        "function={},arrow={},member={},identifier={},return_call={},new_machine={},args4={},numeric_entry={},array_cells={},declaration={},constructor4={},try_finally={}",
+        summary.function,
+        summary.arrow,
+        summary.member,
+        summary.identifier,
+        summary.return_call,
+        summary.new_machine,
+        summary.args4,
+        summary.numeric_entry,
+        summary.array_cells,
+        summary.declaration,
+        summary.constructor4,
+        summary.try_finally,
+    )
+}
+
 /// Every program runner the script installs.
 fn runners<'a>(script: Script<'a>) -> impl Iterator<Item = Runner<'a>> {
     script.nodes.iter().filter_map(|node| match node.kind() {
@@ -732,6 +877,66 @@ mod tests {
                 assert_eq!(runner_name(script).as_deref(), Some("vlJM8"));
             }
         }
+    }
+
+    #[test]
+    fn runner_shape_summary_counts_declaration_wrappers_and_control_flow() {
+        let source = "function privateDeclarationCanary(q) { \
+                        try { return run(new M(q, r, s, t), 0, 1, []); } \
+                        finally { cleanup(); } \
+                      } \
+                      function otherDeclaration() { new M(q, r, s); } \
+                      try { new M(q, r, s, t); } catch (error) {}";
+        let parsed = ParsedScript::parse("t", source).unwrap();
+        let summary = runner_shape_summary(parsed.script());
+        assert_eq!(
+            summary,
+            "function=0,arrow=0,member=0,identifier=0,return_call=0,new_machine=0,args4=0,numeric_entry=0,array_cells=0,declaration=2,constructor4=1,try_finally=1"
+        );
+        assert!(!summary.contains("privateDeclarationCanary"));
+        assert!(!summary.contains("otherDeclaration"));
+    }
+
+    #[test]
+    fn runner_shape_summary_counts_installation_targets_and_function_kinds() {
+        let source = "globalThis.privateMemberCanary = function(p) { return 1; }; \
+                      privateIdentifierCanary = (p) => p; \
+                      var privateDeclaredCanary = function(p) { return 2; }; \
+                      let privateArrowCanary = (p) => p; \
+                      globalThis.notAFunction = 1; var notAFunctionEither = 2;";
+        let parsed = ParsedScript::parse("t", source).unwrap();
+        let summary = runner_shape_summary(parsed.script());
+        assert_eq!(
+            summary,
+            "function=2,arrow=2,member=1,identifier=3,return_call=0,new_machine=0,args4=0,numeric_entry=0,array_cells=0,declaration=0,constructor4=0,try_finally=0"
+        );
+        for private_name in [
+            "privateMemberCanary",
+            "privateIdentifierCanary",
+            "privateDeclaredCanary",
+            "privateArrowCanary",
+            "globalThis",
+            "notAFunction",
+        ] {
+            assert!(!summary.contains(private_name));
+        }
+    }
+
+    #[test]
+    fn runner_shape_summary_counts_return_call_shape_features_independently() {
+        let source = "globalThis.a = function(p) { var unused; return run(new M(p), 0, 238, []); }; \
+                      var b = (p) => run(new M(p), 1, 2, [1, 2]); \
+                      globalThis.c = (p) => { return run(new M(p), 3, 4, cells); }; \
+                      var d = function(p) { return run(M(p), 0, 1, []); }; \
+                      globalThis.e = function(p) { return run(new M(p), 0, 1); }; \
+                      var f = (p) => { return run(new M(p), 0, key, []); }; \
+                      globalThis.g = function(p) { return object.run(new M(p), 0, 1, []); }; \
+                      var h = (p) => { sideEffect(); return run(new M(p), 0, 1, []); };";
+        let parsed = ParsedScript::parse("t", source).unwrap();
+        assert_eq!(
+            runner_shape_summary(parsed.script()),
+            "function=4,arrow=4,member=4,identifier=4,return_call=7,new_machine=6,args4=6,numeric_entry=5,array_cells=4,declaration=0,constructor4=0,try_finally=0"
+        );
     }
 
     #[test]

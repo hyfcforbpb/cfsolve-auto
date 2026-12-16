@@ -530,6 +530,58 @@ def test_extraction_errors_are_reduced_to_fixed_component_categories(
     assert canary not in message
 
 
+def test_runner_shape_summary_is_allowlisted_counted_and_sanitized(tmp_path: Path) -> None:
+    canary = "https://user:pass@example.test/private?token=secret"
+    session = tmp_path / "sessions" / "session-0000"
+    session.mkdir(parents=True)
+    shapes = (
+        "function=2,arrow=3,member=4,identifier=5,return_call=6,"
+        "new_machine=7,args4=8,numeric_entry=9,array_cells=10,"
+        "declaration=11,constructor4=12,try_finally=13"
+    )
+    (session / "session.json").write_text(json.dumps({
+        "complete": False,
+        "notes": [
+            f"extracting the session params: the script installs no program runner [{shapes}]",
+            "extracting the session params: the script installs no program runner "
+            f"[function=1,arrow=1,member=1,identifier=1,return_call=1,new_machine=1,"
+            f"args4=1,numeric_entry=1,array_cells=1,declaration=1,constructor4=1,"
+            f"try_finally=1,private={canary}]",
+            f"another private failure: {canary}",
+        ],
+    }), encoding="utf-8")
+
+    summary = normal_chrome.capture_runner_shape_summary(tmp_path)
+    assert summary == {
+        "function": 2,
+        "arrow": 3,
+        "member": 4,
+        "identifier": 5,
+        "return_call": 6,
+        "new_machine": 7,
+        "args4": 8,
+        "numeric_entry": 9,
+        "array_cells": 10,
+        "declaration": 11,
+        "constructor4": 12,
+        "try_finally": 13,
+    }
+    assert normal_chrome.capture_runner_shape_summary(tmp_path / "missing") == {
+        key: 0 for key in summary
+    }
+    with pytest.raises(normal_chrome.NormalChromeError) as error:
+        normal_chrome.require_complete_probe_session(tmp_path)
+    message = str(error.value)
+    assert (
+        "runner_shapes=function:2,arrow:3,member:4,identifier:5,return_call:6,"
+        "new_machine:7,args4:8,numeric_entry:9,array_cells:10,"
+        "declaration:11,constructor4:12,try_finally:13"
+    ) in message
+    assert canary not in json.dumps(summary)
+    assert canary not in message
+    assert "private=" not in message
+
+
 def test_incomplete_error_without_chrome_log_reports_none(tmp_path: Path) -> None:
     assert normal_chrome.chrome_log_summary(tmp_path / "chrome.log") == {}
     with pytest.raises(normal_chrome.NormalChromeError) as error:
