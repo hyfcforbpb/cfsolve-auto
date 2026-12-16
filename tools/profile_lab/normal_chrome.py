@@ -3,7 +3,7 @@
 Nothing in this module starts a browser or performs network I/O until the CLI's
 explicit ``--execute`` flag reaches :func:`run_candidate`.  Chrome itself is
 started with ``subprocess``; the headed clean-frame is collected through a local
-data page and loopback POST without CDP.  Raw recordings, browser profiles and CA
+HTML page and loopback POST without CDP.  Raw recordings, browser profiles and CA
 material stay in a temporary workspace and are removed before candidate export.
 """
 
@@ -19,7 +19,6 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
-import urllib.parse
 from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -43,7 +42,7 @@ CANDIDATE_FILENAMES = {
 }
 PROFILE_NOTE = (
     "BuyTea experimental normal-Chrome candidate: headed (not headless); "
-    "loopback data-page clean-frame without CDP; navigator.webdriver=false; "
+    "loopback HTML-page clean-frame without CDP; navigator.webdriver=false; "
     "not a production or stable identity."
 )
 
@@ -228,22 +227,21 @@ async def capture_normal_session(
                 await proxy.stop()
 
 
-def clean_frame_data_url(port: int) -> str:
-    """Build a local collector page that POSTs only to the selected loopback port."""
+def clean_frame_document(port: int) -> str:
+    """Build the loopback HTML page that POSTs only to the selected port."""
     script = f"""(async () => {{
       const captured = ({COLLECTOR})();
       await fetch('http://127.0.0.1:{port}/capture', {{
         method: 'POST',
-        mode: 'no-cors',
         headers: {{'Content-Type': 'text/plain;charset=UTF-8'}},
         body: JSON.stringify(captured)
       }});
     }})().catch(() => {{ document.body.textContent = 'capture-failed'; }});"""
-    document = f"<html><body><script>{script}</script></body></html>"
-    url = "data:text/html," + urllib.parse.quote(document, safe="")
-    if len(url) > 30000:
-        raise NormalChromeError("Clean-frame data URL exceeds the browser command-line limit")
-    return url
+    return f"<html><body><script>{script}</script></body></html>"
+
+
+def clean_frame_url(port: int) -> str:
+    return f"http://127.0.0.1:{port}/"
 
 
 class _LoopbackServer(ThreadingHTTPServer):
@@ -251,6 +249,18 @@ class _LoopbackServer(ThreadingHTTPServer):
 
 
 class _LoopbackHandler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:  # noqa: N802 - stdlib handler API
+        if self.path != "/":
+            self.send_error(404)
+            return
+        port = self.server.server_address[1]
+        body = clean_frame_document(port).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self) -> None:  # noqa: N802 - stdlib handler API
         if self.path != "/capture":
             self.send_error(404)
@@ -282,7 +292,7 @@ async def capture_clean_frame(
     chrome_path: str | None,
     raw_dir: Path,
 ) -> dict[str, Any]:
-    """Collect a headed clean-frame through a local data page and loopback POST."""
+    """Collect a headed clean-frame through a loopback HTML page and POST."""
     executable = _find_chrome(chrome_path)
     raw_dir.mkdir(parents=True, exist_ok=True)
     server = _LoopbackServer(("127.0.0.1", 0), _LoopbackHandler)
@@ -292,7 +302,7 @@ async def capture_clean_frame(
         arguments = chrome_arguments(
             executable,
             user_data_dir=raw_dir / "clean-frame-browser-profile",
-            target=clean_frame_data_url(port),
+            target=clean_frame_url(port),
         )
         process = _spawn(arguments)
         await asyncio.wait_for(asyncio.to_thread(server.handle_request), timeout=60)
@@ -525,7 +535,7 @@ async def run_candidate(
                 "schema": "normal-chrome-candidate-evidence/v1",
                 "mode": "headed (not headless)",
                 "clean_frame": {
-                    "transport": "loopback data page; no CDP",
+                    "transport": "loopback HTML page; no CDP",
                     "webdriver": False,
                     "validation": require_clean_frame(frame),
                 },

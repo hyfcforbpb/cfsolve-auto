@@ -130,17 +130,18 @@ async def test_proxy_stops_even_when_chrome_process_cleanup_fails(
     assert proxy.stopped is True
 
 
-def test_clean_frame_uses_loopback_data_url_without_debugging_or_automation() -> None:
+def test_clean_frame_uses_loopback_http_page_without_debugging_or_automation() -> None:
     source = Path(normal_chrome.__file__).read_text(encoding="utf-8")
-    assert "data:text/html," in source
+    assert "data:text/html," not in source
     assert "127.0.0.1" in source
     assert "connect_over_cdp" not in source
     assert "--remote-debugging-port" not in source
     assert ".launch(" not in source
-    url = normal_chrome.clean_frame_data_url(54321)
-    assert url.startswith("data:text/html,")
-    assert "54321" in url
-    assert "cookieValueRead" in url
+    document = normal_chrome.clean_frame_document(54321)
+    assert "<script>" in document
+    assert "54321" in document
+    assert "cookieValueRead" in document
+    assert normal_chrome.clean_frame_url(54321) == "http://127.0.0.1:54321/"
 
 
 def test_clean_frame_arguments_do_not_enable_debugging_or_automation() -> None:
