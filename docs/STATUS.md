@@ -1,6 +1,6 @@
 # cfsolve-auto Implementation Status
 
-> Last updated: 2026-12-16 (main CI, offline ProfileLab, and all 12 wheel build/verification jobs are green on public GitHub Actions; PyPI publication remains skipped)
+> Last updated: 2026-12-17 (the integrated `tdd/chrome-stderr` CI is green; real g-generation extraction and native acceptance remain unresolved; PyPI publication remains skipped)
 
 The complete audit scope, fixes, and remaining blockers are recorded in [RELEASE-AUDIT-2026-12-15.md](RELEASE-AUDIT-2026-12-15.md).
 
@@ -132,6 +132,14 @@ solve or other network operation was invoked.
   current captures can also remain incomplete after bounded retries. Cross-run
   stable promotion remains **NOT_RUN**. This is not a claimed deployed
   self-healing service.
+
+## Current Cloudflare g-generation Boundary (2026-12-17)
+
+- Integrated binary-envelope, Profile-matched native body and diagnostic changes are on `tdd/chrome-stderr`, not promoted to stable. GitHub run `49928698150` passed Cargo tests, Clippy and Python 3.10–3.13 at `aa83d86`.
+- Before binary rewrap support, authorized ChallengePage capture produced five sessions, zero recorded POSTs and five non-UTF8 failures. Run `49900841000` then advanced to one session and two recorded POSTs with `non_utf8=0`; run `49929645043` reproduced `sessions=1 max_posts=2` with identity `application/octet-stream` bodies. This is real capture progress, not native acceptance.
+- Extraction still returns no payload because the old VM runner is absent. The latest sanitized shape evidence is `new_machine=0`, `numeric_entry=0`, `array_cells=0`, `constructor4=1`, `try_finally=14`. This matches [upstream issue #52](https://github.com/chris124567/cfsolve/issues/52): the `/h/g/` generation uses a four-argument VM constructor and wrapped control flow rather than the previous direct runner. The issue has no published fix. No candidate, native clearance/get_cleared acceptance, negative-control sequence, stable promotion or Release has completed on this integrated branch.
+- Native `EncodedBody` exposes equivalent base64/raw representations and selects one from the active Profile's measured Content-Type. This path is covered by GitHub unit/loopback tests, but its final native acceptance is blocked by g-generation extraction and is not claimed as live-verified.
+- Direct no-proxy/no-CDP Chrome A/B run `49887640008` observed an ordinary ChallengePage after 45 seconds, while Turnstile still showed a human-verification marker. This rules out a blanket “GitHub cannot run Chrome” diagnosis but does not prove Turnstile acceptance or isolate its remaining cause.
 
 ## Live / Integration Checks
 
