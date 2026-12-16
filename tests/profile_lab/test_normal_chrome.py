@@ -352,6 +352,77 @@ def test_network_error_hosts_are_allowlisted_and_sanitized(tmp_path: Path) -> No
     assert canary not in message
 
 
+def test_capture_traffic_summary_distinguishes_unrecorded_posts_and_iframe_scope(
+    tmp_path: Path,
+) -> None:
+    canary = "https://user:pass@example.test/private?token=secret"
+    requests = [
+        {
+            "method": "POST",
+            "url": "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/g/fo/build/ray/session",
+            "answeredMs": None,
+            "version": "HTTP/2.0",
+            "headers": [["cookie", canary]],
+        },
+        {
+            "method": "POST",
+            "url": "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/g/fo/build/ray2/session2",
+            "answeredMs": 2,
+            "version": "HTTP/2.0",
+        },
+        {
+            "method": "POST",
+            "url": "https://challenge.buytea.xyz/cdn-cgi/challenge-platform/h/g/fo/build/ray3/session3",
+            "answeredMs": None,
+            "version": "HTTP/1.1",
+        },
+        {"method": "GET", "url": canary, "version": "HTTP/1.1"},
+        {"method": "POST", "url": canary, "version": "HTTP/1.1"},
+    ]
+    (tmp_path / "traffic.json").write_text(json.dumps({
+        "connections": [
+            {"host": "challenges.cloudflare.com", "alpn": "h2", "clientHello": canary},
+            {"host": "challenge.buytea.xyz", "alpn": "http/1.1", "clientHello": canary},
+            {"host": "example.test", "alpn": None, "clientHello": canary},
+        ],
+        "requests": requests,
+        "body": canary,
+    }), encoding="utf-8")
+    for index, url in enumerate((
+        "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/g/turnstile",
+        "https://challenge.buytea.xyz/resources/js-protected",
+        canary,
+    )):
+        session = tmp_path / "sessions" / f"session-{index:04d}"
+        session.mkdir(parents=True)
+        (session / "session.json").write_text(json.dumps({
+            "iframeUrl": url,
+            "posts": [],
+            "secret": canary,
+        }), encoding="utf-8")
+
+    summary = normal_chrome.capture_traffic_summary(tmp_path)
+    assert summary == {
+        "challenge_posts": 2,
+        "challenge_posts_unanswered": 1,
+        "site_posts": 1,
+        "challenge_iframes": 1,
+        "site_iframes": 1,
+        "other_iframes": 1,
+        "alpn_h2": 1,
+        "alpn_http1": 1,
+        "alpn_other": 1,
+    }
+    with pytest.raises(normal_chrome.NormalChromeError) as error:
+        normal_chrome.require_complete_probe_session(tmp_path)
+    message = str(error.value)
+    assert "traffic_posts=challenge:2,pending:1,site:1" in message
+    assert "iframe_hosts=challenge:1,site:1,other:1" in message
+    assert "alpn=h2:1,http1:1,other:1" in message
+    assert canary not in json.dumps(summary)
+    assert canary not in message
+
+
 def test_incomplete_error_without_chrome_log_reports_none(tmp_path: Path) -> None:
     assert normal_chrome.chrome_log_summary(tmp_path / "chrome.log") == {}
     with pytest.raises(normal_chrome.NormalChromeError) as error:
