@@ -404,6 +404,24 @@ def capture_traffic_summary(capture_dir: Path) -> dict[str, int]:
     return counts
 
 
+def capture_session_note_summary(capture_dir: Path) -> dict[str, int]:
+    """Classify known capture failures without returning raw note text."""
+    counts = {"non_utf8_posts": 0, "extraction_errors": 0, "other_notes": 0}
+    for session_file in capture_dir.glob("sessions/session-*/session.json"):
+        session = _read_json_object(session_file)
+        notes = session.get("notes")
+        if not isinstance(notes, list):
+            continue
+        for note in notes:
+            if note == "the POST body is not UTF-8":
+                counts["non_utf8_posts"] += 1
+            elif isinstance(note, str) and note.startswith("extracting the session params:"):
+                counts["extraction_errors"] += 1
+            else:
+                counts["other_notes"] += 1
+    return counts
+
+
 CHROME_LOG_PATTERNS = (
     ("uncaught", ("uncaught",)),
     ("reference_error", ("referenceerror", "reference error")),
@@ -538,6 +556,7 @@ def require_complete_probe_session(capture_dir: Path) -> None:
         else "none"
     )
     traffic = capture_traffic_summary(capture_dir)
+    notes = capture_session_note_summary(capture_dir)
     raise NormalChromeError(
         "Capture has no complete probe session; "
         f"sessions={summary['sessions']} "
@@ -553,7 +572,9 @@ def require_complete_probe_session(capture_dir: Path) -> None:
         f"iframe_hosts=challenge:{traffic['challenge_iframes']},"
         f"site:{traffic['site_iframes']},other:{traffic['other_iframes']} "
         f"alpn=h2:{traffic['alpn_h2']},http1:{traffic['alpn_http1']},"
-        f"other:{traffic['alpn_other']}"
+        f"other:{traffic['alpn_other']} "
+        f"session_notes=non_utf8:{notes['non_utf8_posts']},"
+        f"extraction:{notes['extraction_errors']},other:{notes['other_notes']}"
     )
 
 
