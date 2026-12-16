@@ -575,7 +575,9 @@ impl<'ast> Runner<'ast> {
         if matches!(target.object(), Expression::Super(_)) {
             return None;
         }
-        fn returned(body: &FunctionBody) -> Option<&Expression> {
+        fn returned<'body, 'ast>(
+            body: &'body FunctionBody<'ast>,
+        ) -> Option<&'body Expression<'ast>> {
             if !body.directives.is_empty() {
                 return None;
             }
