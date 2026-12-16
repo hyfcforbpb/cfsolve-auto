@@ -307,6 +307,26 @@ def test_network_error_codes_are_allowlisted_and_sanitized(tmp_path: Path) -> No
     assert "ERR_UNKNOWN_SECRET_CODE" not in message
 
 
+def test_http_error_statuses_are_allowlisted_and_sanitized(tmp_path: Path) -> None:
+    canary = "https://user:pass@example.test/private?token=secret"
+    (tmp_path / "chrome.log").write_text(
+        "\n".join([
+            f"Failed to load resource: the server responded with a status of 403 () {canary}",
+            f"Failed to load resource: the server responded with a status of 404 () {canary}",
+            f"Failed to load resource: the server responded with a status of 999 () {canary}",
+        ]),
+        encoding="utf-8",
+    )
+    summary = normal_chrome.http_error_statuses(tmp_path / "chrome.log")
+    assert summary == {"403": 1, "404": 1}
+    with pytest.raises(normal_chrome.NormalChromeError) as error:
+        normal_chrome.require_complete_probe_session(tmp_path)
+    message = str(error.value)
+    assert "http_status=403:1,404:1" in message
+    assert canary not in message
+    assert "999" not in message
+
+
 def test_incomplete_error_without_chrome_log_reports_none(tmp_path: Path) -> None:
     assert normal_chrome.chrome_log_summary(tmp_path / "chrome.log") == {}
     with pytest.raises(normal_chrome.NormalChromeError) as error:
