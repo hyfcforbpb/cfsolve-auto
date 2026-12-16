@@ -133,7 +133,7 @@ def test_capture_chrome_logging_is_opt_in_and_clean_frame_does_not_enable_it() -
         log_path=log_path,
     )
     assert "--enable-logging=stderr" in arguments
-    assert f"--log-file={log_path}" in arguments
+    assert not any(argument.startswith("--log-file=") for argument in arguments)
     clean_arguments = normal_chrome.chrome_arguments(
         "chrome.exe",
         user_data_dir=Path("clean-profile"),
@@ -142,9 +142,40 @@ def test_capture_chrome_logging_is_opt_in_and_clean_frame_does_not_enable_it() -
     assert "--enable-logging=stderr" not in clean_arguments
     assert not any(argument.startswith("--log-file=") for argument in clean_arguments)
     source = Path(normal_chrome.__file__).read_text(encoding="utf-8")
-    assert 'log_path=capture_dir / "chrome.log"' in source
+    assert '_spawn_with_log(arguments, capture_dir / "chrome.log")' in source
     for forbidden in ("--enable-automation", "--headless", "--remote-debugging-port"):
         assert forbidden not in arguments
+
+
+def test_spawn_with_log_directs_child_stderr_to_raw_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    observed: dict[str, object] = {}
+
+    class Process:
+        pass
+
+    def popen(arguments: list[str], **kwargs: object) -> Process:
+        stderr = kwargs["stderr"]
+        observed["arguments"] = arguments
+        observed["stderr_name"] = getattr(stderr, "name", None)
+        observed["stderr_closed_after_spawn"] = getattr(stderr, "closed", None)
+        observed["stdout"] = kwargs["stdout"]
+        observed["stdin"] = kwargs["stdin"]
+        observed["shell"] = kwargs["shell"]
+        return Process()
+
+    monkeypatch.setattr(normal_chrome.subprocess, "Popen", popen)
+    log_path = tmp_path / "chrome.log"
+    normal_chrome._spawn_with_log(["chrome.exe", "--enable-logging=stderr"], log_path)
+    assert observed == {
+        "arguments": ["chrome.exe", "--enable-logging=stderr"],
+        "stderr_name": str(log_path),
+        "stderr_closed_after_spawn": True,
+        "stdout": normal_chrome.subprocess.DEVNULL,
+        "stdin": normal_chrome.subprocess.DEVNULL,
+        "shell": False,
+    }
 
 
 def test_complete_probe_session_requires_completion_and_probe_records(tmp_path: Path) -> None:
