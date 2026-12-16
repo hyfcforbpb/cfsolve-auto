@@ -86,6 +86,44 @@ def test_normal_chrome_arguments_do_not_enable_automation_or_headless() -> None:
     assert "not a production browser parameter" in source
 
 
+def test_complete_probe_session_requires_completion_and_probe_records(tmp_path: Path) -> None:
+    session = tmp_path / "sessions" / "session-0000"
+    session.mkdir(parents=True)
+    (session / "session.json").write_text(json.dumps({"complete": False}), encoding="utf-8")
+    (session / "capture.json").write_text(json.dumps({"payloads": []}), encoding="utf-8")
+    assert not normal_chrome.has_complete_probe_session(tmp_path)
+    (session / "session.json").write_text(json.dumps({"complete": True}), encoding="utf-8")
+    (session / "capture.json").write_text(json.dumps({"payloads": [{"payload": {"1": {}}}]}), encoding="utf-8")
+    assert normal_chrome.has_complete_probe_session(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_capture_retries_only_incomplete_sessions(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls = 0
+    sleeps = []
+
+    async def capture(*args: object, **kwargs: object) -> Path:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise normal_chrome.NormalChromeError("no complete probe session")
+        return tmp_path / "complete"
+
+    async def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(normal_chrome, "capture_normal_session", capture)
+    monkeypatch.setattr(normal_chrome.asyncio, "sleep", sleep)
+    result = await normal_chrome.capture_complete_with_retry(
+        object(), TURNSTILE, tmp_path, chrome_path="chrome.exe", wait_seconds=1
+    )
+    assert result == tmp_path / "complete"
+    assert calls == 2
+    assert sleeps == [10.0]
+
+
 @pytest.mark.asyncio
 async def test_proxy_stops_even_when_chrome_process_cleanup_fails(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path

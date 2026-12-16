@@ -205,6 +205,26 @@ def _spawn(arguments: list[str]) -> subprocess.Popen[bytes]:
     )
 
 
+def has_complete_probe_session(capture_dir: Path) -> bool:
+    """Require at least one completed session with a plaintext probe payload."""
+    for session_file in capture_dir.glob("sessions/session-*/session.json"):
+        try:
+            if json.loads(session_file.read_text(encoding="utf-8")).get("complete") is not True:
+                continue
+            capture = json.loads(session_file.with_name("capture.json").read_text(encoding="utf-8"))
+            payloads = capture.get("payloads", [])
+            if any(
+                isinstance(item, dict)
+                and isinstance(item.get("payload"), dict)
+                and "1" in item["payload"]
+                for item in payloads
+            ):
+                return True
+        except (OSError, json.JSONDecodeError, AttributeError, TypeError):
+            continue
+    return False
+
+
 async def capture_normal_session(
     native: Any,
     url: str,
@@ -233,7 +253,6 @@ async def capture_normal_session(
         await asyncio.sleep(wait_seconds)
         if process.poll() is not None:
             raise NormalChromeError("Normal Chrome exited before the capture wait completed")
-        return capture_dir
     finally:
         try:
             if process is not None:
@@ -241,6 +260,40 @@ async def capture_normal_session(
         finally:
             if proxy is not None:
                 await proxy.stop()
+    if not has_complete_probe_session(capture_dir):
+        raise NormalChromeError("Capture has no complete probe session")
+    return capture_dir
+
+
+async def capture_complete_with_retry(
+    native: Any,
+    url: str,
+    capture_dir: Path,
+    *,
+    chrome_path: str | None,
+    wait_seconds: float,
+    attempts: int = 2,
+) -> Path:
+    """Retry only an incomplete capture, never a native challenge rejection."""
+    if attempts < 1:
+        raise ValueError("attempts must be positive")
+    for attempt in range(attempts):
+        output = capture_dir.with_name(f"{capture_dir.name}-attempt-{attempt + 1}")
+        try:
+            return await capture_normal_session(
+                native,
+                url,
+                output,
+                chrome_path=chrome_path,
+                wait_seconds=wait_seconds,
+            )
+        except NormalChromeError as error:
+            if "complete probe session" not in str(error):
+                raise
+            if attempt + 1 >= attempts:
+                raise
+            await asyncio.sleep(10.0)
+    raise AssertionError("bounded capture loop is unreachable")
 
 
 def clean_frame_document(port: int) -> str:
@@ -505,7 +558,7 @@ async def run_candidate(
         staging.mkdir()
         stage = "turnstile_capture"
         try:
-            turnstile_dir = await capture_normal_session(
+            turnstile_dir = await capture_complete_with_retry(
                 native,
                 TURNSTILE_URL,
                 raw / "turnstile",
@@ -513,7 +566,7 @@ async def run_candidate(
                 wait_seconds=wait_seconds,
             )
             stage = "challenge_page_capture"
-            challenge_dir = await capture_normal_session(
+            challenge_dir = await capture_complete_with_retry(
                 native,
                 CHALLENGE_PAGE_URL,
                 raw / "challenge-page",
