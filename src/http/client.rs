@@ -210,6 +210,19 @@ impl BrowserClient {
         }
     }
 
+    /// Creates a test browser with explicit request settings and engine, for tests that need
+    /// a custom Profile (e.g., binary Content-Type).
+    #[cfg(test)]
+    pub(crate) fn from_http_and_requests(http: Client, requests: Requests, engine: Engine) -> Self {
+        Self {
+            http,
+            jar: Arc::default(),
+            own: HeaderMap::new(),
+            requests,
+            engine,
+        }
+    }
+
     /// Checks whether the profile defines a header order for `kind`. Required request kinds
     /// must have one.
     #[must_use]

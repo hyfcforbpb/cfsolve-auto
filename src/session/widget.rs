@@ -720,8 +720,6 @@ mod tests {
     /// Creates a `BrowserClient` whose Profile uses `application/octet-stream` for both
     /// `ChallengePost` and `OrchestratorPost`.
     fn binary_client() -> BrowserClient {
-        use wreq::header::HeaderMap;
-
         let mut profile: serde_json::Value =
             serde_json::from_str(include_str!("../../profiles/safari-26-ios.json")).unwrap();
         let requests = profile
@@ -742,13 +740,7 @@ mod tests {
         let requests: crate::http::Requests =
             serde_json::from_value(profile["transport"]["requests"].clone())
                 .expect("binary profile requests are valid");
-        BrowserClient {
-            http: wreq::Client::new(),
-            jar: std::sync::Arc::default(),
-            own: HeaderMap::new(),
-            requests,
-            engine: crate::engine::Engine::WebKit,
-        }
+        BrowserClient::from_http_and_requests(wreq::Client::new(), requests, crate::engine::Engine::WebKit)
     }
 
     fn test_initial_request() -> crate::challenge::source::InitialRequest {

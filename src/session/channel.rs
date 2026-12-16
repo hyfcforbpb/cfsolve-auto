@@ -184,7 +184,6 @@ mod tests {
     use std::sync::Arc;
 
     use wreq::Client;
-    use wreq::header::HeaderMap;
 
     use super::*;
     use crate::challenge::program::EncodedBody;
@@ -213,13 +212,11 @@ mod tests {
         }
         let requests: Requests = serde_json::from_value(profile["transport"]["requests"].clone())
             .expect("binary profile requests are valid");
-        Arc::new(BrowserClient {
-            http: Client::new(),
-            jar: Arc::default(),
-            own: HeaderMap::new(),
+        Arc::new(BrowserClient::from_http_and_requests(
+            Client::new(),
             requests,
-            engine: Engine::WebKit,
-        })
+            Engine::WebKit,
+        ))
     }
 
     fn text_client() -> Arc<BrowserClient> {

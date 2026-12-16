@@ -851,12 +851,12 @@ mod tests {
     /// captchatest proxy traffic. Includes Safari's separate redirected-loader order.
     #[tokio::test]
     async fn webkit_requests_send_safaris_headers_in_its_order() {
-        let client = BrowserClient {
-            own: HeaderMap::from_iter([(USER_AGENT, HeaderValue::from_static("Mozilla/5.0"))]),
-            requests: Requests::from_profile(include_str!("../../profiles/safari-26-ios.json")),
-            engine: Engine::WebKit,
-            ..BrowserClient::from_http(Client::new())
-        };
+        let mut client = BrowserClient::from_http_and_requests(
+            Client::new(),
+            Requests::from_profile(include_str!("../../profiles/safari-26-ios.json")),
+            Engine::WebKit,
+        );
+        client.own = HeaderMap::from_iter([(USER_AGENT, HeaderValue::from_static("Mozilla/5.0"))]);
         let (address, heads) = flow(&client).await;
         let loaded = "sec-fetch-dest user-agent accept referer sec-fetch-site sec-fetch-mode \
                       accept-language priority accept-encoding";
@@ -1148,13 +1148,7 @@ mod tests {
         }
         let requests: Requests = serde_json::from_value(profile["transport"]["requests"].clone())
             .expect("binary profile requests are valid");
-        BrowserClient {
-            http: Client::new(),
-            jar: std::sync::Arc::default(),
-            own: HeaderMap::new(),
-            requests,
-            engine: Engine::WebKit,
-        }
+        BrowserClient::from_http_and_requests(Client::new(), requests, Engine::WebKit)
     }
 
     #[test]
@@ -1194,13 +1188,7 @@ mod tests {
         }
         let requests: Requests = serde_json::from_value(profile["transport"]["requests"].clone())
             .expect("binary profile requests are valid");
-        let client = BrowserClient {
-            http: Client::new(),
-            jar: std::sync::Arc::default(),
-            own: HeaderMap::new(),
-            requests,
-            engine: Engine::WebKit,
-        };
+        let client = BrowserClient::from_http_and_requests(Client::new(), requests, Engine::WebKit);
         assert!(challenge_body_uses_binary(&client, false));
         assert!(challenge_body_uses_binary(&client, true));
     }
@@ -1226,13 +1214,7 @@ mod tests {
         }
         let requests: Requests = serde_json::from_value(profile["transport"]["requests"].clone())
             .expect("binary profile requests are valid");
-        let client = BrowserClient {
-            http: Client::new(),
-            jar: std::sync::Arc::default(),
-            own: HeaderMap::new(),
-            requests,
-            engine: Engine::WebKit,
-        };
+        let client = BrowserClient::from_http_and_requests(Client::new(), requests, Engine::WebKit);
         assert!(!challenge_body_uses_binary(&client, false));
         assert!(!challenge_body_uses_binary(&client, true));
     }
