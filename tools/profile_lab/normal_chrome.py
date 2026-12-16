@@ -399,6 +399,19 @@ def network_error_codes(log_path: Path) -> dict[str, int]:
     return counts
 
 
+def http_error_statuses(log_path: Path) -> dict[str, int]:
+    """Count numeric HTTP 4xx/5xx statuses from Chrome's fixed resource message."""
+    counts: dict[str, int] = {}
+    try:
+        with log_path.open("r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                for status in re.findall(r"status of ([45][0-9]{2})\b", line):
+                    counts[status] = counts.get(status, 0) + 1
+    except OSError:
+        return {}
+    return counts
+
+
 def require_complete_probe_session(capture_dir: Path) -> None:
     if has_complete_probe_session(capture_dir):
         return
@@ -415,6 +428,12 @@ def require_complete_probe_session(capture_dir: Path) -> None:
         if network
         else "none"
     )
+    statuses = http_error_statuses(capture_dir / "chrome.log")
+    status_text = (
+        ",".join(f"{status}:{count}" for status, count in statuses.items())
+        if statuses
+        else "none"
+    )
     raise NormalChromeError(
         "Capture has no complete probe session; "
         f"sessions={summary['sessions']} "
@@ -422,7 +441,8 @@ def require_complete_probe_session(capture_dir: Path) -> None:
         f"max_payloads={summary['max_payloads']} "
         f"has_probe_payload={str(summary['has_probe_payload']).lower()} "
         f"console_log={console_text} "
-        f"network_codes={network_text}"
+        f"network_codes={network_text} "
+        f"http_status={status_text}"
     )
 
 
