@@ -123,6 +123,9 @@ def chrome_arguments(
         f"--user-data-dir={user_data_dir}",
         "--no-first-run",
         "--no-default-browser-check",
+        # Required only on the isolated GitHub maintenance runner. This module
+        # never belongs to the production solver or its native HTTP runtime.
+        "--no-sandbox",
         "--remote-debugging-address=127.0.0.1",
         "--remote-debugging-port=0",
         target,
