@@ -938,9 +938,10 @@ mod tests {
                       globalThis.g = function(p) { return object.run(new M(p), 0, 1, []); }; \
                       var h = (p) => { sideEffect(); return run(new M(p), 0, 1, []); };";
         let parsed = ParsedScript::parse("t", source).unwrap();
+        // object.run is not a direct call and must not inflate the runner-shaped counts.
         assert_eq!(
             runner_shape_summary(parsed.script()),
-            "function=4,arrow=4,member=4,identifier=4,return_call=7,new_machine=6,args4=6,numeric_entry=5,array_cells=4,declaration=0,constructor4=0,try_finally=0"
+            "function=4,arrow=4,member=4,identifier=4,return_call=6,new_machine=5,args4=5,numeric_entry=5,array_cells=4,declaration=0,constructor4=0,try_finally=0"
         );
     }
 
