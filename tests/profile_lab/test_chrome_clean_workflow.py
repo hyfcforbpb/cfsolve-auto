@@ -54,6 +54,12 @@ def test_dispatch_is_the_only_opt_in_and_defaults_to_offline() -> None:
     assert "type: choice" in protocol_block
     for option in ("- both", "- turnstile", "- challenge_page"):
         assert option in protocol_block
+    runner_block = text.split("\n      runner:", 1)[1].split("permissions:", 1)[0]
+    assert "required: true" in runner_block
+    assert "default: ubuntu" in runner_block
+    assert "type: choice" in runner_block
+    for option in ("- ubuntu", "- windows"):
+        assert option in runner_block
     for trigger in ("push:", "pull_request:", "schedule:", "workflow_call:"):
         assert trigger not in text
 
@@ -89,13 +95,14 @@ def test_offline_job_runs_only_the_two_offline_test_files() -> None:
         assert forbidden not in offline
 
 
-def test_live_job_is_windows_and_gated_by_native_wheel_and_explicit_input() -> None:
+def test_live_and_native_jobs_use_the_selected_runner_os() -> None:
     live = job("live-candidate")
     native = job("native-wheel")
-    assert "runs-on: windows-latest" in live
+    runs_on = "runs-on: ${{ inputs.runner == 'ubuntu' && 'ubuntu-latest' || 'windows-latest' }}"
+    assert runs_on in live
+    assert runs_on in native
     assert "needs: [native-wheel]" in live
     assert "needs: [offline-tests]" in native
-    assert "runs-on: windows-latest" in native
     assert "inputs.execute_authorized_capture == true" in live
     assert "inputs.execute_authorized_capture == true" in native
     assert "if: inputs.execute_authorized_capture == true" not in job("offline-tests")
@@ -104,7 +111,6 @@ def test_live_job_is_windows_and_gated_by_native_wheel_and_explicit_input() -> N
 def test_native_wheel_job_builds_and_uploads_exactly_one_short_lived_wheel() -> None:
     native = job("native-wheel")
     for command in (
-        "choco install llvm cmake --no-progress -y",
         "uv sync --extra dev",
         "uv run --with maturin==1.16.0 maturin build --release --locked "
         "--manifest-path bindings/python/Cargo.toml --out dist",
@@ -113,9 +119,17 @@ def test_native_wheel_job_builds_and_uploads_exactly_one_short_lived_wheel() -> 
         'test -f "$1"',
     ):
         assert command in native
+    windows = step("native-wheel", "Install Windows native build prerequisites")
+    assert "if: inputs.runner == 'windows'" in windows
+    assert "choco install llvm cmake --no-progress -y" in windows
+    ubuntu = step("native-wheel", "Install Ubuntu native build prerequisites")
+    assert "if: inputs.runner == 'ubuntu'" in ubuntu
+    assert "sudo apt-get update" in ubuntu
+    assert "sudo apt-get install -y cmake clang libclang-dev" in ubuntu
+    assert "rustup toolchain install" in ubuntu
     upload = step("native-wheel", "Upload shared native wheel")
     assert "if: success()" in upload
-    assert "name: native-wheel-${{ github.run_id }}-${{ github.run_attempt }}" in upload
+    assert "name: native-wheel-${{ inputs.runner }}-${{ github.run_id }}-${{ github.run_attempt }}" in upload
     assert "path: dist/*.whl" in upload
     assert "if-no-files-found: error" in upload
     assert "retention-days: 1" in upload
@@ -126,24 +140,27 @@ def test_native_wheel_job_builds_and_uploads_exactly_one_short_lived_wheel() -> 
 
 def test_live_downloads_and_installs_shared_wheel_without_rebuilding() -> None:
     live = job("live-candidate")
+    python = ".venv/${{ inputs.runner == 'ubuntu' && 'bin/python' || 'Scripts/python.exe' }}"
     for command in (
         "uv sync --extra dev",
-        "uv pip install --python .venv/Scripts/python.exe playwright==1.66.0",
+        f'uv pip install --python "{python}" playwright==1.66.0',
         "uv run playwright install chromium",
-        "uv pip install --python .venv/Scripts/python.exe --no-deps dist/*.whl",
+        f'uv pip install --python "{python}" --no-deps dist/*.whl',
     ):
         assert command in live
+    assert "bin/python" in live
+    assert "Scripts/python.exe" in live
     for forbidden in ("maturin build", "choco install", "Swatinem/rust-cache"):
         assert forbidden not in live
     download = step("live-candidate", "Download shared native wheel")
     assert f"uses: actions/download-artifact@{DOWNLOAD}" in download
-    assert "name: native-wheel-${{ github.run_id }}-${{ github.run_attempt }}" in download
+    assert "name: native-wheel-${{ inputs.runner }}-${{ github.run_id }}-${{ github.run_attempt }}" in download
     assert "path: dist" in download
     install = step("live-candidate", "Install downloaded native wheel")
     capture = step("live-candidate", "Capture and validate normal-Chrome candidate")
     assert live.index(download) < live.index(install) < live.index(capture)
     assert 'python -m tools.profile_lab.normal_chrome --execute --protocol "${{ matrix.protocol }}"' in live
-    assert '--output "chrome-clean-candidate-${{ matrix.protocol }}"' in live
+    assert '--output "chrome-clean-candidate-${{ inputs.runner }}-${{ matrix.protocol }}"' in live
 
 
 def test_live_protocol_matrix_legs_do_not_cancel_or_depend_on_each_other() -> None:
@@ -179,6 +196,18 @@ def test_rust_cache_uses_ci_pin_and_saves_only_after_successful_wheel_job() -> N
     assert "Swatinem/rust-cache@" not in job("live-candidate")
 
 
+def test_ubuntu_live_installs_dependencies_and_runs_headed_under_xvfb() -> None:
+    dependencies = step("live-candidate", "Install locked maintenance browser dependencies")
+    assert "sudo apt-get install -y xvfb" in dependencies
+    assert "uv run playwright install --with-deps chromium" in dependencies
+    assert "uv run playwright install chromium" in dependencies
+    capture = step("live-candidate", "Capture and validate normal-Chrome candidate")
+    assert "RUNNER_PREFIX=(xvfb-run -a)" in capture
+    assert '"${RUNNER_PREFIX[@]}" uv run python -m tools.profile_lab.normal_chrome' in capture
+    for forbidden in ("--headless", "remote-debugging", "connect_over_cdp", "--enable-automation", ".launch("):
+        assert forbidden not in capture
+
+
 def test_capture_explicitly_uses_playwright_chromium_160_executable_without_launch() -> None:
     capture = step("live-candidate", "Capture and validate normal-Chrome candidate")
     assert "from playwright.sync_api import sync_playwright" in capture
@@ -203,8 +232,8 @@ def test_every_action_uses_a_verified_full_sha() -> None:
 def test_upload_is_success_only_and_strictly_candidate_scoped() -> None:
     upload = step("live-candidate", "Upload sanitized experimental candidate")
     assert "if: success()" in upload
-    assert "name: chrome-clean-candidate-${{ matrix.protocol }}-${{ github.run_id }}-${{ github.run_attempt }}" in upload
-    assert "path: chrome-clean-candidate-${{ matrix.protocol }}/" in upload
+    assert "name: chrome-clean-candidate-${{ inputs.runner }}-${{ matrix.protocol }}-${{ github.run_id }}-${{ github.run_attempt }}" in upload
+    assert "path: chrome-clean-candidate-${{ inputs.runner }}-${{ matrix.protocol }}/" in upload
     assert "if-no-files-found: error" in upload
     for forbidden in ("raw", "session", "bodies", "ca-key", "ca-cert", "dist/", ".venv"):
         assert forbidden not in upload
