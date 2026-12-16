@@ -1,6 +1,6 @@
 # cfsolve-auto Implementation Status
 
-> Last updated: 2026-12-16 (main CI and offline ProfileLab are green; full wheel verification is externally blocked by GitHub billing after 10/12 successful builds)
+> Last updated: 2026-12-16 (main CI, offline ProfileLab, and all 12 wheel build/verification jobs are green on public GitHub Actions; PyPI publication remains skipped)
 
 The complete audit scope, fixes, and remaining blockers are recorded in [RELEASE-AUDIT-2026-12-15.md](RELEASE-AUDIT-2026-12-15.md).
 
@@ -11,7 +11,7 @@ The complete audit scope, fixes, and remaining blockers are recorded in [RELEASE
 | Python test suite (3.12) | `.venv\Scripts\python.exe -m pytest -q` | **PASS** — 632 passed, 2 skipped after the WebKit JSD and independent normal-Chrome protocol matrix additions |
 | Python test suite (3.10) | `E:\code\cfsolve-auto\.agents\venvs\py310\Scripts\python.exe -m pytest -q` | **PASS** — 632 passed, 2 skipped on real Python 3.10.19 |
 | Workflow contracts | `.venv\Scripts\python.exe -m pytest -q tests/test_workflows.py tests/profile_lab/test_workflow.py` | **PASS** — 44 passed, including read-only CI token permissions, matrices, native host architecture, locked/toolchain-pinned builds, tool discovery, interpreter isolation, artifact names, Action SHAs, and dependency gates |
-| actionlint | `actionlint 1.7.12` with ShellCheck and Pyflakes | **PASS** — all four workflows, 0 errors; YAML 1.2 parsing passed and all 20 Action references resolved to their pinned full SHAs |
+| actionlint | `actionlint 1.7.12` with ShellCheck and Pyflakes | **PASS** — all five workflows, 0 errors; YAML 1.2 parsing passed and Action references resolve to pinned full SHAs |
 | Lockfile | `uv lock --check --offline` | **PASS** — current lockfile includes the optional curl dependency |
 | Native library | `cargo test --offline --all-features --locked` | **PASS** — 384 library + 4 capture-proxy + 3 challenge + 1 doctest |
 | Python binding library | `cargo test --offline --manifest-path bindings/python/Cargo.toml --lib` | **PASS** — 8 tests including sink/proxy/CA and sensitive-repr boundaries |
@@ -76,7 +76,7 @@ solve or other network operation was invoked.
 | Clippy | `& .\scripts\native-windows.ps1 -Task Clippy` | **PASS** | Real runner execution of `cargo clippy --all-targets --all-features --locked -- -D warnings` exited 0 in 0.45s after the shared command-plan refactor. Only the existing btls-sys patch warnings were emitted. |
 | Maturin build | `& .\scripts\native-windows.ps1 -Task Wheel -Offline` | **PASS** | Maturin built `E:\code\cfsolve-auto\.agents\dist\cfsolve_python-0.1.5-cp312-cp312-win_amd64.whl` in 3m 08s with `CARGO_NET_OFFLINE=true` and the locked cache. Maturin included both `cfsolve_auto/**/*` and `cfsolve_auto_native/**/*`; the wheel contains the high-level runtime, native extension, type information, and profile resources. |
 | Unified wheel-only import | New `E:\code\cfsolve-auto\.agents\venvs\native-wheel-only` Python 3.12.1 environment | **PASS** | Only `cfsolve-python==0.1.5` is installed, using the wheel with `--no-deps`. From outside the repository, both packages imported from the venv's `site-packages`; `from cfsolve_auto import AutoSolver` succeeded; `_NATIVE_AVAILABLE=True`; direct Safari-profile construction and `CfsolveNativeBackend()._ensure_browser()` both returned `<class 'builtins.Browser'>`. |
-| Cross-platform wheel builds | GitHub Release matrix (3 OS × 4 Python) | **PARTIAL — EXTERNAL BLOCKER** | Release run `49591591369` built 10/12 wheels successfully: all Ubuntu/Windows plus macOS 3.10/3.12. macOS 3.11/3.13 were cancelled before any step after two 15-minute queue waits, so verify-wheels did not run. A later `macos-15` run was rejected before every step by GitHub's account-payment/spending-limit error. No all-matrix PASS is claimed. |
+| Cross-platform wheel builds | GitHub Release matrix (3 OS × 4 Python) | **PASS — 12/12 BUILD + 12/12 VERIFY** | Public run `49808813083` completed successfully after rerunning only cancelled macOS queue entries. Every wheel was installed and verified outside the source tree, including the experimental WebKit JSD Profile/clean-frame. PyPI publication stayed skipped. |
 
 ### Build Environment Notes
 
@@ -124,20 +124,20 @@ solve or other network operation was invoked.
 - Release wheel verification covers every OS/Python matrix entry with native
   import and built-in Profile load checks. PyPI publication additionally requires
   the protected `production` environment. No publication has been run.
-- **Online limitations:** Main CI and the default offline ProfileLab workflow have
-  passed on GitHub after the repository became public. The older full wheel matrix
-  reached 10/12 successful builds before two macOS queue cancellations; a current
-  full wheel verification has not yet been rerun. Authorized normal-Chrome capture
-  has been attempted repeatedly on GitHub, but no candidate has passed native
-  acceptance or been promoted. The independent protocol matrix is the next live
-  gate; cross-run stable promotion remains **NOT_RUN**. This is not a claimed
-  deployed self-healing service.
+- **Online limitations:** Main CI, the full wheel build/verification matrix, and
+  the default offline ProfileLab workflow have passed on GitHub after the
+  repository became public. Authorized normal-Chrome capture has been attempted
+  repeatedly, but no candidate has passed native acceptance or been promoted;
+  current captures can also remain incomplete after bounded retries. Cross-run
+  stable promotion remains **NOT_RUN**. This is not a claimed deployed
+  self-healing service.
 
 ## Live / Integration Checks
 
 | Check | Result | Notes |
 |-------|--------|-------|
 | GitHub Actions CI | **PASS at `19633bd`** | Public run `49790314016` passed Python 3.10–3.13, root/binding Cargo tests, Clippy and CI Gate. Earlier private-repository billing failures are historical, not the current public-runner state. |
+| GitHub Release wheel matrix | **PASS — 12/12 BUILD + 12/12 VERIFY; NO PUBLISH** | Public run `49808813083` at `ac3d6b7` finished `completed / success` after rerunning only cancelled macOS jobs. Every OS/Python 3.10–3.13 wheel was installed and verified outside the source tree, including the experimental WebKit JSD Profile and clean-frame. `Publish to PyPI` remained `skipped`; no release or stable promotion occurred. |
 | GitHub Actions maintenance | **NOT_RUN** | `maintenance.yml` has not been manually executed; no shared-state mutation is claimed. |
 | GitHub Actions ProfileLab | **PASS — OFFLINE ONLY** | Run `49575419324` passed Offline ProfileLab Tests and the promotion/stable rollback gate. Authorized capture and native acceptance were skipped; stable was not modified. |
 | GitHub Chrome Clean Candidate | **ATTEMPTED — NO ACCEPTED CANDIDATE** | Public matrix run `49796686026` proved protocol isolation: Turnstile reached native acceptance from a complete clean capture, while the ChallengePage leg returned only incomplete sessions after bounded retries. Turnstile native acceptance failed and its safe error category is the next diagnostic gate. No candidate artifact, raw capture, stable promotion or release was produced. The workflow now builds one shared wheel in a separate successful job and can rerun either protocol independently. |
@@ -161,7 +161,7 @@ solve or other network operation was invoked.
 - [x] Host Maturin builds auto-detect native architecture; Linux alone retains `target: x86_64`.
 - [x] Both Maturin paths use `--locked`, Rust `1.98.0`, and explicit libclang development prerequisites.
 - [x] Existing Action SHAs, aggregate CI gate, and publish dependency gate are preserved.
-- [ ] GitHub Actions execution and release-matrix wheel verification: **PARTIAL**. Main CI and offline ProfileLab passed; Release `49591591369` built 10/12 wheels, then the next attempt was blocked before steps by account billing. The full 12-wheel verification gate remains unexecuted.
+- [x] GitHub Actions execution and release-matrix wheel verification: **PASS**. Public Release run `49808813083` completed all 12 builds and all 12 outside-source-tree verification jobs successfully after retrying only cancelled macOS queue entries. Publication remained skipped.
 
 ### Task 1: Repository & Upstream Snapshot
 - [x] Upstream cfsolve-python source imported
