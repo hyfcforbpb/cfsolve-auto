@@ -240,6 +240,27 @@ def test_compose_profile_rejects_mismatched_transports() -> None:
         )
 
 
+def test_compose_profile_allows_target_specific_request_variation() -> None:
+    turnstile = base_profile()
+    turnstile["transport"] = {
+        "profile": "chrome_capture_160",
+        "platform": "windows",
+        "headers": {"user-agent": "same"},
+        "requests": {"headers": {"navigation": []}, "weights": {"0": 256}},
+    }
+    challenge = base_profile()
+    challenge["transport"] = {
+        "profile": "chrome_capture_160",
+        "platform": "windows",
+        "headers": {"user-agent": "same"},
+        "requests": {"headers": {"challenge_post": []}, "weights": {"1": 220}},
+    }
+    profile = normal_chrome.compose_candidate_profile(
+        turnstile, challenge, answers(), answers(), clean_frame()
+    )
+    assert profile["answers"] == "turnstile-answers.json"
+
+
 class FakeCookie:
     name = "__jsl_clearance"
     domain = "challenge.buytea.xyz"

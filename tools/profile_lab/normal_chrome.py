@@ -119,6 +119,14 @@ def require_clean_frame(profile: dict[str, Any]) -> dict[str, Any]:
     return validation
 
 
+def transport_identity(profile: Mapping[str, Any]) -> dict[str, Any]:
+    """Return identity-bearing transport fields, excluding target-specific requests."""
+    transport = profile.get("transport")
+    if not isinstance(transport, Mapping):
+        raise NormalChromeError("Capture donor has no transport identity")
+    return {key: value for key, value in transport.items() if key != "requests"}
+
+
 def compose_candidate_profile(
     turnstile_profile: Mapping[str, Any],
     challenge_profile: Mapping[str, Any],
@@ -132,7 +140,7 @@ def compose_candidate_profile(
     require_clean_frame(clean_frame)
     if (
         turnstile_profile.get("engine") != challenge_profile.get("engine")
-        or turnstile_profile.get("transport") != challenge_profile.get("transport")
+        or transport_identity(turnstile_profile) != transport_identity(challenge_profile)
     ):
         raise NormalChromeError("Capture donors have mismatched engine or transport")
     profile = copy.deepcopy(dict(turnstile_profile))
