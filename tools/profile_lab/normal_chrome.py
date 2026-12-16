@@ -476,6 +476,43 @@ def capture_challenge_post_header_summary(capture_dir: Path) -> dict[str, int]:
     return counts
 
 
+EXTRACTION_ERROR_PATTERNS = (
+    ("alphabet", "custom base64 alphabet"),
+    ("modulus", "RSA modulus"),
+    ("seed_marker", "seed marker"),
+    ("body_encoder", "XHR body encoder"),
+    ("encoder_root", "could not locate encoder"),
+    ("key_transform", "key transform"),
+    ("initial_program", "initial VM program"),
+    ("payload_template", "first payload template"),
+    ("runner", "program runner"),
+)
+
+
+def capture_extraction_error_summary(capture_dir: Path) -> dict[str, int]:
+    """Classify extraction failures by component without returning raw errors."""
+    counts = {category: 0 for category, _ in EXTRACTION_ERROR_PATTERNS}
+    counts["other"] = 0
+    for session_file in capture_dir.glob("sessions/session-*/session.json"):
+        session = _read_json_object(session_file)
+        notes = session.get("notes")
+        if not isinstance(notes, list):
+            continue
+        for note in notes:
+            if not isinstance(note, str) or not note.startswith(
+                "extracting the session params:"
+            ):
+                continue
+            reason = note.removeprefix("extracting the session params:")
+            for category, marker in EXTRACTION_ERROR_PATTERNS:
+                if marker in reason:
+                    counts[category] += 1
+                    break
+            else:
+                counts["other"] += 1
+    return counts
+
+
 def capture_session_note_summary(capture_dir: Path) -> dict[str, int]:
     """Classify known capture failures without returning raw note text."""
     counts = {"non_utf8_posts": 0, "extraction_errors": 0, "other_notes": 0}
@@ -630,6 +667,10 @@ def require_complete_probe_session(capture_dir: Path) -> None:
     traffic = capture_traffic_summary(capture_dir)
     notes = capture_session_note_summary(capture_dir)
     post_headers = capture_challenge_post_header_summary(capture_dir)
+    extraction = capture_extraction_error_summary(capture_dir)
+    extraction_text = ",".join(
+        f"{category}:{count}" for category, count in extraction.items() if count
+    ) or "none"
     encoding_text = ",".join(
         f"{key.removeprefix('encoding_')}:{value}"
         for key, value in post_headers.items()
@@ -658,6 +699,7 @@ def require_complete_probe_session(capture_dir: Path) -> None:
         f"other:{traffic['alpn_other']} "
         f"session_notes=non_utf8:{notes['non_utf8_posts']},"
         f"extraction:{notes['extraction_errors']},other:{notes['other_notes']} "
+        f"extraction_details={extraction_text} "
         f"post_encoding={encoding_text} post_types={type_text} "
         f"post_max_bytes={post_headers['max_content_length']}"
     )
