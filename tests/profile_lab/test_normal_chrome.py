@@ -158,8 +158,8 @@ def test_spawn_with_log_directs_child_stderr_to_raw_file(
     def popen(arguments: list[str], **kwargs: object) -> Process:
         stderr = kwargs["stderr"]
         observed["arguments"] = arguments
+        observed["stderr"] = stderr
         observed["stderr_name"] = getattr(stderr, "name", None)
-        observed["stderr_closed_after_spawn"] = getattr(stderr, "closed", None)
         observed["stdout"] = kwargs["stdout"]
         observed["stdin"] = kwargs["stdin"]
         observed["shell"] = kwargs["shell"]
@@ -168,14 +168,12 @@ def test_spawn_with_log_directs_child_stderr_to_raw_file(
     monkeypatch.setattr(normal_chrome.subprocess, "Popen", popen)
     log_path = tmp_path / "chrome.log"
     normal_chrome._spawn_with_log(["chrome.exe", "--enable-logging=stderr"], log_path)
-    assert observed == {
-        "arguments": ["chrome.exe", "--enable-logging=stderr"],
-        "stderr_name": str(log_path),
-        "stderr_closed_after_spawn": True,
-        "stdout": normal_chrome.subprocess.DEVNULL,
-        "stdin": normal_chrome.subprocess.DEVNULL,
-        "shell": False,
-    }
+    assert observed["arguments"] == ["chrome.exe", "--enable-logging=stderr"]
+    assert observed["stderr_name"] == str(log_path)
+    assert observed["stderr"].closed is True
+    assert observed["stdout"] is normal_chrome.subprocess.DEVNULL
+    assert observed["stdin"] is normal_chrome.subprocess.DEVNULL
+    assert observed["shell"] is False
 
 
 def test_complete_probe_session_requires_completion_and_probe_records(tmp_path: Path) -> None:
@@ -352,7 +350,7 @@ async def test_proxy_stops_even_when_chrome_process_cleanup_fails(
         return None
 
     monkeypatch.setattr(normal_chrome, "_find_chrome", lambda path: "chrome.exe")
-    monkeypatch.setattr(normal_chrome, "_spawn", lambda arguments: Process())
+    monkeypatch.setattr(normal_chrome, "_spawn_with_log", lambda *args: Process())
     monkeypatch.setattr(normal_chrome.asyncio, "sleep", no_wait)
     native = SimpleNamespace(CaptureProxy=CaptureProxy)
 
