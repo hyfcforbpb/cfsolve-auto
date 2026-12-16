@@ -23,6 +23,7 @@ import tempfile
 from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from urllib.parse import urlsplit
 
 from tools.profile_lab.jsd_clean_frame import COLLECTOR, validate_clean_frame
 from tools.profile_lab.native_capture import NativeCapture, NativeCapabilityStatus
@@ -334,6 +335,75 @@ def probe_session_summary(capture_dir: Path) -> dict[str, int | bool]:
     }
 
 
+def _url_host_and_path(value: object) -> tuple[str | None, str]:
+    if not isinstance(value, str):
+        return None, ""
+    try:
+        parsed = urlsplit(value)
+        return parsed.hostname, parsed.path
+    except ValueError:
+        return None, ""
+
+
+def capture_traffic_summary(capture_dir: Path) -> dict[str, int]:
+    """Reduce raw traffic and iframe URLs to fixed, non-sensitive aggregates."""
+    counts = {
+        "challenge_posts": 0,
+        "challenge_posts_unanswered": 0,
+        "site_posts": 0,
+        "challenge_iframes": 0,
+        "site_iframes": 0,
+        "other_iframes": 0,
+        "alpn_h2": 0,
+        "alpn_http1": 0,
+        "alpn_other": 0,
+    }
+    traffic = _read_json_object(capture_dir / "traffic.json")
+    requests = traffic.get("requests")
+    if isinstance(requests, list):
+        for request in requests:
+            if not isinstance(request, dict) or request.get("method") != "POST":
+                continue
+            host, path = _url_host_and_path(request.get("url"))
+            if not (
+                path.startswith("/cdn-cgi/challenge-platform/") and "/fo/" in path
+            ):
+                continue
+            if host == "challenges.cloudflare.com":
+                counts["challenge_posts"] += 1
+                if request.get("answeredMs") is None:
+                    counts["challenge_posts_unanswered"] += 1
+            elif host == CAPTURE_HOST:
+                counts["site_posts"] += 1
+    for session_file in capture_dir.glob("sessions/session-*/session.json"):
+        session = _read_json_object(session_file)
+        host, _ = _url_host_and_path(session.get("iframeUrl"))
+        category = (
+            "challenge_iframes"
+            if host == "challenges.cloudflare.com"
+            else "site_iframes"
+            if host == CAPTURE_HOST
+            else "other_iframes"
+        )
+        counts[category] += 1
+    connections = traffic.get("connections")
+    if isinstance(connections, list):
+        for connection in connections:
+            if not isinstance(connection, dict):
+                counts["alpn_other"] += 1
+                continue
+            alpn = connection.get("alpn")
+            category = (
+                "alpn_h2"
+                if alpn == "h2"
+                else "alpn_http1"
+                if alpn == "http/1.1"
+                else "alpn_other"
+            )
+            counts[category] += 1
+    return counts
+
+
 CHROME_LOG_PATTERNS = (
     ("uncaught", ("uncaught",)),
     ("reference_error", ("referenceerror", "reference error")),
@@ -467,6 +537,7 @@ def require_complete_probe_session(capture_dir: Path) -> None:
         if hosts
         else "none"
     )
+    traffic = capture_traffic_summary(capture_dir)
     raise NormalChromeError(
         "Capture has no complete probe session; "
         f"sessions={summary['sessions']} "
@@ -476,7 +547,13 @@ def require_complete_probe_session(capture_dir: Path) -> None:
         f"console_log={console_text} "
         f"network_codes={network_text} "
         f"http_status={status_text} "
-        f"network_hosts={host_text}"
+        f"network_hosts={host_text} "
+        f"traffic_posts=challenge:{traffic['challenge_posts']},"
+        f"pending:{traffic['challenge_posts_unanswered']},site:{traffic['site_posts']} "
+        f"iframe_hosts=challenge:{traffic['challenge_iframes']},"
+        f"site:{traffic['site_iframes']},other:{traffic['other_iframes']} "
+        f"alpn=h2:{traffic['alpn_h2']},http1:{traffic['alpn_http1']},"
+        f"other:{traffic['alpn_other']}"
     )
 
 
