@@ -481,6 +481,55 @@ def test_session_note_summary_identifies_non_utf8_posts_without_raw_notes(
     assert canary not in message
 
 
+def test_extraction_errors_are_reduced_to_fixed_component_categories(
+    tmp_path: Path,
+) -> None:
+    canary = "https://user:pass@example.test/private?token=secret"
+    session = tmp_path / "sessions" / "session-0000"
+    session.mkdir(parents=True)
+    reasons = [
+        "expected one custom base64 alphabet, found 0",
+        "expected one RSA modulus, found 0",
+        "expected one seed marker write, found 0",
+        "expected one XHR body encoder, found 0",
+        "could not locate encoder's enclosing IIFE",
+        "expected one VM-defined key transform, found 0",
+        "decoding the initial VM program",
+        "expected one first payload template, found 0",
+        "the script installs no program runner",
+        canary,
+    ]
+    (session / "session.json").write_text(json.dumps({
+        "complete": False,
+        "posts": [],
+        "notes": [f"extracting the session params: {reason}" for reason in reasons],
+    }), encoding="utf-8")
+
+    summary = normal_chrome.capture_extraction_error_summary(tmp_path)
+    assert summary == {
+        "alphabet": 1,
+        "modulus": 1,
+        "seed_marker": 1,
+        "body_encoder": 1,
+        "encoder_root": 1,
+        "key_transform": 1,
+        "initial_program": 1,
+        "payload_template": 1,
+        "runner": 1,
+        "other": 1,
+    }
+    with pytest.raises(normal_chrome.NormalChromeError) as error:
+        normal_chrome.require_complete_probe_session(tmp_path)
+    message = str(error.value)
+    assert (
+        "extraction_details=alphabet:1,modulus:1,seed_marker:1,"
+        "body_encoder:1,encoder_root:1,key_transform:1,initial_program:1,"
+        "payload_template:1,runner:1,other:1"
+    ) in message
+    assert canary not in json.dumps(summary)
+    assert canary not in message
+
+
 def test_incomplete_error_without_chrome_log_reports_none(tmp_path: Path) -> None:
     assert normal_chrome.chrome_log_summary(tmp_path / "chrome.log") == {}
     with pytest.raises(normal_chrome.NormalChromeError) as error:
