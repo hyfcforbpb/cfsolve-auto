@@ -287,6 +287,26 @@ def test_incomplete_error_console_log_categories_are_sanitized(tmp_path: Path) -
         assert canary not in message
 
 
+def test_network_error_codes_are_allowlisted_and_sanitized(tmp_path: Path) -> None:
+    canary = "https://user:pass@example.test/private?token=secret"
+    (tmp_path / "chrome.log").write_text(
+        "\n".join([
+            f"net::ERR_CONNECTION_RESET {canary}",
+            f"net::ERR_CERT_AUTHORITY_INVALID {canary}",
+            f"net::ERR_UNKNOWN_SECRET_CODE {canary}",
+        ]),
+        encoding="utf-8",
+    )
+    summary = normal_chrome.network_error_codes(tmp_path / "chrome.log")
+    assert summary == {"ERR_CONNECTION_RESET": 1, "ERR_CERT_AUTHORITY_INVALID": 1}
+    with pytest.raises(normal_chrome.NormalChromeError) as error:
+        normal_chrome.require_complete_probe_session(tmp_path)
+    message = str(error.value)
+    assert "network_codes=ERR_CONNECTION_RESET:1,ERR_CERT_AUTHORITY_INVALID:1" in message
+    assert canary not in message
+    assert "ERR_UNKNOWN_SECRET_CODE" not in message
+
+
 def test_incomplete_error_without_chrome_log_reports_none(tmp_path: Path) -> None:
     assert normal_chrome.chrome_log_summary(tmp_path / "chrome.log") == {}
     with pytest.raises(normal_chrome.NormalChromeError) as error:
