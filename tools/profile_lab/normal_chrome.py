@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -359,6 +360,45 @@ def chrome_log_summary(log_path: Path) -> dict[str, int]:
     return {category: count for category, count in counts.items() if count}
 
 
+NETWORK_ERROR_CODE_ALLOWLIST = {
+    "ERR_ABORTED",
+    "ERR_BLOCKED_BY_CLIENT",
+    "ERR_CERT_AUTHORITY_INVALID",
+    "ERR_CERT_DATE_INVALID",
+    "ERR_CONNECTION_CLOSED",
+    "ERR_CONNECTION_REFUSED",
+    "ERR_CONNECTION_RESET",
+    "ERR_CONNECTION_TIMED_OUT",
+    "ERR_DNS_TIMED_OUT",
+    "ERR_EMPTY_RESPONSE",
+    "ERR_FAILED",
+    "ERR_HTTP2_PROTOCOL_ERROR",
+    "ERR_HTTP_RESPONSE_CODE_FAILURE",
+    "ERR_INVALID_HTTP_RESPONSE",
+    "ERR_NAME_NOT_RESOLVED",
+    "ERR_PROXY_CONNECTION_FAILED",
+    "ERR_QUIC_PROTOCOL_ERROR",
+    "ERR_SSL_PROTOCOL_ERROR",
+    "ERR_TIMED_OUT",
+    "ERR_TOO_MANY_RETRIES",
+    "ERR_TUNNEL_CONNECTION_FAILED",
+}
+
+
+def network_error_codes(log_path: Path) -> dict[str, int]:
+    """Count only known Chrome net error codes, never their surrounding text."""
+    counts: dict[str, int] = {}
+    try:
+        with log_path.open("r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                for code in re.findall(r"\bERR_[A-Z0-9_]+\b", line):
+                    if code in NETWORK_ERROR_CODE_ALLOWLIST:
+                        counts[code] = counts.get(code, 0) + 1
+    except OSError:
+        return {}
+    return counts
+
+
 def require_complete_probe_session(capture_dir: Path) -> None:
     if has_complete_probe_session(capture_dir):
         return
@@ -369,13 +409,20 @@ def require_complete_probe_session(capture_dir: Path) -> None:
         if console
         else "none"
     )
+    network = network_error_codes(capture_dir / "chrome.log")
+    network_text = (
+        ",".join(f"{code}:{count}" for code, count in network.items())
+        if network
+        else "none"
+    )
     raise NormalChromeError(
         "Capture has no complete probe session; "
         f"sessions={summary['sessions']} "
         f"max_posts={summary['max_posts']} "
         f"max_payloads={summary['max_payloads']} "
         f"has_probe_payload={str(summary['has_probe_payload']).lower()} "
-        f"console_log={console_text}"
+        f"console_log={console_text} "
+        f"network_codes={network_text}"
     )
 
 
