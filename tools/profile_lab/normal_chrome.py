@@ -57,6 +57,7 @@ def chrome_arguments(
     user_data_dir: Path,
     target: str,
     proxy_address: str | None = None,
+    log_path: Path | None = None,
 ) -> list[str]:
     """Build normal headed Chrome arguments, never automation/headless flags."""
     arguments = [
@@ -77,6 +78,8 @@ def chrome_arguments(
                 "--ignore-certificate-errors",
             ]
         )
+    if log_path is not None:
+        arguments.extend(["--enable-logging=stderr", f"--log-file={log_path}"])
     arguments.append(target)
     return arguments
 
@@ -315,16 +318,49 @@ def probe_session_summary(capture_dir: Path) -> dict[str, int | bool]:
     }
 
 
+CHROME_LOG_PATTERNS = (
+    ("uncaught", ("uncaught",)),
+    ("reference_error", ("referenceerror", "reference error")),
+    ("type_error", ("typeerror", "type error")),
+    ("syntax_error", ("syntaxerror", "syntax error")),
+    ("console_error", ("console.error", ":error:console")),
+    ("network_error", ("network_error", "network error", "net::err_", "failed to load resource")),
+    ("ssl_error", ("ssl_error", "ssl error", "err_ssl_", "err_cert_", "certificate error")),
+)
+
+
+def chrome_log_summary(log_path: Path) -> dict[str, int]:
+    """Count fixed categories per log line without returning any raw content."""
+    counts = {category: 0 for category, _ in CHROME_LOG_PATTERNS}
+    try:
+        with log_path.open("r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                lowered = line.lower()
+                for category, patterns in CHROME_LOG_PATTERNS:
+                    if any(pattern in lowered for pattern in patterns):
+                        counts[category] += 1
+    except OSError:
+        return {}
+    return {category: count for category, count in counts.items() if count}
+
+
 def require_complete_probe_session(capture_dir: Path) -> None:
     if has_complete_probe_session(capture_dir):
         return
     summary = probe_session_summary(capture_dir)
+    console = chrome_log_summary(capture_dir / "chrome.log")
+    console_text = (
+        ",".join(f"{category}:{count}" for category, count in console.items())
+        if console
+        else "none"
+    )
     raise NormalChromeError(
         "Capture has no complete probe session; "
         f"sessions={summary['sessions']} "
         f"max_posts={summary['max_posts']} "
         f"max_payloads={summary['max_payloads']} "
-        f"has_probe_payload={str(summary['has_probe_payload']).lower()}"
+        f"has_probe_payload={str(summary['has_probe_payload']).lower()} "
+        f"console_log={console_text}"
     )
 
 
@@ -351,6 +387,7 @@ async def capture_normal_session(
             user_data_dir=capture_dir.with_name(capture_dir.name + "-browser-profile"),
             target=url,
             proxy_address=proxy.address,
+            log_path=capture_dir / "chrome.log",
         )
         process = _spawn(arguments)
         await asyncio.sleep(wait_seconds)

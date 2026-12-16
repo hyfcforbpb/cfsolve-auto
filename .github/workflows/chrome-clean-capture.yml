@@ -167,7 +167,7 @@ jobs:
               print(p.chromium.executable_path)
           PY
           )
-          "${RUNNER_PREFIX[@]}" uv run python -m tools.profile_lab.normal_chrome --execute --protocol "${{ matrix.protocol }}" --output "chrome-clean-candidate-${{ inputs.runner }}-${{ matrix.protocol }}" --chrome "$CHROME_PATH"
+          "${RUNNER_PREFIX[@]}" uv run python -m tools.profile_lab.normal_chrome --execute --protocol "${{ matrix.protocol }}" --output "chrome-clean-candidate-${{ inputs.runner }}-${{ matrix.protocol }}" --chrome "$CHROME_PATH" 2>/dev/null
       - name: Upload sanitized experimental candidate
         if: success() && (inputs.protocol == 'both' || inputs.protocol == matrix.protocol)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4

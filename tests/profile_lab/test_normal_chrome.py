@@ -123,6 +123,30 @@ def test_normal_chrome_arguments_do_not_enable_automation_or_headless() -> None:
     assert "not a production browser parameter" in source
 
 
+def test_capture_chrome_logging_is_opt_in_and_clean_frame_does_not_enable_it() -> None:
+    log_path = Path("raw-capture") / "chrome.log"
+    arguments = normal_chrome.chrome_arguments(
+        "chrome.exe",
+        user_data_dir=Path("isolated-profile"),
+        target=TURNSTILE,
+        proxy_address="127.0.0.1:8080",
+        log_path=log_path,
+    )
+    assert "--enable-logging=stderr" in arguments
+    assert f"--log-file={log_path}" in arguments
+    clean_arguments = normal_chrome.chrome_arguments(
+        "chrome.exe",
+        user_data_dir=Path("clean-profile"),
+        target="about:blank",
+    )
+    assert "--enable-logging=stderr" not in clean_arguments
+    assert not any(argument.startswith("--log-file=") for argument in clean_arguments)
+    source = Path(normal_chrome.__file__).read_text(encoding="utf-8")
+    assert 'log_path=capture_dir / "chrome.log"' in source
+    for forbidden in ("--enable-automation", "--headless", "--remote-debugging-port"):
+        assert forbidden not in arguments
+
+
 def test_complete_probe_session_requires_completion_and_probe_records(tmp_path: Path) -> None:
     session = tmp_path / "sessions" / "session-0000"
     session.mkdir(parents=True)
@@ -194,6 +218,51 @@ def test_incomplete_probe_session_reports_only_safe_count_summary(
         assert canary not in json.dumps(summary)
         assert canary not in message
     assert "complete probe session" in message
+
+
+def test_incomplete_error_console_log_categories_are_sanitized(tmp_path: Path) -> None:
+    canaries = (
+        "https://user:pass@example.test/private?token=secret",
+        "raw-body-canary",
+        "cookie-secret-canary",
+        "dynamic-console-key-canary",
+    )
+    (tmp_path / "chrome.log").write_text("\n".join([
+        f"Uncaught ReferenceError: {canaries[0]}",
+        f"TypeError: {canaries[1]}",
+        f"SyntaxError: {canaries[3]}",
+        f"[123:ERROR:CONSOLE(0)] {canaries[2]}",
+        f"net::ERR_FAILED {canaries[0]}",
+        f"ERR_CERT_AUTHORITY_INVALID {canaries[2]}",
+    ]), encoding="utf-8")
+
+    summary = normal_chrome.chrome_log_summary(tmp_path / "chrome.log")
+    assert summary == {
+        "uncaught": 1,
+        "reference_error": 1,
+        "type_error": 1,
+        "syntax_error": 1,
+        "console_error": 1,
+        "network_error": 1,
+        "ssl_error": 1,
+    }
+    with pytest.raises(normal_chrome.NormalChromeError) as error:
+        normal_chrome.require_complete_probe_session(tmp_path)
+    message = str(error.value)
+    assert (
+        "console_log=uncaught:1,reference_error:1,type_error:1,"
+        "syntax_error:1,console_error:1,network_error:1,ssl_error:1"
+    ) in message
+    for canary in canaries:
+        assert canary not in json.dumps(summary)
+        assert canary not in message
+
+
+def test_incomplete_error_without_chrome_log_reports_none(tmp_path: Path) -> None:
+    assert normal_chrome.chrome_log_summary(tmp_path / "chrome.log") == {}
+    with pytest.raises(normal_chrome.NormalChromeError) as error:
+        normal_chrome.require_complete_probe_session(tmp_path)
+    assert "console_log=none" in str(error.value)
 
 
 @pytest.mark.asyncio
@@ -807,6 +876,7 @@ async def test_run_candidate_emits_only_five_sanitized_files_and_cleans_raw(
         capture_dir.mkdir(parents=True)
         (capture_dir / "session-body.txt").write_text(raw_canary, encoding="utf-8")
         (capture_dir / "ca-key.der").write_bytes(b"private-ca")
+        (capture_dir / "chrome.log").write_text(raw_canary, encoding="utf-8")
         return capture_dir
 
     async def frame(*args: object, **kwargs: object) -> dict[str, object]:

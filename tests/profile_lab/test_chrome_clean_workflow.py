@@ -247,6 +247,10 @@ def test_capture_explicitly_uses_playwright_chromium_160_executable_without_laun
     assert "with sync_playwright() as p:" in capture
     assert "print(p.chromium.executable_path)" in capture
     assert '--chrome "$CHROME_PATH"' in capture
+    assert "2>/dev/null" in capture
+    assert "2>&1" not in capture
+    assert "1>/dev/null" not in capture
+    assert "&>/dev/null" not in capture
     assert ".launch(" not in capture
 
 
