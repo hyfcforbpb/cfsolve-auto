@@ -412,6 +412,33 @@ def http_error_statuses(log_path: Path) -> dict[str, int]:
     return counts
 
 
+NETWORK_HOST_PATTERNS = (
+    ("brunhild", "brunhild.challenges.cloudflare.com"),
+    ("cloudflare_challenge", "challenges.cloudflare.com"),
+    ("challenge_site", "challenge.buytea.xyz"),
+)
+
+
+def network_error_hosts(log_path: Path) -> dict[str, int]:
+    """Classify failed resources by fixed known hosts, never arbitrary URLs."""
+    counts: dict[str, int] = {}
+    try:
+        with log_path.open("r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                lowered = line.lower()
+                if "failed to load resource" not in lowered:
+                    continue
+                for category, host in NETWORK_HOST_PATTERNS:
+                    if host in lowered:
+                        counts[category] = counts.get(category, 0) + 1
+                        break
+                else:
+                    counts["unattributed"] = counts.get("unattributed", 0) + 1
+    except OSError:
+        return {}
+    return counts
+
+
 def require_complete_probe_session(capture_dir: Path) -> None:
     if has_complete_probe_session(capture_dir):
         return
@@ -434,6 +461,12 @@ def require_complete_probe_session(capture_dir: Path) -> None:
         if statuses
         else "none"
     )
+    hosts = network_error_hosts(capture_dir / "chrome.log")
+    host_text = (
+        ",".join(f"{host}:{count}" for host, count in hosts.items())
+        if hosts
+        else "none"
+    )
     raise NormalChromeError(
         "Capture has no complete probe session; "
         f"sessions={summary['sessions']} "
@@ -442,7 +475,8 @@ def require_complete_probe_session(capture_dir: Path) -> None:
         f"has_probe_payload={str(summary['has_probe_payload']).lower()} "
         f"console_log={console_text} "
         f"network_codes={network_text} "
-        f"http_status={status_text}"
+        f"http_status={status_text} "
+        f"network_hosts={host_text}"
     )
 
 
