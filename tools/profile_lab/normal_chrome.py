@@ -120,11 +120,11 @@ def require_clean_frame(profile: dict[str, Any]) -> dict[str, Any]:
 
 
 def transport_identity(profile: Mapping[str, Any]) -> dict[str, Any]:
-    """Return identity-bearing transport fields, excluding target-specific requests."""
+    """Return stable identity fields; connection and target details stay per-capture."""
     transport = profile.get("transport")
     if not isinstance(transport, Mapping):
         raise NormalChromeError("Capture donor has no transport identity")
-    return {key: value for key, value in transport.items() if key != "requests"}
+    return {key: transport.get(key) for key in ("profile", "platform", "headers")}
 
 
 def compose_candidate_profile(

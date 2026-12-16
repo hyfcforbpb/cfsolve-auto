@@ -247,6 +247,7 @@ def test_compose_profile_allows_target_specific_request_variation() -> None:
         "platform": "windows",
         "headers": {"user-agent": "same"},
         "requests": {"headers": {"navigation": []}, "weights": {"0": 256}},
+        "client_hello": "connection-A",
     }
     challenge = base_profile()
     challenge["transport"] = {
@@ -254,6 +255,7 @@ def test_compose_profile_allows_target_specific_request_variation() -> None:
         "platform": "windows",
         "headers": {"user-agent": "same"},
         "requests": {"headers": {"challenge_post": []}, "weights": {"1": 220}},
+        "client_hello": "connection-B",
     }
     profile = normal_chrome.compose_candidate_profile(
         turnstile, challenge, answers(), answers(), clean_frame()
