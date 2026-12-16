@@ -454,6 +454,7 @@ async def run_candidate(
         raw.mkdir()
         staging = workspace / "candidate"
         staging.mkdir()
+        stage = "turnstile_capture"
         try:
             turnstile_dir = await capture_normal_session(
                 native,
@@ -462,6 +463,7 @@ async def run_candidate(
                 chrome_path=chrome_path,
                 wait_seconds=wait_seconds,
             )
+            stage = "challenge_page_capture"
             challenge_dir = await capture_normal_session(
                 native,
                 CHALLENGE_PAGE_URL,
@@ -469,9 +471,12 @@ async def run_candidate(
                 chrome_path=chrome_path,
                 wait_seconds=wait_seconds,
             )
+            stage = "clean_frame_capture"
             frame = await capture_clean_frame(chrome_path, raw / "clean-frame")
+            stage = "profile_generation"
             turnstile_profile, turnstile_answers = _generate(turnstile_dir)
             challenge_profile, challenge_answers = _generate(challenge_dir)
+            stage = "candidate_composition"
             profile = compose_candidate_profile(
                 turnstile_profile,
                 challenge_profile,
@@ -479,6 +484,7 @@ async def run_candidate(
                 challenge_answers,
                 frame,
             )
+            stage = "native_acceptance"
             acceptance = await validate_native_candidate(
                 native,
                 profile,
@@ -486,6 +492,7 @@ async def run_candidate(
                 challenge_answers,
                 timeout=acceptance_timeout,
             )
+            stage = "candidate_export"
             _write_json(staging, "profile.json", profile)
             _write_json(staging, "turnstile-answers.json", turnstile_answers)
             _write_json(staging, "challenge-page-answers.json", challenge_answers)
@@ -493,6 +500,7 @@ async def run_candidate(
 
             # No candidate crosses this boundary until raw sessions, response
             # bodies, isolated browser profiles and CA keys are actually gone.
+            stage = "raw_cleanup"
             shutil.rmtree(raw)
             if raw.exists():
                 raise NormalChromeError("Raw capture cleanup failed")
@@ -521,10 +529,13 @@ async def run_candidate(
                 raise NormalChromeError("Candidate artifact allowlist failed")
             staging.replace(output)
             return evidence
-        except NormalChromeError:
-            raise
+        except NormalChromeError as error:
+            message = str(error)
+            if message.startswith(stage + ":"):
+                raise
+            raise NormalChromeError(f"{stage}: {message}") from None
         except Exception:
-            raise NormalChromeError("Normal-Chrome candidate capture failed") from None
+            raise NormalChromeError(f"{stage}: Normal-Chrome candidate capture failed") from None
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -553,16 +564,12 @@ def main(argv: list[str] | None = None) -> int:
                 acceptance_timeout=args.acceptance_timeout,
             )
         )
+    except NormalChromeError as error:
+        reason = str(error)
     except Exception:
-        print(
-            json.dumps(
-                {
-                    "status": "FAILED",
-                    "reason": "Normal-Chrome capture, acceptance, or negative control failed; no candidate was emitted.",
-                },
-                sort_keys=True,
-            )
-        )
+        reason = "Normal-Chrome capture, acceptance, or negative control failed; no candidate was emitted."
+    if 'reason' in locals():
+        print(json.dumps({"status": "FAILED", "reason": reason}, sort_keys=True))
         return 1
     print(
         json.dumps(

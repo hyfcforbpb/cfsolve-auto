@@ -8,14 +8,14 @@ The complete audit scope, fixes, and remaining blockers are recorded in [RELEASE
 
 | Check | Command | Result |
 |-------|---------|--------|
-| Python test suite (3.12) | `.venv\Scripts\python.exe -m pytest -q` | **PASS** — 608 passed, 2 skipped after the WebKit JSD and normal-Chrome Action additions |
-| Python test suite (3.10) | `E:\code\cfsolve-auto\.agents\venvs\py310\Scripts\python.exe -m pytest -q` | **PASS** — 608 passed, 2 skipped on real Python 3.10.19 |
+| Python test suite (3.12) | `.venv\Scripts\python.exe -m pytest -q` | **PASS** — 609 passed, 2 skipped after the WebKit JSD and normal-Chrome Action additions |
+| Python test suite (3.10) | `E:\code\cfsolve-auto\.agents\venvs\py310\Scripts\python.exe -m pytest -q` | **PASS** — 609 passed, 2 skipped on real Python 3.10.19 |
 | Workflow contracts | `.venv\Scripts\python.exe -m pytest -q tests/test_workflows.py tests/profile_lab/test_workflow.py` | **PASS** — 44 passed, including read-only CI token permissions, matrices, native host architecture, locked/toolchain-pinned builds, tool discovery, interpreter isolation, artifact names, Action SHAs, and dependency gates |
 | actionlint | `actionlint 1.7.12` with ShellCheck and Pyflakes | **PASS** — all four workflows, 0 errors; YAML 1.2 parsing passed and all 20 Action references resolved to their pinned full SHAs |
 | Lockfile | `uv lock --check --offline` | **PASS** — current lockfile includes the optional curl dependency |
 | Native library | `cargo test --offline --all-features --locked` | **PASS** — 384 library + 4 capture-proxy + 3 challenge + 1 doctest |
 | Python binding library | `cargo test --offline --manifest-path bindings/python/Cargo.toml --lib` | **PASS** — 8 tests including sink/proxy/CA and sensitive-repr boundaries |
-| ProfileLab offline tests | `uv run pytest tests/profile_lab -q` | **PASS** — 212 passed: registry, evidence, lifecycle, redaction, schema, fake native artifacts, CLI, WebKit clean-frame, normal-Chrome donor/acceptance, and workflow contracts |
+| ProfileLab offline tests | `uv run pytest tests/profile_lab -q` | **PASS** — 213 passed: registry, evidence, lifecycle, redaction, schema, fake native artifacts, CLI, WebKit clean-frame, normal-Chrome donor/acceptance, and workflow contracts |
 | Playwright driver tests | `uv run pytest tests/profile_lab/test_playwright_driver.py -v` | **PASS** — 37 passed, including the shared-request retry-lifecycle regression |
 | Native backend tests | `.venv\Scripts\python.exe -m pytest tests/test_native_backend.py --no-header -q` | **PASS** — 27 passed in 0.08s |
 | Legacy binding tests | Wheel environment with `cfsolve_auto_native` aliased as `cfsolve` for the test process | **PASS** — 16 passed, 1 skipped; stale Chrome fails closed as asserted |

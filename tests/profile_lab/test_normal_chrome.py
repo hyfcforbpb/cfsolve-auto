@@ -472,6 +472,23 @@ async def test_any_failure_cleans_raw_and_emits_no_candidate(
     assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.asyncio
+async def test_failure_reports_only_a_safe_stage_label(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    async def fail(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("raw-url-canary cookie-secret-canary")
+
+    monkeypatch.setattr(normal_chrome, "capture_normal_session", fail)
+    output = tmp_path / "candidate"
+    with pytest.raises(normal_chrome.NormalChromeError) as error:
+        await normal_chrome.run_candidate(output, native=object(), chrome_path="chrome.exe")
+    assert "turnstile_capture" in str(error.value)
+    assert "raw-url-canary" not in str(error.value)
+    assert "cookie-secret-canary" not in str(error.value)
+    assert not output.exists()
+
+
 def test_cli_failure_is_nonzero_and_sanitized(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
