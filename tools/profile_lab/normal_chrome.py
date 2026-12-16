@@ -270,6 +270,64 @@ def has_complete_probe_session(capture_dir: Path) -> bool:
     return False
 
 
+def _read_json_object(path: Path) -> dict[str, Any]:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _array_count(document: Mapping[str, Any], field: str) -> int:
+    value = document.get(field)
+    if isinstance(value, list):
+        return len(value)
+    if type(value) is int and value >= 0:
+        return value
+    return 0
+
+
+def probe_session_summary(capture_dir: Path) -> dict[str, int | bool]:
+    """Return only fixed numeric/boolean diagnostics, never raw session content."""
+    session_files = tuple(capture_dir.glob("sessions/session-*/session.json"))
+    max_posts = 0
+    max_payloads = 0
+    has_probe_payload = False
+    for session_file in session_files:
+        session = _read_json_object(session_file)
+        capture = _read_json_object(session_file.with_name("capture.json"))
+        for document in (session, capture):
+            max_posts = max(max_posts, _array_count(document, "posts"))
+            max_payloads = max(max_payloads, _array_count(document, "payloads"))
+        payloads = capture.get("payloads")
+        if isinstance(payloads, list):
+            has_probe_payload = has_probe_payload or any(
+                isinstance(item, dict)
+                and isinstance(item.get("payload"), dict)
+                and "1" in item["payload"]
+                for item in payloads
+            )
+    return {
+        "sessions": len(session_files),
+        "max_posts": max_posts,
+        "max_payloads": max_payloads,
+        "has_probe_payload": has_probe_payload,
+    }
+
+
+def require_complete_probe_session(capture_dir: Path) -> None:
+    if has_complete_probe_session(capture_dir):
+        return
+    summary = probe_session_summary(capture_dir)
+    raise NormalChromeError(
+        "Capture has no complete probe session; "
+        f"sessions={summary['sessions']} "
+        f"max_posts={summary['max_posts']} "
+        f"max_payloads={summary['max_payloads']} "
+        f"has_probe_payload={str(summary['has_probe_payload']).lower()}"
+    )
+
+
 async def capture_normal_session(
     native: Any,
     url: str,
@@ -305,8 +363,7 @@ async def capture_normal_session(
         finally:
             if proxy is not None:
                 await proxy.stop()
-    if not has_complete_probe_session(capture_dir):
-        raise NormalChromeError("Capture has no complete probe session")
+    require_complete_probe_session(capture_dir)
     return capture_dir
 
 

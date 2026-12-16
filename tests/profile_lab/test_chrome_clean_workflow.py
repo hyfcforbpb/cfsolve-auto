@@ -60,6 +60,14 @@ def test_dispatch_is_the_only_opt_in_and_defaults_to_offline() -> None:
     assert "type: choice" in runner_block
     for option in ("- ubuntu", "- windows"):
         assert option in runner_block
+    reuse_run = text.split("\n      reuse_wheel_run_id:", 1)[1].split("\n      reuse_wheel_attempt:", 1)[0]
+    assert "required: false" in reuse_run
+    assert 'default: ""' in reuse_run
+    assert "type: string" in reuse_run
+    reuse_attempt = text.split("\n      reuse_wheel_attempt:", 1)[1].split("permissions:", 1)[0]
+    assert "required: false" in reuse_attempt
+    assert "default: 1" in reuse_attempt
+    assert "type: number" in reuse_attempt
     for trigger in ("push:", "pull_request:", "schedule:", "workflow_call:"):
         assert trigger not in text
 
@@ -101,7 +109,7 @@ def test_live_and_native_jobs_use_the_selected_runner_os() -> None:
     runs_on = "runs-on: ${{ inputs.runner == 'ubuntu' && 'ubuntu-latest' || 'windows-latest' }}"
     assert runs_on in live
     assert runs_on in native
-    assert "needs: [native-wheel]" in live
+    assert "needs: [offline-tests, native-wheel]" in live
     assert "needs: [offline-tests]" in native
     assert "inputs.execute_authorized_capture == true" in live
     assert "inputs.execute_authorized_capture == true" in native
@@ -163,13 +171,38 @@ def test_live_downloads_and_installs_shared_wheel_without_rebuilding() -> None:
     assert '--output "chrome-clean-candidate-${{ inputs.runner }}-${{ matrix.protocol }}"' in live
 
 
+def test_optional_wheel_reuse_skips_build_and_downloads_only_named_wheel() -> None:
+    native_header = job("native-wheel").split("steps:", 1)[0]
+    assert "inputs.reuse_wheel_run_id == ''" in native_header
+    live = job("live-candidate")
+    live_header = live.split("steps:", 1)[0]
+    assert "always()" in live_header
+    assert "needs.offline-tests.result == 'success'" in live_header
+    assert "needs.native-wheel.result == 'success'" in live_header
+    assert "inputs.reuse_wheel_run_id != '' && needs.native-wheel.result == 'skipped'" in live_header
+    current = step("live-candidate", "Download shared native wheel")
+    assert "inputs.reuse_wheel_run_id == ''" in current
+    reused = step("live-candidate", "Download reused native wheel")
+    assert "inputs.reuse_wheel_run_id != ''" in reused
+    assert f"uses: actions/download-artifact@{DOWNLOAD}" in reused
+    assert "name: native-wheel-${{ inputs.runner }}-${{ inputs.reuse_wheel_run_id }}-${{ inputs.reuse_wheel_attempt }}" in reused
+    assert "run-id: ${{ inputs.reuse_wheel_run_id }}" in reused
+    assert "github-token: ${{ github.token }}" in reused
+    assert "path: dist" in reused
+    for forbidden in ("candidate", "answers", "raw", "session", "ca-key"):
+        assert forbidden not in reused
+    install = step("live-candidate", "Install downloaded native wheel")
+    assert live.index(current) < live.index(install)
+    assert live.index(reused) < live.index(install)
+
+
 def test_live_protocol_matrix_legs_do_not_cancel_or_depend_on_each_other() -> None:
     live = job("live-candidate")
     assert "strategy:" in live
     assert "fail-fast: false" in live
     assert "protocol: [turnstile, challenge_page]" in live
     assert live.count("needs:") == 1
-    assert "needs: [native-wheel]" in live
+    assert "needs: [offline-tests, native-wheel]" in live
     assert "needs.live-candidate" not in live
     assert "inputs.protocol == 'both' || inputs.protocol == matrix.protocol" in live
     assert '--protocol "${{ matrix.protocol }}"' in live

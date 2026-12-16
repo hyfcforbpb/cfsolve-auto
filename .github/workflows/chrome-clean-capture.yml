@@ -25,6 +25,16 @@ on:
         options:
           - ubuntu
           - windows
+      reuse_wheel_run_id:
+        description: "Optional prior workflow run ID containing the same runner's wheel"
+        required: false
+        default: ""
+        type: string
+      reuse_wheel_attempt:
+        description: "Attempt number for the reused wheel artifact"
+        required: false
+        default: 1
+        type: number
 
 permissions:
   contents: read
@@ -48,7 +58,7 @@ jobs:
     name: Shared Native Wheel
     runs-on: ${{ inputs.runner == 'ubuntu' && 'ubuntu-latest' || 'windows-latest' }}
     needs: [offline-tests]
-    if: inputs.execute_authorized_capture == true
+    if: inputs.execute_authorized_capture == true && inputs.reuse_wheel_run_id == ''
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5
@@ -96,8 +106,13 @@ jobs:
       matrix:
         protocol: [turnstile, challenge_page]
     runs-on: ${{ inputs.runner == 'ubuntu' && 'ubuntu-latest' || 'windows-latest' }}
-    needs: [native-wheel]
-    if: inputs.execute_authorized_capture == true
+    needs: [offline-tests, native-wheel]
+    if: >-
+      always() &&
+      inputs.execute_authorized_capture == true &&
+      needs.offline-tests.result == 'success' &&
+      (needs.native-wheel.result == 'success' ||
+       (inputs.reuse_wheel_run_id != '' && needs.native-wheel.result == 'skipped'))
     steps:
       - if: inputs.protocol == 'both' || inputs.protocol == matrix.protocol
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
@@ -117,10 +132,22 @@ jobs:
             uv run playwright install chromium
           fi
       - name: Download shared native wheel
-        if: inputs.protocol == 'both' || inputs.protocol == matrix.protocol
+        if: >-
+          (inputs.protocol == 'both' || inputs.protocol == matrix.protocol) &&
+          inputs.reuse_wheel_run_id == ''
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
         with:
           name: native-wheel-${{ inputs.runner }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist
+      - name: Download reused native wheel
+        if: >-
+          (inputs.protocol == 'both' || inputs.protocol == matrix.protocol) &&
+          inputs.reuse_wheel_run_id != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        with:
+          name: native-wheel-${{ inputs.runner }}-${{ inputs.reuse_wheel_run_id }}-${{ inputs.reuse_wheel_attempt }}
+          run-id: ${{ inputs.reuse_wheel_run_id }}
+          github-token: ${{ github.token }}
           path: dist
       - name: Install downloaded native wheel
         if: inputs.protocol == 'both' || inputs.protocol == matrix.protocol

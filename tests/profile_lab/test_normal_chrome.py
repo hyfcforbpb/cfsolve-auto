@@ -134,6 +134,68 @@ def test_complete_probe_session_requires_completion_and_probe_records(tmp_path: 
     assert normal_chrome.has_complete_probe_session(tmp_path)
 
 
+@pytest.mark.parametrize("post_count", [0, 1, 2])
+def test_incomplete_probe_session_reports_only_safe_count_summary(
+    tmp_path: Path, post_count: int
+) -> None:
+    canaries = (
+        "https://user:pass@example.test/private?token=secret",
+        "raw-body-canary",
+        "raw-error-canary",
+        "cookie-secret-canary",
+        "dynamic-payload-key-canary",
+    )
+    session = tmp_path / "sessions" / "session-0000"
+    session.mkdir(parents=True)
+    posts = [{
+        "url": canaries[0],
+        "body": canaries[1],
+        "error": canaries[2],
+        "Cookie": canaries[3],
+    } for _ in range(post_count)]
+    payloads = [{
+        "url": canaries[0],
+        "payload": {canaries[4]: canaries[1]},
+    } for _ in range(post_count)]
+    if post_count == 2:
+        payloads[-1] = {"payload": {"1": {"secret": canaries[1]}}}
+    (session / "session.json").write_text(json.dumps({
+        "complete": False,
+        "posts": posts,
+        "error": canaries[2],
+    }), encoding="utf-8")
+    (session / "capture.json").write_text(json.dumps({
+        "posts": posts,
+        "payloads": payloads,
+    }), encoding="utf-8")
+    empty = tmp_path / "sessions" / "session-0001"
+    empty.mkdir()
+    (empty / "session.json").write_text(json.dumps({"complete": False, "posts": []}), encoding="utf-8")
+    (empty / "capture.json").write_text(json.dumps({"posts": [], "payloads": []}), encoding="utf-8")
+
+    summary = normal_chrome.probe_session_summary(tmp_path)
+    assert summary == {
+        "sessions": 2,
+        "max_posts": post_count,
+        "max_payloads": post_count,
+        "has_probe_payload": post_count == 2,
+    }
+    with pytest.raises(normal_chrome.NormalChromeError) as error:
+        normal_chrome.require_complete_probe_session(tmp_path)
+    message = str(error.value)
+    for expected in (
+        "sessions=2",
+        f"max_posts={post_count}",
+        f"max_payloads={post_count}",
+        f"has_probe_payload={str(post_count == 2).lower()}",
+    ):
+        assert expected in message
+    for canary in canaries:
+        assert canary not in json.dumps(summary)
+        assert canary not in message
+    assert "complete probe session" in message
+
+
 @pytest.mark.asyncio
 async def test_capture_retries_only_incomplete_sessions(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
