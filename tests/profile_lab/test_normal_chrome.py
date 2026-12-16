@@ -484,6 +484,53 @@ async def test_challenge_only_acceptance_skips_turnstile_browser_and_evidence() 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("protocol", "failing_protocol", "category", "expected_category"),
+    [
+        ("turnstile", "turnstile", "RejectedError", "RejectedError"),
+        ("challenge_page", "challenge_page", "NetworkError", "NetworkError"),
+        ("both", "turnstile", "TimeoutError", "TimeoutError"),
+        ("both", "challenge_page", "NetworkError", "NetworkError"),
+        ("turnstile", "turnstile", "RuntimeError", "NativeError"),
+    ],
+)
+async def test_native_acceptance_preserves_only_safe_error_category_and_protocol(
+    protocol: str,
+    failing_protocol: str,
+    category: str,
+    expected_category: str,
+) -> None:
+    error_type = type(category, (RuntimeError,), {})
+    sensitive = "https://user:pass@example.test/private?token=secret cookie-secret response-body"
+
+    class FailingBrowser(FakeBrowser):
+        async def solve_turnstile(self, url: str, **kwargs: object) -> str:
+            if failing_protocol == "turnstile":
+                raise error_type(sensitive)
+            return await super().solve_turnstile(url, **kwargs)
+
+        async def solve(self, url: str, **kwargs: object) -> FakeOutcome:
+            if failing_protocol == "challenge_page":
+                raise error_type(sensitive)
+            return await super().solve(url, **kwargs)
+
+    native = type("Native", (), {"Browser": FailingBrowser, "Options": lambda self: object()})
+    FakeBrowser.behavior = {"token": "secret", "status": 200, "body": "ordinary page"}
+    with pytest.raises(normal_chrome.NormalChromeError) as error:
+        await normal_chrome.validate_native_candidate(
+            native(),
+            base_profile(),
+            answers() if protocol in {"both", "turnstile"} else None,
+            answers() if protocol in {"both", "challenge_page"} else None,
+            timeout=5,
+            protocol=protocol,
+        )
+    assert str(error.value) == f"{failing_protocol}: {expected_category}"
+    for leaked in ("https://", "user:pass", "token=secret", "cookie-secret", "response-body"):
+        assert leaked not in str(error.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "behavior",
     [
         {"token": "", "status": 200, "body": "ordinary page"},

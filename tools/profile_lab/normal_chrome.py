@@ -517,6 +517,26 @@ async def _challenge_acceptance(
         raise NormalChromeError("ChallengePage fresh no-answers negative control succeeded")
 
 
+SAFE_NATIVE_ERROR_CATEGORIES = {
+    "BlockedError",
+    "ChallengedError",
+    "ConfigError",
+    "CfSolveError",
+    "NetworkError",
+    "NotChallengedError",
+    "RejectedError",
+    "SinkError",
+    "TimeoutError",
+    "UnsupportedError",
+}
+
+
+def safe_native_error_category(error: Exception) -> str:
+    """Return only an allowlisted type name; never inspect the native message."""
+    category = type(error).__name__
+    return category if category in SAFE_NATIVE_ERROR_CATEGORIES else "NativeError"
+
+
 async def validate_native_candidate(
     native: Any,
     profile: Mapping[str, Any],
@@ -530,6 +550,7 @@ async def validate_native_candidate(
     if protocol not in {"both", "turnstile", "challenge_page"}:
         raise NormalChromeError("Unknown capture protocol")
     evidence: dict[str, Any] = {}
+    active_protocol = "turnstile" if protocol in {"both", "turnstile"} else "challenge_page"
     try:
         if protocol in {"both", "turnstile"}:
             if turnstile_answers is None:
@@ -543,6 +564,7 @@ async def validate_native_candidate(
                 "negative_control": "PASS",
             }
         if protocol in {"both", "challenge_page"}:
+            active_protocol = "challenge_page"
             if challenge_answers is None:
                 raise NormalChromeError("ChallengePage answers are required")
             await _challenge_acceptance(
@@ -556,10 +578,12 @@ async def validate_native_candidate(
                 "challenge_markers_absent": True,
                 "negative_control": "PASS",
             }
-    except NormalChromeError:
-        raise
-    except Exception:
-        raise NormalChromeError("Native candidate acceptance failed") from None
+    except NormalChromeError as error:
+        # These messages originate only from our fixed acceptance checks.
+        raise NormalChromeError(f"{active_protocol}: {error}") from None
+    except Exception as error:
+        category = safe_native_error_category(error)
+        raise NormalChromeError(f"{active_protocol}: {category}") from None
     return evidence
 
 

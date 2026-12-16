@@ -8,14 +8,14 @@ The complete audit scope, fixes, and remaining blockers are recorded in [RELEASE
 
 | Check | Command | Result |
 |-------|---------|--------|
-| Python test suite (3.12) | `.venv\Scripts\python.exe -m pytest -q` | **PASS** — 625 passed, 2 skipped after the WebKit JSD and independent normal-Chrome protocol matrix additions |
-| Python test suite (3.10) | `E:\code\cfsolve-auto\.agents\venvs\py310\Scripts\python.exe -m pytest -q` | **PASS** — 625 passed, 2 skipped on real Python 3.10.19 |
+| Python test suite (3.12) | `.venv\Scripts\python.exe -m pytest -q` | **PASS** — 632 passed, 2 skipped after the WebKit JSD and independent normal-Chrome protocol matrix additions |
+| Python test suite (3.10) | `E:\code\cfsolve-auto\.agents\venvs\py310\Scripts\python.exe -m pytest -q` | **PASS** — 632 passed, 2 skipped on real Python 3.10.19 |
 | Workflow contracts | `.venv\Scripts\python.exe -m pytest -q tests/test_workflows.py tests/profile_lab/test_workflow.py` | **PASS** — 44 passed, including read-only CI token permissions, matrices, native host architecture, locked/toolchain-pinned builds, tool discovery, interpreter isolation, artifact names, Action SHAs, and dependency gates |
 | actionlint | `actionlint 1.7.12` with ShellCheck and Pyflakes | **PASS** — all four workflows, 0 errors; YAML 1.2 parsing passed and all 20 Action references resolved to their pinned full SHAs |
 | Lockfile | `uv lock --check --offline` | **PASS** — current lockfile includes the optional curl dependency |
 | Native library | `cargo test --offline --all-features --locked` | **PASS** — 384 library + 4 capture-proxy + 3 challenge + 1 doctest |
 | Python binding library | `cargo test --offline --manifest-path bindings/python/Cargo.toml --lib` | **PASS** — 8 tests including sink/proxy/CA and sensitive-repr boundaries |
-| ProfileLab offline tests | `uv run pytest tests/profile_lab -q` | **PASS** — 229 passed: registry, evidence, lifecycle, redaction, schema, fake native artifacts, CLI, WebKit clean-frame, independent normal-Chrome protocol acceptance, and workflow contracts |
+| ProfileLab offline tests | `uv run pytest tests/profile_lab -q` | **PASS** — 236 passed: registry, evidence, lifecycle, redaction, schema, fake native artifacts, CLI, WebKit clean-frame, independent normal-Chrome protocol acceptance, and workflow contracts |
 | Playwright driver tests | `uv run pytest tests/profile_lab/test_playwright_driver.py -v` | **PASS** — 37 passed, including the shared-request retry-lifecycle regression |
 | Native backend tests | `.venv\Scripts\python.exe -m pytest tests/test_native_backend.py --no-header -q` | **PASS** — 27 passed in 0.08s |
 | Legacy binding tests | Wheel environment with `cfsolve_auto_native` aliased as `cfsolve` for the test process | **PASS** — 16 passed, 1 skipped; stale Chrome fails closed as asserted |
@@ -117,9 +117,10 @@ solve or other network operation was invoked.
   `turnstile` and `challenge_page` matrix legs for normal Chrome 160: no Playwright
   launch, CDP or `--enable-automation`, a clean-donor `webdriver=false` gate,
   loopback-HTML clean-frame capture where required, native acceptance, fresh
-  negative controls, and raw-capture cleanup. Each leg uploads only its exact
-  sanitized artifact allowlist and never promotes stable; one protocol's failure
-  cannot cancel or fabricate the other protocol's evidence.
+  negative controls, and raw-capture cleanup. A separate successful job builds and
+  caches one shared locked wheel; live legs download it instead of cold-compiling.
+  Each leg uploads only its exact sanitized artifact allowlist and never promotes
+  stable; one protocol's failure cannot cancel or fabricate the other's evidence.
 - Release wheel verification covers every OS/Python matrix entry with native
   import and built-in Profile load checks. PyPI publication additionally requires
   the protected `production` environment. No publication has been run.
@@ -139,7 +140,7 @@ solve or other network operation was invoked.
 | GitHub Actions CI | **PASS at `19633bd`** | Public run `49790314016` passed Python 3.10–3.13, root/binding Cargo tests, Clippy and CI Gate. Earlier private-repository billing failures are historical, not the current public-runner state. |
 | GitHub Actions maintenance | **NOT_RUN** | `maintenance.yml` has not been manually executed; no shared-state mutation is claimed. |
 | GitHub Actions ProfileLab | **PASS — OFFLINE ONLY** | Run `49575419324` passed Offline ProfileLab Tests and the promotion/stable rollback gate. Authorized capture and native acceptance were skipped; stable was not modified. |
-| GitHub Chrome Clean Candidate | **ATTEMPTED — NO ACCEPTED CANDIDATE** | Public runs reached complete Turnstile/ChallengePage captures and later a clean loopback HTML frame with `webdriver=false`. CDP dependence, one-request loopback handling and transport identity composition were fixed from real runner evidence. Current Turnstile capture can also return only incomplete sessions; bounded retries fail closed. The new independent protocol matrix has not yet run, and no raw artifact, stable promotion or release occurred. |
+| GitHub Chrome Clean Candidate | **ATTEMPTED — NO ACCEPTED CANDIDATE** | Public matrix run `49796686026` proved protocol isolation: Turnstile reached native acceptance from a complete clean capture, while the ChallengePage leg returned only incomplete sessions after bounded retries. Turnstile native acceptance failed and its safe error category is the next diagnostic gate. No candidate artifact, raw capture, stable promotion or release was produced. The workflow now builds one shared wheel in a separate successful job and can rerun either protocol independently. |
 | Public Turnstile demo | **PASS** | On 2026-12-13, a clean Python 3.12 wheel-only environment solved `https://demo.turnstile.workers.dev/` with the official always-pass sitekey and Safari profile through `CfsolveNativeBackend`; outcome was `token` and `has_token=true`. The token was not printed. Final wheel SHA256: `B9293B0586809EEAAB4396E8D2C0FB5E35AB830B0532D9AE0E36691124C51CFD`. This proves the official native test flow, not universal Cloudflare compatibility. |
 | Original upstream control | **PASS** | `chris124567/cfsolve` commit `5f60522fc5411c7dcdfb3f614a3005adbd9dab48` independently returned a nonempty token on the same host and official key. Its second POST completed directly, which localized the local failure to stale probe/reference/timing behavior rather than click handling. |
 | Real Edge forced-interaction control | **PASS (browser only)** | Edge 158 completed the official forced-interaction key after a native CDP click, with no Worker source changes or global wrappers. No internal interaction POST plaintext was captured; the dummy token is not treated as a payload reference. |

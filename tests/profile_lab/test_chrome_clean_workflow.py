@@ -11,6 +11,7 @@ WORKFLOW = ROOT / ".github" / "workflows" / "chrome-clean-capture.yml"
 CHECKOUT = "11bd71901bbe5b1630ceea73d27597364c9af683"
 SETUP_UV = "d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86"
 UPLOAD = "ea165f8d65b6e75b540449e92b4886f43607fa02"
+DOWNLOAD = "d3f86a106a0bac45b974a628896c90dbdf5c8093"
 RUST_CACHE = "9d47c6ad4b02e050fd481d890b2ea34778fd09d6"
 
 
@@ -47,6 +48,12 @@ def test_dispatch_is_the_only_opt_in_and_defaults_to_offline() -> None:
     assert "required: true" in input_block
     assert "default: false" in input_block
     assert "type: boolean" in input_block
+    protocol_block = text.split("\n      protocol:", 1)[1].split("permissions:", 1)[0]
+    assert "required: true" in protocol_block
+    assert "default: both" in protocol_block
+    assert "type: choice" in protocol_block
+    for option in ("- both", "- turnstile", "- challenge_page"):
+        assert option in protocol_block
     for trigger in ("push:", "pull_request:", "schedule:", "workflow_call:"):
         assert trigger not in text
 
@@ -82,26 +89,59 @@ def test_offline_job_runs_only_the_two_offline_test_files() -> None:
         assert forbidden not in offline
 
 
-def test_live_job_is_windows_and_hard_gated_by_offline_success_and_explicit_input() -> None:
+def test_live_job_is_windows_and_gated_by_native_wheel_and_explicit_input() -> None:
     live = job("live-candidate")
+    native = job("native-wheel")
     assert "runs-on: windows-latest" in live
-    assert "needs: [offline-tests]" in live
-    assert "if: inputs.execute_authorized_capture == true" in live
+    assert "needs: [native-wheel]" in live
+    assert "needs: [offline-tests]" in native
+    assert "runs-on: windows-latest" in native
+    assert "inputs.execute_authorized_capture == true" in live
+    assert "inputs.execute_authorized_capture == true" in native
     assert "if: inputs.execute_authorized_capture == true" not in job("offline-tests")
 
 
-def test_live_job_installs_requested_browser_and_locked_native_wheel() -> None:
-    live = job("live-candidate")
+def test_native_wheel_job_builds_and_uploads_exactly_one_short_lived_wheel() -> None:
+    native = job("native-wheel")
     for command in (
         "choco install llvm cmake --no-progress -y",
         "uv sync --extra dev",
-        "uv pip install --python .venv/Scripts/python.exe playwright==1.66.0",
-        "uv run playwright install chromium",
         "uv run --with maturin==1.16.0 maturin build --release --locked "
         "--manifest-path bindings/python/Cargo.toml --out dist",
+        "set -- dist/*.whl",
+        'test "$#" -eq 1',
+        'test -f "$1"',
+    ):
+        assert command in native
+    upload = step("native-wheel", "Upload shared native wheel")
+    assert "if: success()" in upload
+    assert "name: native-wheel-${{ github.run_id }}-${{ github.run_attempt }}" in upload
+    assert "path: dist/*.whl" in upload
+    assert "if-no-files-found: error" in upload
+    assert "retention-days: 1" in upload
+    for forbidden in ("candidate", "raw", "session", "ca-key", "ca-cert"):
+        assert forbidden not in upload
+    assert len(re.findall(r"^\s+path:", upload, re.MULTILINE)) == 1
+
+
+def test_live_downloads_and_installs_shared_wheel_without_rebuilding() -> None:
+    live = job("live-candidate")
+    for command in (
+        "uv sync --extra dev",
+        "uv pip install --python .venv/Scripts/python.exe playwright==1.66.0",
+        "uv run playwright install chromium",
         "uv pip install --python .venv/Scripts/python.exe --no-deps dist/*.whl",
     ):
         assert command in live
+    for forbidden in ("maturin build", "choco install", "Swatinem/rust-cache"):
+        assert forbidden not in live
+    download = step("live-candidate", "Download shared native wheel")
+    assert f"uses: actions/download-artifact@{DOWNLOAD}" in download
+    assert "name: native-wheel-${{ github.run_id }}-${{ github.run_attempt }}" in download
+    assert "path: dist" in download
+    install = step("live-candidate", "Install downloaded native wheel")
+    capture = step("live-candidate", "Capture and validate normal-Chrome candidate")
+    assert live.index(download) < live.index(install) < live.index(capture)
     assert 'python -m tools.profile_lab.normal_chrome --execute --protocol "${{ matrix.protocol }}"' in live
     assert '--output "chrome-clean-candidate-${{ matrix.protocol }}"' in live
 
@@ -112,17 +152,31 @@ def test_live_protocol_matrix_legs_do_not_cancel_or_depend_on_each_other() -> No
     assert "fail-fast: false" in live
     assert "protocol: [turnstile, challenge_page]" in live
     assert live.count("needs:") == 1
-    assert "needs: [offline-tests]" in live
+    assert "needs: [native-wheel]" in live
     assert "needs.live-candidate" not in live
+    assert "inputs.protocol == 'both' || inputs.protocol == matrix.protocol" in live
     assert '--protocol "${{ matrix.protocol }}"' in live
 
 
-def test_rust_cache_uses_ci_pin_and_precedes_native_build() -> None:
+def test_protocol_choice_is_applied_to_every_matrix_step_not_prematrix_job_if() -> None:
     live = job("live-candidate")
+    job_header, steps = live.split("steps:", 1)
+    assert "matrix.protocol" not in job_header
+    selection = "inputs.protocol == 'both' || inputs.protocol == matrix.protocol"
+    blocks = re.split(r"(?m)^      - ", steps)[1:]
+    assert len(blocks) >= 6
+    for block in blocks:
+        assert selection in block, block
+
+
+def test_rust_cache_uses_ci_pin_and_saves_only_after_successful_wheel_job() -> None:
+    native = job("native-wheel")
     cache = f"uses: Swatinem/rust-cache@{RUST_CACHE}  # v2.7.8"
-    assert cache in live
-    assert live.index(cache) < live.index("maturin build --release --locked")
+    assert cache in native
+    assert "cache-on-failure: false" in native
+    assert native.index(cache) < native.index("maturin build --release --locked")
     assert "Swatinem/rust-cache@" not in job("offline-tests")
+    assert "Swatinem/rust-cache@" not in job("live-candidate")
 
 
 def test_capture_explicitly_uses_playwright_chromium_160_executable_without_launch() -> None:
@@ -142,6 +196,7 @@ def test_every_action_uses_a_verified_full_sha() -> None:
     assert f"actions/checkout@{CHECKOUT}" in text
     assert f"astral-sh/setup-uv@{SETUP_UV}" in text
     assert f"actions/upload-artifact@{UPLOAD}" in text
+    assert f"actions/download-artifact@{DOWNLOAD}" in text
     assert f"Swatinem/rust-cache@{RUST_CACHE}" in text
 
 

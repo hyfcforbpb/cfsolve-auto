@@ -8,6 +8,15 @@ on:
         required: true
         default: false
         type: boolean
+      protocol:
+        description: "Run both independent protocol legs or only the selected leg"
+        required: true
+        default: both
+        type: choice
+        options:
+          - both
+          - turnstile
+          - challenge_page
 
 permissions:
   contents: read
@@ -27,12 +36,8 @@ jobs:
       - name: Run offline normal-Chrome and workflow tests
         run: uv run --extra dev pytest tests/profile_lab/test_normal_chrome.py tests/profile_lab/test_chrome_clean_workflow.py -v
 
-  live-candidate:
-    name: Authorized Headed Normal-Chrome Candidate
-    strategy:
-      fail-fast: false
-      matrix:
-        protocol: [turnstile, challenge_page]
+  native-wheel:
+    name: Shared Windows Native Wheel
     runs-on: windows-latest
     needs: [offline-tests]
     if: inputs.execute_authorized_capture == true
@@ -49,18 +54,58 @@ jobs:
           echo "C:\\Program Files\\LLVM\\bin" >> "$GITHUB_PATH"
           rustup toolchain install
       - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6  # v2.7.8
-      - name: Install locked maintenance dependencies
+        with:
+          cache-on-failure: false
+      - name: Build shared locked native wheel
+        shell: bash
+        run: |
+          uv sync --extra dev
+          uv run --with maturin==1.16.0 maturin build --release --locked --manifest-path bindings/python/Cargo.toml --out dist
+          set -- dist/*.whl
+          test "$#" -eq 1
+          test -f "$1"
+      - name: Upload shared native wheel
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: native-wheel-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 1
+
+  live-candidate:
+    name: Authorized Headed Normal-Chrome Candidate
+    strategy:
+      fail-fast: false
+      matrix:
+        protocol: [turnstile, challenge_page]
+    runs-on: windows-latest
+    needs: [native-wheel]
+    if: inputs.execute_authorized_capture == true
+    steps:
+      - if: inputs.protocol == 'both' || inputs.protocol == matrix.protocol
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+      - if: inputs.protocol == 'both' || inputs.protocol == matrix.protocol
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5
+      - name: Install locked maintenance browser dependencies
+        if: inputs.protocol == 'both' || inputs.protocol == matrix.protocol
         shell: bash
         run: |
           uv sync --extra dev
           uv pip install --python .venv/Scripts/python.exe playwright==1.66.0
           uv run playwright install chromium
-      - name: Build and install locked native wheel
+      - name: Download shared native wheel
+        if: inputs.protocol == 'both' || inputs.protocol == matrix.protocol
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        with:
+          name: native-wheel-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dist
+      - name: Install downloaded native wheel
+        if: inputs.protocol == 'both' || inputs.protocol == matrix.protocol
         shell: bash
-        run: |
-          uv run --with maturin==1.16.0 maturin build --release --locked --manifest-path bindings/python/Cargo.toml --out dist
-          uv pip install --python .venv/Scripts/python.exe --no-deps dist/*.whl
+        run: uv pip install --python .venv/Scripts/python.exe --no-deps dist/*.whl
       - name: Capture and validate normal-Chrome candidate
+        if: inputs.protocol == 'both' || inputs.protocol == matrix.protocol
         shell: bash
         run: |
           CHROME_PATH=$(uv run python - <<'PY'
@@ -71,7 +116,7 @@ jobs:
           )
           uv run python -m tools.profile_lab.normal_chrome --execute --protocol "${{ matrix.protocol }}" --output "chrome-clean-candidate-${{ matrix.protocol }}" --chrome "$CHROME_PATH"
       - name: Upload sanitized experimental candidate
-        if: success()
+        if: success() && (inputs.protocol == 'both' || inputs.protocol == matrix.protocol)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: chrome-clean-candidate-${{ matrix.protocol }}-${{ github.run_id }}-${{ github.run_attempt }}
