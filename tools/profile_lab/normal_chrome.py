@@ -2,8 +2,8 @@
 
 Nothing in this module starts a browser or performs network I/O until the CLI's
 explicit ``--execute`` flag reaches :func:`run_candidate`.  Chrome itself is
-started with ``subprocess``; Playwright is used only to attach to the separate,
-debug-only headed clean-frame browser.  Raw recordings, browser profiles and CA
+started with ``subprocess``; the headed clean-frame is collected through a local
+data page and loopback POST without CDP.  Raw recordings, browser profiles and CA
 material stay in a temporary workspace and are removed before candidate export.
 """
 
@@ -19,8 +19,9 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
-import time
+import urllib.parse
 from collections.abc import Mapping
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from tools.profile_lab.jsd_clean_frame import COLLECTOR, validate_clean_frame
@@ -42,7 +43,7 @@ CANDIDATE_FILENAMES = {
 }
 PROFILE_NOTE = (
     "BuyTea experimental normal-Chrome candidate: headed (not headless); "
-    "debug-only CDP attach clean-frame; navigator.webdriver=false; "
+    "loopback data-page clean-frame without CDP; navigator.webdriver=false; "
     "not a production or stable identity."
 )
 
@@ -57,7 +58,6 @@ def chrome_arguments(
     user_data_dir: Path,
     target: str,
     proxy_address: str | None = None,
-    debug_port: int | None = None,
 ) -> list[str]:
     """Build normal headed Chrome arguments, never automation/headless flags."""
     arguments = [
@@ -78,10 +78,6 @@ def chrome_arguments(
                 "--ignore-certificate-errors",
             ]
         )
-    if debug_port is not None:
-        if not 0 <= debug_port <= 65535:
-            raise ValueError("debug port must be between 0 and 65535")
-        arguments.append(f"--remote-debugging-port={debug_port}")
     arguments.append(target)
     return arguments
 
@@ -232,67 +228,88 @@ async def capture_normal_session(
                 await proxy.stop()
 
 
-async def _devtools_port(user_data_dir: Path, process: subprocess.Popen[bytes]) -> int:
-    port_file = user_data_dir / "DevToolsActivePort"
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            raise NormalChromeError("Debug-only Chrome exited before CDP attach")
+def clean_frame_data_url(port: int) -> str:
+    """Build a local collector page that POSTs only to the selected loopback port."""
+    script = f"""(async () => {{
+      const captured = ({COLLECTOR})();
+      await fetch('http://127.0.0.1:{port}/capture', {{
+        method: 'POST',
+        mode: 'no-cors',
+        headers: {{'Content-Type': 'text/plain;charset=UTF-8'}},
+        body: JSON.stringify(captured)
+      }});
+    }})().catch(() => {{ document.body.textContent = 'capture-failed'; }});"""
+    document = f"<html><body><script>{script}</script></body></html>"
+    url = "data:text/html," + urllib.parse.quote(document, safe="")
+    if len(url) > 30000:
+        raise NormalChromeError("Clean-frame data URL exceeds the browser command-line limit")
+    return url
+
+
+class _LoopbackServer(ThreadingHTTPServer):
+    captured: dict[str, Any] | None = None
+
+
+class _LoopbackHandler(BaseHTTPRequestHandler):
+    def do_POST(self) -> None:  # noqa: N802 - stdlib handler API
+        if self.path != "/capture":
+            self.send_error(404)
+            return
         try:
-            lines = port_file.read_text(encoding="utf-8").splitlines()
-            port = int(lines[0])
-            if 1 <= port <= 65535:
-                return port
-        except (OSError, ValueError, IndexError):
-            pass
-        await asyncio.sleep(0.1)
-    raise NormalChromeError("Debug-only Chrome did not expose a loopback CDP port")
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self.send_error(400)
+            return
+        if length <= 0 or length > 2 * 1024 * 1024:
+            self.send_error(413)
+            return
+        try:
+            captured = json.loads(self.rfile.read(length))
+            if not isinstance(captured, dict):
+                raise ValueError("capture must be an object")
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+            self.send_error(400)
+            return
+        self.server.captured = captured  # type: ignore[attr-defined]
+        self.send_response(204)
+        self.end_headers()
+
+    def log_message(self, _format: str, *args: object) -> None:
+        return
 
 
 async def capture_clean_frame(
     chrome_path: str | None,
     raw_dir: Path,
-    *,
-    debug_port: int = 9445,
 ) -> dict[str, Any]:
-    """Attach over CDP to headed normal Chrome and run the existing collector."""
-    from playwright.async_api import async_playwright
-
+    """Collect a headed clean-frame through a local data page and loopback POST."""
     executable = _find_chrome(chrome_path)
-    user_data_dir = raw_dir / "debug-browser-profile"
     raw_dir.mkdir(parents=True, exist_ok=True)
-    arguments = chrome_arguments(
-        executable,
-        user_data_dir=user_data_dir,
-        target="about:blank",
-        debug_port=debug_port,
-    )
-    process = _spawn(arguments)
+    server = _LoopbackServer(("127.0.0.1", 0), _LoopbackHandler)
+    port = server.server_address[1]
+    process = None
     try:
-        port = await _devtools_port(user_data_dir, process)
-        async with async_playwright() as playwright:
-            browser = await playwright.chromium.connect_over_cdp(
-                f"http://127.0.0.1:{port}"
-            )
-            try:
-                pages = [
-                    page
-                    for context in browser.contexts
-                    for page in context.pages
-                    if page.url == "about:blank"
-                ]
-                if not pages:
-                    raise NormalChromeError("Debug-only Chrome has no headed blank page")
-                captured = await pages[0].evaluate(f"({COLLECTOR})()")
-                if captured.get("evidence", {}).get("cookieValueRead") is not False:
-                    raise NormalChromeError("Clean-frame collector cookie policy failed")
-                profile = captured["profile"]
-                require_clean_frame(profile)
-                return profile
-            finally:
-                await browser.close()
+        arguments = chrome_arguments(
+            executable,
+            user_data_dir=raw_dir / "clean-frame-browser-profile",
+            target=clean_frame_data_url(port),
+        )
+        process = _spawn(arguments)
+        await asyncio.wait_for(asyncio.to_thread(server.handle_request), timeout=60)
+        captured = server.captured
+        if captured is None:
+            raise NormalChromeError("Loopback clean-frame collector returned no profile")
+        if captured.get("evidence", {}).get("cookieValueRead") is not False:
+            raise NormalChromeError("Clean-frame collector cookie policy failed")
+        profile = captured["profile"]
+        require_clean_frame(profile)
+        return profile
+    except TimeoutError:
+        raise NormalChromeError("Loopback clean-frame collection timed out") from None
     finally:
-        await _stop_process(process)
+        server.server_close()
+        if process is not None:
+            await _stop_process(process)
 
 
 async def _turnstile_acceptance(
@@ -508,7 +525,7 @@ async def run_candidate(
                 "schema": "normal-chrome-candidate-evidence/v1",
                 "mode": "headed (not headless)",
                 "clean_frame": {
-                    "cdp": "debug-only attach",
+                    "transport": "loopback data page; no CDP",
                     "webdriver": False,
                     "validation": require_clean_frame(frame),
                 },

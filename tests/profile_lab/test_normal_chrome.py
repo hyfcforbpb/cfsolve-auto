@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -131,26 +130,30 @@ async def test_proxy_stops_even_when_chrome_process_cleanup_fails(
     assert proxy.stopped is True
 
 
-def test_debug_arguments_only_add_loopback_cdp_to_normal_chrome() -> None:
+def test_clean_frame_uses_loopback_data_url_without_debugging_or_automation() -> None:
+    source = Path(normal_chrome.__file__).read_text(encoding="utf-8")
+    assert "data:text/html," in source
+    assert "127.0.0.1" in source
+    assert "connect_over_cdp" not in source
+    assert "--remote-debugging-port" not in source
+    assert ".launch(" not in source
+    url = normal_chrome.clean_frame_data_url(54321)
+    assert url.startswith("data:text/html,")
+    assert "54321" in url
+    assert "cookieValueRead" in url
+
+
+def test_clean_frame_arguments_do_not_enable_debugging_or_automation() -> None:
     arguments = normal_chrome.chrome_arguments(
         "chrome.exe",
         user_data_dir=Path("isolated-profile"),
         target="about:blank",
-        debug_port=0,
     )
-    assert "--remote-debugging-port=0" in arguments
+    assert "--remote-debugging-port" not in " ".join(arguments)
     assert "--proxy-server" not in " ".join(arguments)
     assert "--no-sandbox" in arguments
     for forbidden in ("--enable-automation", "--headless"):
         assert forbidden not in arguments
-    source = Path(normal_chrome.__file__).read_text(encoding="utf-8")
-    assert "connect_over_cdp" in source
-    assert ".launch(" not in source
-
-
-def test_clean_frame_uses_the_fixed_debug_port_from_the_verified_normal_chrome_path() -> None:
-    signature = inspect.signature(normal_chrome.capture_clean_frame)
-    assert signature.parameters["debug_port"].default == 9445
 
 
 @pytest.mark.parametrize(
@@ -205,7 +208,7 @@ def test_compose_profile_uses_two_answers_and_inline_headed_clean_frame() -> Non
     assert profile["jsd_clean_frame"] == frame
     note = profile["jsd_profile_note"]
     assert isinstance(note, str)
-    for required in ("headed (not headless)", "debug-only", "webdriver=false", "BuyTea", "experimental"):
+    for required in ("headed (not headless)", "loopback", "without CDP", "webdriver=false", "BuyTea", "experimental"):
         assert required in note
 
 
