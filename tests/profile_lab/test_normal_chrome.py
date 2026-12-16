@@ -423,6 +423,36 @@ def test_capture_traffic_summary_distinguishes_unrecorded_posts_and_iframe_scope
     assert canary not in message
 
 
+def test_session_note_summary_identifies_non_utf8_posts_without_raw_notes(
+    tmp_path: Path,
+) -> None:
+    canary = "https://user:pass@example.test/private?token=secret"
+    session = tmp_path / "sessions" / "session-0000"
+    session.mkdir(parents=True)
+    (session / "session.json").write_text(json.dumps({
+        "complete": False,
+        "posts": [],
+        "notes": [
+            "the POST body is not UTF-8",
+            f"extracting the session params: {canary}",
+            f"another private failure: {canary}",
+        ],
+    }), encoding="utf-8")
+
+    summary = normal_chrome.capture_session_note_summary(tmp_path)
+    assert summary == {
+        "non_utf8_posts": 1,
+        "extraction_errors": 1,
+        "other_notes": 1,
+    }
+    with pytest.raises(normal_chrome.NormalChromeError) as error:
+        normal_chrome.require_complete_probe_session(tmp_path)
+    message = str(error.value)
+    assert "session_notes=non_utf8:1,extraction:1,other:1" in message
+    assert canary not in json.dumps(summary)
+    assert canary not in message
+
+
 def test_incomplete_error_without_chrome_log_reports_none(tmp_path: Path) -> None:
     assert normal_chrome.chrome_log_summary(tmp_path / "chrome.log") == {}
     with pytest.raises(normal_chrome.NormalChromeError) as error:
