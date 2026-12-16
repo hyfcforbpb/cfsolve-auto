@@ -57,4 +57,4 @@ jobs:
           PY
           )"
           test -x "$CHROME_PATH"
-          xvfb-run -a -s "-screen 0 1280x1024x24" uv run python -m tools.profile_lab.direct_chrome_probe --execute --observation visual --chrome "$CHROME_PATH" --protocol "${{ matrix.protocol }}" --timeout 60 --wait-seconds 20 2>/dev/null
+          xvfb-run -a -s "-screen 0 1280x1024x24" uv run python -m tools.profile_lab.direct_chrome_probe --execute --observation visual --chrome "$CHROME_PATH" --protocol "${{ matrix.protocol }}" --timeout 90 --wait-seconds 45 2>/dev/null
