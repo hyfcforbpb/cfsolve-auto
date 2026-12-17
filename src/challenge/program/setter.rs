@@ -372,8 +372,8 @@ impl<'a> SetterTemplates<'a> {
         self.map_parameters(script, function, callee, &call.arguments);
     }
 
-    /// Maps `setTimeout(callback, delay, ...args)`: `args` bind `callback`'s parameters. The
-    /// argument count must match exactly so a partial or overloaded forwarder is not guessed.
+    /// Maps `setTimeout(callback, delay, ...args)` pairwise to the callback's parameters.
+    /// Missing parameters are undefined and surplus arguments are ignored, so no values are guessed.
     fn record_timeout_aliases(
         &mut self,
         script: Script<'a>,
@@ -392,9 +392,6 @@ impl<'a> SetterTemplates<'a> {
             return;
         };
         let arguments = &call.arguments[2..];
-        if arguments.len() != function.params().items.len() {
-            return;
-        }
         // The callee binding lets finish() drop aliases that feed an encoder directly. An inline
         // callback is never a named encoder, so a placeholder global that matches nothing is safe.
         let callee = match callback.without_parentheses() {
