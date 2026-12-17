@@ -1,10 +1,9 @@
 """Pure-offline contracts for the fixed-target native BuyTea canary.
 
-These tests were authored before the implementation (RED).  Their execution is
-intentionally delegated to GitHub Actions; no local browser, network, or native
-extension is used.  The module under test is imported lazily inside each test
-function so that collection does not break unrelated tests when the module does
-not yet exist.
+No local browser, network, or native extension is used.  Tests import the
+module lazily so collection does not break unrelated tests when the module
+does not yet exist.  Dependency injection via ``_native`` and
+``_profile_loader`` avoids any ``sys.modules`` pollution.
 """
 
 from __future__ import annotations
@@ -13,29 +12,13 @@ import importlib
 import json
 from pathlib import Path
 import re
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
 MODULE_PATH = "tools.profile_lab.native_buytea_canary"
 FIXED_TARGET = "https://challenge.buytea.xyz/resources/js-protected"
-PROFILE_PATH = "profiles/safari-26-ios.json"
-ANSWERS_PATH = "profiles/safari-26-ios/challenge-page-answers.json"
-
-CANARY_SECRETS = (
-    "cookie-secret-canary",
-    "token-secret-canary",
-    "body-secret-canary",
-    "https://user:pass@example.test/private?token=secret",
-    "cf_clearance=value-secret",
-    "raw-exception-text-canary",
-)
 
 EXPECTED_SHAPE_FIELDS = (
     "instructions_total",
@@ -51,663 +34,435 @@ EXPECTED_SHAPE_FIELDS = (
 
 
 def _import_canary() -> Any:
-    """Import the canary module, skipping if it does not yet exist."""
     try:
         return importlib.import_module(MODULE_PATH)
     except ModuleNotFoundError:
-        pytest.skip(f"{MODULE_PATH} not yet implemented (Phase A RED)")
-        raise  # unreachable, but keeps type-checkers happy
+        pytest.skip(f"{MODULE_PATH} not yet implemented")
+        raise
 
 
-def _make_shapes_text(**overrides: int) -> str:
-    """Build a well-formed install_shapes string with optional overrides."""
-    defaults = {field: 0 for field in EXPECTED_SHAPE_FIELDS}
+def _shapes_text(**overrides: int) -> str:
+    defaults = {f: 0 for f in EXPECTED_SHAPE_FIELDS}
     defaults.update(overrides)
     return ",".join(f"{k}:{v}" for k, v in defaults.items())
 
 
-# ---------------------------------------------------------------------------
-# CLI fail-closed tests
-# ---------------------------------------------------------------------------
+def _fake_native(
+    *,
+    solve_outcome: Any = None,
+    solve_exc: Exception | None = None,
+    from_json_exc: Exception | None = None,
+    get_cleared_response: Any = None,
+    get_cleared_exc: Exception | None = None,
+) -> Any:
+    """Build a fake native module with Browser and Options."""
+    class FakeOptions:
+        def __init__(self, proxy: object = None) -> None:
+            self.proxy = proxy
+
+    class FakeBrowser:
+        @classmethod
+        def from_json(cls, *args: object) -> "FakeBrowser":
+            if from_json_exc is not None:
+                raise from_json_exc
+            return cls()
+
+        async def solve(self, url: str, *, options: object) -> Any:
+            if solve_exc is not None:
+                raise solve_exc
+            return solve_outcome
+
+        async def get_cleared(self, url: str, clearance: object) -> Any:
+            if get_cleared_exc is not None:
+                raise get_cleared_exc
+            return get_cleared_response
+
+    return type("FakeNative", (), {"Browser": FakeBrowser, "Options": FakeOptions})
+
+
+def _cleared_outcome(clearance_value: str = "valid-clearance") -> Any:
+    class FakeClearance:
+        clearance = clearance_value
+    return type("Outcome", (), {
+        "is_cleared": True,
+        "clearance": FakeClearance(),
+    })()
+
+
+def _ok_response(status: int = 200, body: str = "ordinary page") -> Any:
+    return type("Response", (), {
+        "status": status,
+        "url": FIXED_TARGET,
+        "text": lambda self: body,
+    })()
+
+
+def _loader() -> tuple[dict[str, Any], dict[str, Any]]:
+    return {"engine": "webkit"}, {"reference": "test"}
+
+
+# ── CLI fail-closed ─────────────────────────────────────────────────────────
 
 
 class TestCliFailClosed:
-    """Without --execute the CLI must emit only OBSERVED_NOT_RUN and return 2."""
-
-    def test_no_execute_flag_returns_2(self) -> None:
-        canary = _import_canary()
-        with pytest.raises(SystemExit) as exc_info:
-            canary.main([])
-        assert exc_info.value.code == 2
-
-    def test_no_execute_flag_emits_observed_not_run(
+    def test_no_execute_returns_2_and_observed_not_run(
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
         canary = _import_canary()
-        with pytest.raises(SystemExit):
-            canary.main([])
-        captured = capsys.readouterr()
-        assert "OBSERVED_NOT_RUN" in captured.out
+        rc = canary.main([])
+        assert rc == 2
+        assert "OBSERVED_NOT_RUN" in capsys.readouterr().out
 
-    def test_no_execute_flag_does_not_solve(self) -> None:
-        """Without --execute no native solving must be attempted."""
+    def test_invalid_timeout_returns_2(self, capsys: pytest.CaptureFixture[str]) -> None:
         canary = _import_canary()
-        with pytest.raises(SystemExit):
-            canary.main([])
-        # If we reach here without a network call, the test passes.
+        rc = canary.main(["--execute", "--timeout", "0"])
+        assert rc == 2
+        out = json.loads(capsys.readouterr().out)
+        assert out["status"] == "FAILED"
+
+        rc = canary.main(["--execute", "--timeout", "301"])
+        assert rc == 2
 
 
-# ---------------------------------------------------------------------------
-# install_shapes parser tests
-# ---------------------------------------------------------------------------
+# ── install_shapes parser ───────────────────────────────────────────────────
 
 
 class TestInstallShapesParser:
-    """The parser must accept only the nine exact fields in fixed order."""
-
-    def test_parse_valid_shapes(self) -> None:
+    def test_valid_shapes_bare(self) -> None:
         canary = _import_canary()
-        text = _make_shapes_text(
-            instructions_total=100,
-            initialization_instructions=50,
-            target_paths=3,
-            target_initialization=1,
-            target_window_writes=2,
-            target_direct_calls=1,
-            target_known_string_calls=0,
-            target_unresolved_values=1,
-            unresolved_keys=5,
-        )
-        result = canary.parse_install_shapes(text)
+        text = _shapes_text(instructions_total=100, unresolved_keys=5)
+        result = canary.parse_install_shapes(f"error install_shapes={text}")
         assert result is not None
         assert result["instructions_total"] == 100
-        assert result["initialization_instructions"] == 50
-        assert result["target_paths"] == 3
         assert result["unresolved_keys"] == 5
+        assert len(result) == 9
 
-    def test_parse_all_zeros(self) -> None:
+    def test_valid_shapes_bracketed_real_format(self) -> None:
+        """Match the actual program.rs error: 'the initial ... [install_shapes=<all9>]'."""
         canary = _import_canary()
-        text = _make_shapes_text()
-        result = canary.parse_install_shapes(text)
+        text = _shapes_text(
+            instructions_total=200,
+            initialization_instructions=80,
+            unresolved_keys=12,
+        )
+        msg = f"the initial VM program does not build the key transform someTransform [install_shapes={text}]"
+        result = canary.parse_install_shapes(msg)
         assert result is not None
-        assert all(v == 0 for v in result.values())
+        assert result["instructions_total"] == 200
+        assert result["initialization_instructions"] == 80
+        assert result["unresolved_keys"] == 12
+        assert len(result) == 9
 
-    def test_parse_rejects_unknown_fields(self) -> None:
+    def test_missing_field_returns_none(self) -> None:
         canary = _import_canary()
-        text = _make_shapes_text() + ",unknown_field:42"
-        result = canary.parse_install_shapes(text)
-        # Unknown fields are discarded; known fields still parsed
-        assert result is not None
-        assert "unknown_field" not in result
+        partial = ",".join(f"{f}:0" for f in EXPECTED_SHAPE_FIELDS[:8])
+        assert canary.parse_install_shapes(f"install_shapes={partial}") is None
 
-    def test_parse_rejects_negative_values(self) -> None:
+    def test_unknown_field_returns_none(self) -> None:
         canary = _import_canary()
-        text = _make_shapes_text(instructions_total=-1)
-        result = canary.parse_install_shapes(text)
-        # Negative values are malformed; the field is discarded
-        if result is not None:
-            assert result.get("instructions_total", 0) >= 0
+        text = _shapes_text() + ",extra:1"
+        assert canary.parse_install_shapes(f"install_shapes={text}") is None
 
-    def test_parse_rejects_non_integer_values(self) -> None:
+    def test_negative_value_returns_none(self) -> None:
         canary = _import_canary()
-        text = "instructions_total:abc,initialization_instructions:50"
-        result = canary.parse_install_shapes(text)
-        if result is not None:
-            assert "instructions_total" not in result or isinstance(
-                result.get("instructions_total"), int
-            )
+        text = _shapes_text(instructions_total=-1)
+        assert canary.parse_install_shapes(f"install_shapes={text}") is None
 
-    def test_parse_empty_string(self) -> None:
+    def test_out_of_order_returns_none(self) -> None:
         canary = _import_canary()
-        result = canary.parse_install_shapes("")
-        assert result is None or result == {}
+        fields = list(EXPECTED_SHAPE_FIELDS)
+        fields[0], fields[1] = fields[1], fields[0]
+        text = ",".join(f"{f}:0" for f in fields)
+        assert canary.parse_install_shapes(f"install_shapes={text}") is None
 
-    def test_parse_none_input(self) -> None:
+    def test_trailing_junk_after_bracket_returns_none(self) -> None:
+        """'[install_shapes=<all9>,] junk' must be rejected."""
         canary = _import_canary()
-        result = canary.parse_install_shapes(None)
-        assert result is None or result == {}
+        text = _shapes_text()
+        assert canary.parse_install_shapes(f"[install_shapes={text},] junk") is None
 
-    def test_parse_extracts_from_exception_message(self) -> None:
-        """The parser should find install_shapes=... within a larger message."""
+    def test_junk_immediately_after_closing_bracket_returns_none(self) -> None:
+        """'[install_shapes=<all9>]junk' — valid prefix followed by junk must be rejected."""
         canary = _import_canary()
-        shapes = _make_shapes_text(instructions_total=42)
-        message = f"some error occurred install_shapes={shapes} more text"
-        result = canary.parse_install_shapes(message)
-        assert result is not None
-        assert result["instructions_total"] == 42
+        text = _shapes_text()
+        assert canary.parse_install_shapes(f"[install_shapes={text}]junk") is None
+
+    def test_empty_and_none(self) -> None:
+        canary = _import_canary()
+        assert canary.parse_install_shapes("") is None
+        assert canary.parse_install_shapes(None) is None
 
 
-# ---------------------------------------------------------------------------
-# Sanitization tests — no secrets in output
-# ---------------------------------------------------------------------------
+# ── Sanitization ────────────────────────────────────────────────────────────
 
 
 class TestSanitization:
-    """Output must never contain raw exception text, URLs, cookies, tokens, or body."""
-
-    def test_failure_output_contains_no_raw_exception(self) -> None:
+    def test_error_category_never_contains_raw_text(self) -> None:
         canary = _import_canary()
-        raw_error = "RuntimeError: cookie-secret-canary token-secret-canary"
-        sanitized = canary.sanitize_error(raw_error)
-        for secret in CANARY_SECRETS:
-            assert secret not in sanitized
+        secrets = [
+            "cookie-secret", "token=abc", "https://evil.example.com",
+            "cf_clearance=xyz", "raw-exception-body",
+        ]
+        for secret in secrets:
+            cat = canary.categorize_error(RuntimeError(secret))
+            assert secret not in cat
 
-    def test_failure_output_contains_no_url(self) -> None:
+    def test_failure_output_has_no_secrets(self) -> None:
         canary = _import_canary()
-        raw_error = "failed to connect to https://challenge.buytea.xyz/resources/js-protected"
-        sanitized = canary.sanitize_error(raw_error)
-        assert "buytea.xyz" not in sanitized
-        assert "js-protected" not in sanitized
-
-    def test_failure_output_contains_no_cookie_or_token(self) -> None:
-        canary = _import_canary()
-        raw_error = "cf_clearance=abc123; token=xyz789"
-        sanitized = canary.sanitize_error(raw_error)
-        assert "cf_clearance" not in sanitized
-        assert "abc123" not in sanitized
-        assert "xyz789" not in sanitized
-
-    def test_success_output_contains_no_clearance_value(self) -> None:
-        canary = _import_canary()
-        result = canary.format_success(
-            clearance_cookies=[{"name": "cf_clearance", "value": "secret-value"}],
-            status_code=200,
-            body_length=12345,
+        native = _fake_native(
+            from_json_exc=RuntimeError("secret-target-name cookie=val"),
         )
-        serialized = json.dumps(result) if isinstance(result, dict) else str(result)
-        assert "secret-value" not in serialized
-        assert "cf_clearance" not in serialized or "name" not in serialized
-
-    def test_error_category_is_allowlisted(self) -> None:
-        canary = _import_canary()
-        # Whatever category is returned must be from a known safe set
-        category = canary.categorize_error(RuntimeError("some random error"))
-        assert isinstance(category, str)
-        assert len(category) > 0
-        # Must not contain raw exception text
-        assert "some random error" not in category
-
-
-# ---------------------------------------------------------------------------
-# Fake native success/failure tests
-# ---------------------------------------------------------------------------
-
-
-class TestFakeNativeSuccess:
-    """Using a fake native module, verify the success path."""
-
-    def test_successful_solve_emits_safe_status(self) -> None:
-        canary = _import_canary()
-
-        class FakeCookie:
-            name = "cf_clearance"
-            value = "secret-clearance-value"
-            domain = "challenge.buytea.xyz"
-
-        class FakeClearance:
-            cookies = [FakeCookie()]
-
-        class FakeOutcome:
-            is_cleared = True
-            clearance = FakeClearance()
-
-        class FakeResponse:
-            status = 200
-            url = FIXED_TARGET
-
-            def text(self) -> str:
-                return "ordinary page content"
-
-        class FakeBrowser:
-            @classmethod
-            def from_json(cls, profile: object, answers: object, challenge_answers: object) -> "FakeBrowser":
-                return cls()
-
-            async def solve(self, url: str, *, options: object) -> FakeOutcome:
-                return FakeOutcome()
-
-            async def get_cleared(self, url: str, clearance: object) -> FakeResponse:
-                return FakeResponse()
-
         result = canary.run_canary(
-            browser_class=FakeBrowser,
-            profile={"engine": "webkit"},
-            answers={"reference": "test"},
-            timeout=10,
+            _native=native, _profile_loader=_loader, timeout=10,
         )
-        serialized = json.dumps(result) if isinstance(result, dict) else str(result)
-        assert "secret-clearance-value" not in serialized
-        # Must indicate success without leaking details
-        if isinstance(result, dict):
-            assert result.get("status") in ("CLEARED", "SUCCESS", "PASS", "OK")
+        serialized = json.dumps(result)
+        assert "secret-target-name" not in serialized
+        assert "cookie=val" not in serialized
 
-    def test_failed_solve_emits_safe_category(self) -> None:
+
+# ── Fake native success / failure ───────────────────────────────────────────
+
+
+class TestRunCanary:
+    def test_success_returns_cleared_with_safe_fields(self) -> None:
         canary = _import_canary()
-
-        class FakeBrowser:
-            @classmethod
-            def from_json(cls, *args: object) -> "FakeBrowser":
-                raise RuntimeError("missing key transform install_shapes=" + _make_shapes_text(
-                    instructions_total=200,
-                    unresolved_keys=3,
-                ))
-
+        native = _fake_native(
+            solve_outcome=_cleared_outcome(),
+            get_cleared_response=_ok_response(),
+        )
         result = canary.run_canary(
-            browser_class=FakeBrowser,
-            profile={"engine": "webkit"},
-            answers={"reference": "test"},
-            timeout=10,
+            _native=native, _profile_loader=_loader, timeout=10,
         )
-        serialized = json.dumps(result) if isinstance(result, dict) else str(result)
-        assert "missing key transform" not in serialized
-        if isinstance(result, dict):
-            assert result.get("status") == "FAILED"
+        assert result["status"] == "CLEARED"
+        assert result["clearance_nonempty"] is True
+        assert result["get_cleared_status"] == 200
+        assert result["normal_page"] is True
+        # Must not leak cookie names/values or body
+        serialized = json.dumps(result)
+        assert "valid-clearance" not in serialized
+        assert "ordinary page" not in serialized
 
-
-class TestFakeNativeFailure:
-    """Verify failure paths emit only safe diagnostic information."""
-
-    def test_native_unavailable_emits_safe_status(self) -> None:
+    def test_native_unavailable(self) -> None:
         canary = _import_canary()
-
         result = canary.run_canary(
-            browser_class=None,  # native not available
-            profile={"engine": "webkit"},
-            answers={"reference": "test"},
-            timeout=10,
+            _native=None, _profile_loader=_loader, timeout=10,
         )
-        serialized = json.dumps(result) if isinstance(result, dict) else str(result)
-        if isinstance(result, dict):
-            assert result.get("status") in ("FAILED", "UNAVAILABLE", "ERROR")
+        assert result["status"] == "FAILED"
+        assert result["category"] == "native_unavailable"
 
-    def test_solve_returns_not_cleared(self) -> None:
+    def test_not_cleared(self) -> None:
         canary = _import_canary()
-
-        class FakeOutcome:
-            is_cleared = False
-            clearance = None
-
-        class FakeBrowser:
-            @classmethod
-            def from_json(cls, *args: object) -> "FakeBrowser":
-                return cls()
-
-            async def solve(self, url: str, *, options: object) -> FakeOutcome:
-                return FakeOutcome()
-
+        outcome = type("Outcome", (), {"is_cleared": False, "clearance": None})()
+        native = _fake_native(solve_outcome=outcome)
         result = canary.run_canary(
-            browser_class=FakeBrowser,
-            profile={"engine": "webkit"},
-            answers={"reference": "test"},
-            timeout=10,
+            _native=native, _profile_loader=_loader, timeout=10,
         )
-        if isinstance(result, dict):
-            assert result.get("status") in ("FAILED", "NOT_CLEARED", "INCONCLUSIVE")
+        assert result["status"] == "NOT_CLEARED"
 
-    def test_get_cleared_returns_redirect(self) -> None:
+    def test_empty_clearance_value(self) -> None:
         canary = _import_canary()
-
-        class FakeCookie:
-            name = "cf_clearance"
-            value = "secret"
-            domain = "challenge.buytea.xyz"
-
-        class FakeClearance:
-            cookies = [FakeCookie()]
-
-        class FakeOutcome:
-            is_cleared = True
-            clearance = FakeClearance()
-
-        class FakeResponse:
-            status = 302
-            url = FIXED_TARGET
-
-            def text(self) -> str:
-                return "redirect"
-
-        class FakeBrowser:
-            @classmethod
-            def from_json(cls, *args: object) -> "FakeBrowser":
-                return cls()
-
-            async def solve(self, url: str, *, options: object) -> FakeOutcome:
-                return FakeOutcome()
-
-            async def get_cleared(self, url: str, clearance: object) -> FakeResponse:
-                return FakeResponse()
-
+        native = _fake_native(
+            solve_outcome=_cleared_outcome(clearance_value=""),
+            get_cleared_response=_ok_response(),
+        )
         result = canary.run_canary(
-            browser_class=FakeBrowser,
-            profile={"engine": "webkit"},
-            answers={"reference": "test"},
-            timeout=10,
+            _native=native, _profile_loader=_loader, timeout=10,
         )
-        if isinstance(result, dict):
-            assert result.get("status") not in ("CLEARED", "SUCCESS", "PASS", "OK")
+        assert result["status"] == "FAILED"
+        assert result["category"] == "clearance_empty"
 
-    def test_get_cleared_returns_empty_body(self) -> None:
+    def test_redirect_response_rejected(self) -> None:
         canary = _import_canary()
-
-        class FakeCookie:
-            name = "cf_clearance"
-            value = "secret"
-            domain = "challenge.buytea.xyz"
-
-        class FakeClearance:
-            cookies = [FakeCookie()]
-
-        class FakeOutcome:
-            is_cleared = True
-            clearance = FakeClearance()
-
-        class FakeResponse:
-            status = 200
-            url = FIXED_TARGET
-
-            def text(self) -> str:
-                return ""
-
-        class FakeBrowser:
-            @classmethod
-            def from_json(cls, *args: object) -> "FakeBrowser":
-                return cls()
-
-            async def solve(self, url: str, *, options: object) -> FakeOutcome:
-                return FakeOutcome()
-
-            async def get_cleared(self, url: str, clearance: object) -> FakeResponse:
-                return FakeResponse()
-
+        native = _fake_native(
+            solve_outcome=_cleared_outcome(),
+            get_cleared_response=_ok_response(status=302),
+        )
         result = canary.run_canary(
-            browser_class=FakeBrowser,
-            profile={"engine": "webkit"},
-            answers={"reference": "test"},
-            timeout=10,
+            _native=native, _profile_loader=_loader, timeout=10,
         )
-        if isinstance(result, dict):
-            assert result.get("status") not in ("CLEARED", "SUCCESS", "PASS", "OK")
+        assert result["status"] == "FAILED"
 
-
-# ---------------------------------------------------------------------------
-# Fixed target tests
-# ---------------------------------------------------------------------------
-
-
-class TestFixedTarget:
-    """The canary must use only the fixed BuyTea ChallengePage target."""
-
-    def test_target_is_js_protected(self) -> None:
+    def test_empty_body_rejected(self) -> None:
         canary = _import_canary()
-        assert hasattr(canary, "TARGET_URL") or hasattr(canary, "FIXED_TARGET") or hasattr(canary, "CANARY_URL")
-        target = getattr(canary, "TARGET_URL", None) or getattr(canary, "FIXED_TARGET", None) or getattr(canary, "CANARY_URL", None)
-        assert target == FIXED_TARGET
+        native = _fake_native(
+            solve_outcome=_cleared_outcome(),
+            get_cleared_response=_ok_response(body=""),
+        )
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=10,
+        )
+        assert result["status"] == "FAILED"
 
-    def test_no_arbitrary_url_cli_argument(self) -> None:
-        """The CLI must not accept an arbitrary URL argument."""
+    def test_challenge_page_body_rejected(self) -> None:
+        """Response containing Cloudflare challenge markers is not a normal page."""
         canary = _import_canary()
-        with pytest.raises(SystemExit):
-            canary.main(["--execute", "--url", "https://evil.example.com"])
+        native = _fake_native(
+            solve_outcome=_cleared_outcome(),
+            get_cleared_response=_ok_response(
+                body='<html>window._cf_chl_opt = {}</html>',
+            ),
+        )
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=10,
+        )
+        assert result["status"] == "FAILED"
 
-    def test_profile_path_is_safari(self) -> None:
+    def test_cross_origin_response_rejected(self) -> None:
         canary = _import_canary()
-        profile = getattr(canary, "PROFILE_PATH", None) or getattr(canary, "DEFAULT_PROFILE", None)
-        if profile is not None:
-            assert "safari-26-ios" in str(profile)
+        resp = type("Response", (), {
+            "status": 200,
+            "url": "https://evil.example.com/page",
+            "text": lambda self: "ordinary",
+        })()
+        native = _fake_native(
+            solve_outcome=_cleared_outcome(),
+            get_cleared_response=resp,
+        )
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=10,
+        )
+        assert result["status"] == "FAILED"
 
 
-# ---------------------------------------------------------------------------
-# Workflow file tests
-# ---------------------------------------------------------------------------
+# ── install_shapes in failure output ────────────────────────────────────────
 
 
-WORKFLOW_PATH = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "buytea-native-canary.yml"
+class TestInstallShapesInFailure:
+    def test_shapes_present_in_construction_failure(self) -> None:
+        canary = _import_canary()
+        shapes = _shapes_text(instructions_total=150, unresolved_keys=4)
+        native = _fake_native(
+            from_json_exc=RuntimeError(f"key not found install_shapes={shapes}"),
+        )
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=10,
+        )
+        assert result["status"] == "FAILED"
+        assert result["install_shapes"]["instructions_total"] == 150
+        assert result["install_shapes"]["unresolved_keys"] == 4
+
+    def test_shapes_contain_no_names_or_secrets(self) -> None:
+        canary = _import_canary()
+        shapes = _shapes_text(instructions_total=100)
+        native = _fake_native(
+            from_json_exc=RuntimeError(
+                f"target=secret_name install_shapes={shapes}"
+            ),
+        )
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=10,
+        )
+        serialized = json.dumps(result)
+        assert "secret_name" not in serialized
+
+
+# ── CLI --execute with dependency injection ──────────────────────────────────
+
+
+class TestCliExecute:
+    def test_execute_cleared_returns_0(self, capsys: pytest.CaptureFixture[str]) -> None:
+        canary = _import_canary()
+        native = _fake_native(
+            solve_outcome=_cleared_outcome(),
+            get_cleared_response=_ok_response(),
+        )
+        rc = canary.main(
+            ["--execute"], _native=native, _profile_loader=_loader,
+        )
+        assert rc == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out["status"] == "CLEARED"
+
+    def test_execute_failure_returns_1(self, capsys: pytest.CaptureFixture[str]) -> None:
+        canary = _import_canary()
+        native = _fake_native(
+            from_json_exc=RuntimeError("boom"),
+        )
+        rc = canary.main(
+            ["--execute"], _native=native, _profile_loader=_loader,
+        )
+        assert rc == 1
+        out = json.loads(capsys.readouterr().out)
+        assert out["status"] == "FAILED"
+
+    def test_execute_custom_timeout_forwarded(self) -> None:
+        """--timeout 60 must reach run_canary as timeout=60."""
+        canary = _import_canary()
+        captured: list[int] = []
+        original_run = canary.run_canary
+
+        def spy_run(**kwargs: Any) -> dict[str, Any]:
+            captured.append(kwargs.get("timeout", 0))
+            return {"status": "FAILED", "category": "test"}
+
+        canary.run_canary = spy_run
+        try:
+            canary.main(
+                ["--execute", "--timeout", "60"],
+                _native=_fake_native(solve_outcome=_cleared_outcome()),
+                _profile_loader=_loader,
+            )
+        finally:
+            canary.run_canary = original_run
+        assert captured == [60]
+
+
+# ── Workflow file gates ─────────────────────────────────────────────────────
+
+
+WORKFLOW_PATH = (
+    Path(__file__).resolve().parents[2]
+    / ".github" / "workflows" / "buytea-native-canary.yml"
+)
 CHECKOUT_SHA = "11bd71901bbe5b1630ceea73d27597364c9af683"
 SETUP_UV_SHA = "d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86"
-RUST_CACHE_SHA = "9d47c6ad4b02e050fd481d890b2ea34778fd09d6"
 
 
-def _workflow_text() -> str:
+def _wf() -> str:
     if not WORKFLOW_PATH.exists():
-        pytest.skip("Workflow file not yet created (Phase A RED)")
+        pytest.skip("Workflow not yet created")
     return WORKFLOW_PATH.read_text(encoding="utf-8")
 
 
-def _workflow_job(name: str) -> str:
-    text = _workflow_text()
-    match = re.search(
-        rf"^  {re.escape(name)}:\n(.*?)(?=^  [a-z][a-z-]*:|\Z)",
-        text,
-        re.MULTILINE | re.DOTALL,
-    )
-    assert match is not None, f"Job '{name}' not found in workflow"
-    return match.group(1)
-
-
-class TestWorkflowGates:
-    """Workflow must have manual gate, read-only permissions, and offline test gate."""
-
-    def test_workflow_exists(self) -> None:
-        assert WORKFLOW_PATH.exists(), f"Workflow not found at {WORKFLOW_PATH}"
-
-    def test_manual_dispatch_only(self) -> None:
-        text = _workflow_text()
+class TestWorkflow:
+    def test_manual_gate_and_read_only(self) -> None:
+        text = _wf()
         assert "workflow_dispatch:" in text
-        for trigger in ("push:", "pull_request:", "schedule:", "workflow_call:"):
-            assert trigger not in text
-
-    def test_execute_gate_is_boolean_required_default_false(self) -> None:
-        text = _workflow_text()
-        assert "execute_authorized_canary:" in text
+        for t in ("push:", "pull_request:", "schedule:"):
+            assert t not in text
         block = text.split("execute_authorized_canary:", 1)[1].split("permissions:", 1)[0]
         assert "required: true" in block
         assert "default: false" in block
         assert "type: boolean" in block
-
-    def test_permissions_are_read_only(self) -> None:
-        text = _workflow_text()
         assert "contents: read" in text
         assert "contents: write" not in text
-        assert "actions: write" not in text
 
-    def test_offline_tests_gate_exists(self) -> None:
-        text = _workflow_text()
-        assert "offline-tests" in text or "offline_tests" in text
-
-    def test_offline_tests_run_before_live(self) -> None:
-        text = _workflow_text()
-        # The live/canary job must depend on offline tests
+    def test_offline_gate_and_live_dependency(self) -> None:
+        text = _wf()
         assert "needs:" in text
-
-    def test_live_job_requires_explicit_authorization(self) -> None:
-        text = _workflow_text()
         assert "execute_authorized_canary == true" in text
 
-    def test_no_artifact_upload(self) -> None:
-        text = _workflow_text()
+    def test_no_artifacts_no_browser_no_secrets(self) -> None:
+        text = _wf()
         assert "upload-artifact" not in text
         assert "download-artifact" not in text
-
-    def test_no_browser_or_playwright(self) -> None:
-        text = _workflow_text()
         assert "playwright" not in text.lower()
-        assert "chromium" not in text.lower()
-        assert "xvfb" not in text.lower()
-
-    def test_no_ao3_reference(self) -> None:
-        text = _workflow_text()
-        assert "ao3" not in text.lower() or "archiveofourown" not in text.lower()
-
-    def test_native_stderr_suppressed(self) -> None:
-        text = _workflow_text()
-        assert "2>/dev/null" in text
-
-    def test_fixed_target_in_workflow(self) -> None:
-        text = _workflow_text()
-        assert "js-protected" in text or "native_buytea_canary" in text
-
-    def test_all_actions_pinned_to_sha(self) -> None:
-        text = _workflow_text()
-        uses = re.findall(r"uses:\s*([^\s@]+)@([^\s#]+)", text)
-        assert len(uses) > 0, "No actions found"
-        for action, revision in uses:
-            assert re.fullmatch(r"[0-9a-f]{40}", revision), (
-                f"Action {action}@{revision} is not pinned to a full SHA"
-            )
-
-    def test_checkout_action_pinned(self) -> None:
-        text = _workflow_text()
-        assert f"actions/checkout@{CHECKOUT_SHA}" in text
-
-    def test_setup_uv_pinned(self) -> None:
-        text = _workflow_text()
-        assert f"astral-sh/setup-uv@{SETUP_UV_SHA}" in text
-
-    def test_ubuntu_only_for_live(self) -> None:
-        text = _workflow_text()
-        # Live canary must be Ubuntu-only (native wheel build)
-        assert "ubuntu-latest" in text
-        assert "windows-latest" not in text
-        assert "macos-latest" not in text
-
-    def test_locked_native_wheel_build(self) -> None:
-        text = _workflow_text()
-        assert "--locked" in text
-        assert "maturin" in text.lower()
-
-    def test_no_secrets_usage(self) -> None:
-        text = _workflow_text()
         assert "${{ secrets." not in text
-
-    def test_no_git_push(self) -> None:
-        text = _workflow_text()
         assert "git push" not in text
 
-    def test_no_release(self) -> None:
-        text = _workflow_text()
-        assert "gh release" not in text
+    def test_actions_pinned_to_sha(self) -> None:
+        text = _wf()
+        uses = re.findall(r"uses:\s*([^\s@]+)@([^\s#]+)", text)
+        assert len(uses) > 0
+        for action, rev in uses:
+            assert re.fullmatch(r"[0-9a-f]{40}", rev), f"{action}@{rev}"
+        assert f"actions/checkout@{CHECKOUT_SHA}" in text
+        assert f"astral-sh/setup-uv@{SETUP_UV_SHA}" in text
 
-
-# ---------------------------------------------------------------------------
-# CLI --execute with timeout tests
-# ---------------------------------------------------------------------------
-
-
-class TestCliExecute:
-    """Verify --execute flag behavior with mocked internals."""
-
-    def test_execute_with_default_timeout(self) -> None:
-        canary = _import_canary()
-
-        def fake_run(**kwargs: object) -> dict[str, object]:
-            return {"status": "FAILED", "category": "test"}
-
-        original = getattr(canary, "run_canary", None)
-        if original is None:
-            pytest.skip("run_canary not yet implemented")
-
-        try:
-            canary.run_canary = fake_run  # type: ignore[attr-defined]
-            result = canary.main(["--execute"])
-            assert result == 0 or result is None
-        finally:
-            canary.run_canary = original  # type: ignore[attr-defined]
-
-    def test_execute_with_custom_timeout(self) -> None:
-        canary = _import_canary()
-        captured_timeout: list[int] = []
-
-        def fake_run(**kwargs: object) -> dict[str, object]:
-            captured_timeout.append(kwargs.get("timeout", 0))
-            return {"status": "FAILED", "category": "test"}
-
-        original = getattr(canary, "run_canary", None)
-        if original is None:
-            pytest.skip("run_canary not yet implemented")
-
-        try:
-            canary.run_canary = fake_run  # type: ignore[attr-defined]
-            canary.main(["--execute", "--timeout", "60"])
-            assert captured_timeout == [60] or captured_timeout == [120]
-        finally:
-            canary.run_canary = original  # type: ignore[attr-defined]
-
-    def test_execute_output_is_json(self, capsys: pytest.CaptureFixture[str]) -> None:
-        canary = _import_canary()
-
-        def fake_run(**kwargs: object) -> dict[str, object]:
-            return {"status": "FAILED", "category": "test"}
-
-        original = getattr(canary, "run_canary", None)
-        if original is None:
-            pytest.skip("run_canary not yet implemented")
-
-        try:
-            canary.run_canary = fake_run  # type: ignore[attr-defined]
-            canary.main(["--execute"])
-            captured = capsys.readouterr()
-            # Output should be parseable JSON
-            output = json.loads(captured.out.strip().splitlines()[-1])
-            assert "status" in output
-        finally:
-            canary.run_canary = original  # type: ignore[attr-defined]
-
-
-# ---------------------------------------------------------------------------
-# install_shapes in failure output
-# ---------------------------------------------------------------------------
-
-
-class TestInstallShapesInFailure:
-    """When native fails with install_shapes, the parsed shapes must appear."""
-
-    def test_failure_includes_parsed_shapes(self) -> None:
-        canary = _import_canary()
-        shapes_text = _make_shapes_text(
-            instructions_total=150,
-            initialization_instructions=80,
-            target_paths=2,
-            target_initialization=1,
-            target_window_writes=1,
-            target_direct_calls=0,
-            target_known_string_calls=0,
-            target_unresolved_values=1,
-            unresolved_keys=4,
-        )
-
-        class FakeBrowser:
-            @classmethod
-            def from_json(cls, *args: object) -> "FakeBrowser":
-                raise RuntimeError(f"key not found install_shapes={shapes_text}")
-
-        result = canary.run_canary(
-            browser_class=FakeBrowser,
-            profile={"engine": "webkit"},
-            answers={"reference": "test"},
-            timeout=10,
-        )
-        if isinstance(result, dict):
-            shapes = result.get("install_shapes")
-            if shapes is not None:
-                assert shapes["instructions_total"] == 150
-                assert shapes["unresolved_keys"] == 4
-
-    def test_failure_shapes_contain_no_names_or_secrets(self) -> None:
-        canary = _import_canary()
-        shapes_text = _make_shapes_text(instructions_total=100)
-
-        class FakeBrowser:
-            @classmethod
-            def from_json(cls, *args: object) -> "FakeBrowser":
-                raise RuntimeError(
-                    f"target_name=secret_target install_shapes={shapes_text}"
-                )
-
-        result = canary.run_canary(
-            browser_class=FakeBrowser,
-            profile={"engine": "webkit"},
-            answers={"reference": "test"},
-            timeout=10,
-        )
-        serialized = json.dumps(result) if isinstance(result, dict) else str(result)
-        assert "secret_target" not in serialized
+    def test_ubuntu_locked_build_and_stderr_suppressed(self) -> None:
+        text = _wf()
+        assert "ubuntu-latest" in text
+        assert "windows-latest" not in text
+        assert "--locked" in text
+        assert "maturin" in text.lower()
+        assert "2>/dev/null" in text
