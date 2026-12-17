@@ -203,6 +203,7 @@ pub(crate) struct Branching {
 mod tests {
     use super::*;
     use crate::js::ast::ParsedScript;
+    use crate::vm::session::Layout;
 
     #[test]
     fn slot_and_scoped_handlers_receive_the_same_numeric_arguments() {
@@ -211,7 +212,13 @@ mod tests {
             "function handler(machine, a, b) { machine.answer = a * 10 + b; }",
         )
         .unwrap();
-        let session = Session::empty(parsed.script());
+        let mut session = Session::empty(parsed.script());
+        session.layout = Layout {
+            pc: 240,
+            key: 241,
+            program: 242,
+            cells: 243,
+        };
         let program = [];
         let fields = HashMap::default();
         let decrypted = Decrypted::default();

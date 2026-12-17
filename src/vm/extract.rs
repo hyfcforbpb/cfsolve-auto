@@ -1609,7 +1609,7 @@ mod tests {
             .unwrap();
         let dispatch = DispatchLoop {
             function: dispatch,
-            arguments: Vec::new(),
+            arguments: vec![Argument::Machine],
         };
         let mut opcodes = handlers(script, &functions, &dispatch)?
             .into_keys()
@@ -1633,7 +1633,7 @@ mod tests {
             .unwrap();
         let dispatch = DispatchLoop {
             function: dispatch,
-            arguments: Vec::new(),
+            arguments: vec![Argument::Machine],
         };
         let handlers = handlers(script, &functions, &dispatch).unwrap();
         inspect(&handlers)
