@@ -156,6 +156,16 @@ impl<'a> BackwardTemplates<'a> {
             })
             .collect();
         diagnostics.send_anchors = anchors.len();
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "backward graph calls={} anchors={} writes={} creations={} callables={} functions={}",
+            self.graph.calls.len(),
+            anchors.len(),
+            self.graph.writes.len(),
+            self.graph.creations.len(),
+            self.graph.callables.len(),
+            self.graph.functions.len(),
+        );
         for anchor in anchors {
             let argument = anchor.call.arguments[0].as_expression().expect("filtered above");
             let context = Context { scope: anchor.scope, before: anchor.order, bindings: &[] };
