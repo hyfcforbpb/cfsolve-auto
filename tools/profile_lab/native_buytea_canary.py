@@ -41,6 +41,20 @@ SHAPE_FIELDS = (
     "unresolved_keys",
 )
 
+TEMPLATE_FIELDS = (
+    "writes",
+    "creations",
+    "encoder_inputs",
+    "aliases",
+    "objects",
+    "created_objects",
+    "consumed_objects",
+    "challenged_objects",
+    "eligible",
+    "literal",
+    "candidates",
+)
+
 STAGE2_TEMPLATE_FIELDS = (
     "functions",
     "publications",
@@ -135,6 +149,11 @@ def parse_install_shapes(text: str | None) -> dict[str, int] | None:
     return _parse_fixed_shapes(text, "install_shapes", SHAPE_FIELDS)
 
 
+def parse_template_shapes(text: str | None) -> dict[str, int] | None:
+    """Extract the exact eleven initial AST-template counters."""
+    return _parse_fixed_shapes(text, "template_shapes", TEMPLATE_FIELDS)
+
+
 def parse_stage2_template_shapes(text: str | None) -> dict[str, int] | None:
     """Extract the exact eight stage2 payload-recovery counters."""
     return _parse_fixed_shapes(text, "stage2_template_shapes", STAGE2_TEMPLATE_FIELDS)
@@ -177,6 +196,9 @@ def _failure(exc: BaseException) -> dict[str, Any]:
     shapes = parse_install_shapes(str(exc))
     if shapes is not None:
         result["install_shapes"] = shapes
+    initial_shapes = parse_template_shapes(str(exc))
+    if initial_shapes is not None:
+        result["template_shapes"] = initial_shapes
     template_shapes = parse_stage2_template_shapes(str(exc))
     if template_shapes is not None:
         result["stage2_template_shapes"] = template_shapes
