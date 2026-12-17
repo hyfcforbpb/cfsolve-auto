@@ -153,10 +153,8 @@ impl<'a> SetterTemplates<'a> {
         else {
             return None;
         };
-        let Expression::NumericLiteral(number) = member.expression.without_parentheses() else {
-            return None;
-        };
-        if number.value != slot as f64 {
+        let index = ast::array_index(ast::fold_number(&member.expression, &|_| None)?)?;
+        if index != slot {
             return None;
         }
         let Expression::Identifier(factory) = &member.object else {
