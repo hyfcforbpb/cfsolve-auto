@@ -555,7 +555,7 @@ pub(super) fn handlers<'a>(
             arguments.push(Value::Number(number.value));
         }
         let handler = Handler {
-            function: *function,
+            function,
             arguments,
         };
         for opcode in pending.drain(..).chain([opcode]) {

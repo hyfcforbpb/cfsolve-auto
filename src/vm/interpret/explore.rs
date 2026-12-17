@@ -199,6 +199,45 @@ pub(crate) struct Branching {
     runs: usize,
 }
 
+/// Runs `decoder` after setting the program counter and dispatch key registers. Returns the decoded
+/// opcode and updated key, or the reason execution stopped.
+pub(crate) fn decode<'ast>(
+    session: &Session<'ast>,
+    program: &[u8],
+    decoder: Routine<'ast>,
+    arguments: Vec<Value<'ast>>,
+    pc: u32,
+    key: u8,
+) -> Result<Decoded, String> {
+    // A run that thaws a shared session object decodes again with the object copied.
+    let (outcome, next) = loop {
+        let mut run = Run::new(session, program, Vec::new(), Some(Copies::default()));
+        run.sharing = true;
+        run.start_at(pc, key);
+        let outcome = run.routine(decoder, None, Value::Undefined, arguments.clone());
+        let next = run.register_value(session.layout.key);
+        for scope in run.scopes() {
+            scope.borrow_mut().variables.clear();
+        }
+        if !run.thawed {
+            break (outcome, next);
+        }
+    };
+    let opcode = outcome.map_err(|stop| match *stop {
+        Stop::Throw(value) => format!("throws {}", value.expr()),
+        Stop::Unsupported(reason) => reason,
+    })?;
+    let byte = |value: &Value<'_>| value.number().and_then(convert::byte);
+    match (byte(&opcode), byte(&next)) {
+        (Some(opcode), Some(key)) => Ok(Decoded { opcode, key }),
+        _ => Err(format!(
+            "decoding leaves opcode {} and key {}",
+            opcode.expr(),
+            next.expr()
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,44 +286,5 @@ mod tests {
                 "slot plans disabled: {disabled}"
             );
         }
-    }
-}
-
-/// Runs `decoder` after setting the program counter and dispatch key registers. Returns the decoded
-/// opcode and updated key, or the reason execution stopped.
-pub(crate) fn decode<'ast>(
-    session: &Session<'ast>,
-    program: &[u8],
-    decoder: Routine<'ast>,
-    arguments: Vec<Value<'ast>>,
-    pc: u32,
-    key: u8,
-) -> Result<Decoded, String> {
-    // A run that thaws a shared session object decodes again with the object copied.
-    let (outcome, next) = loop {
-        let mut run = Run::new(session, program, Vec::new(), Some(Copies::default()));
-        run.sharing = true;
-        run.start_at(pc, key);
-        let outcome = run.routine(decoder, None, Value::Undefined, arguments.clone());
-        let next = run.register_value(session.layout.key);
-        for scope in run.scopes() {
-            scope.borrow_mut().variables.clear();
-        }
-        if !run.thawed {
-            break (outcome, next);
-        }
-    };
-    let opcode = outcome.map_err(|stop| match *stop {
-        Stop::Throw(value) => format!("throws {}", value.expr()),
-        Stop::Unsupported(reason) => reason,
-    })?;
-    let byte = |value: &Value<'_>| value.number().and_then(convert::byte);
-    match (byte(&opcode), byte(&next)) {
-        (Some(opcode), Some(key)) => Ok(Decoded { opcode, key }),
-        _ => Err(format!(
-            "decoding leaves opcode {} and key {}",
-            opcode.expr(),
-            next.expr()
-        )),
     }
 }
