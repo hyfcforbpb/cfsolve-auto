@@ -151,14 +151,17 @@ impl<'source> PreparedSession<'source> {
             pending_functions: Vec::new(),
             visited_functions: BTreeSet::new(),
             setter: Default::default(),
+            setter_diagnostics: Default::default(),
             visiting: None,
         };
         components.collect(script.program);
         let encoder = candidates::exactly_one(components.encoders, "XHR body encoder")?;
         let (initial_program, initialize_key) =
             candidates::exactly_one(components.programs, "literal initial VM program")?;
+        let template_shapes = components.setter_diagnostics.shape_text();
         let payload_fields =
-            candidates::exactly_one(components.templates, "first payload template")??;
+            candidates::exactly_one(components.templates, "first payload template")
+                .with_context(|| template_shapes)??;
 
         // The encoder assignment may be a standalone statement or part of a sequence or chain.
         // Search within IIFE statements without entering their nested functions.
@@ -546,6 +549,7 @@ struct Components<'session, 'a> {
     pending_functions: Vec<SymbolId>,
     visited_functions: BTreeSet<SymbolId>,
     setter: setter::SetterTemplates<'a>,
+    setter_diagnostics: setter::SetterDiagnostics,
     visiting: Option<&'a Function<'a>>,
 }
 
@@ -571,8 +575,12 @@ impl<'a> Components<'_, 'a> {
                 self.visiting = None;
             }
         }
-        self.templates
-            .extend(std::mem::take(&mut self.setter).finish());
+        let literal = self.templates.len();
+        let (setter_templates, mut diagnostics) = std::mem::take(&mut self.setter).finish();
+        diagnostics.literal = literal;
+        diagnostics.candidates = literal + setter_templates.len();
+        self.templates.extend(setter_templates);
+        self.setter_diagnostics = diagnostics;
     }
 }
 
@@ -844,6 +852,7 @@ mod tests {
             pending_functions: Vec::new(),
             visited_functions: BTreeSet::new(),
             setter: Default::default(),
+            setter_diagnostics: Default::default(),
             visiting: None,
         };
         components.collect(script.program);
@@ -908,6 +917,7 @@ mod tests {
             pending_functions: Vec::new(),
             visited_functions: BTreeSet::new(),
             setter: Default::default(),
+            setter_diagnostics: Default::default(),
             visiting: None,
         };
         components.collect(parsed.script().program);

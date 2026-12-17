@@ -34,6 +34,41 @@ pub(super) struct SetterTemplates<'a> {
     encoder_inputs: Vec<Binding<'a>>,
 }
 
+/// Fixed-shape evidence for failed template selection. Never contains source identifiers.
+#[derive(Default)]
+pub(super) struct SetterDiagnostics {
+    pub writes: usize,
+    pub creations: usize,
+    pub encoder_inputs: usize,
+    pub aliases: usize,
+    pub objects: usize,
+    pub created_objects: usize,
+    pub consumed_objects: usize,
+    pub challenged_objects: usize,
+    pub eligible: usize,
+    pub literal: usize,
+    pub candidates: usize,
+}
+
+impl SetterDiagnostics {
+    pub(super) fn shape_text(&self) -> String {
+        format!(
+            "template_shapes=writes:{},creations:{},encoder_inputs:{},aliases:{},objects:{},created_objects:{},consumed_objects:{},challenged_objects:{},eligible:{},literal:{},candidates:{}",
+            self.writes,
+            self.creations,
+            self.encoder_inputs,
+            self.aliases,
+            self.objects,
+            self.created_objects,
+            self.consumed_objects,
+            self.challenged_objects,
+            self.eligible,
+            self.literal,
+            self.candidates,
+        )
+    }
+}
+
 impl<'a> SetterTemplates<'a> {
     fn find(&mut self, binding: Binding<'a>) -> Binding<'a> {
         let mut root = binding;
@@ -289,7 +324,14 @@ impl<'a> SetterTemplates<'a> {
 
     /// Selects only objects with a complete creation -> ordered writes -> encoder chain and a
     /// challenge-option field. Multiple qualifying objects remain ambiguous for exactly_one.
-    pub(super) fn finish(mut self) -> Vec<Result<Vec<Field>>> {
+    pub(super) fn finish(mut self) -> (Vec<Result<Vec<Field>>>, SetterDiagnostics) {
+        let mut diagnostics = SetterDiagnostics {
+            writes: self.writes.len(),
+            creations: self.creations.len(),
+            encoder_inputs: self.encoder_inputs.len(),
+            aliases: self.aliases.len(),
+            ..Default::default()
+        };
         let mut created: BTreeMap<Binding<'a>, Option<Binding<'a>>> = BTreeMap::new();
         for (object, factory) in std::mem::take(&mut self.creations) {
             let object = self.find(object);
@@ -309,6 +351,13 @@ impl<'a> SetterTemplates<'a> {
             let object = self.find(write.object);
             grouped.entry(object).or_default().push(write);
         }
+        diagnostics.objects = grouped.len();
+        diagnostics.created_objects = created.values().filter(|value| value.is_some()).count();
+        diagnostics.consumed_objects = consumed.len();
+        diagnostics.challenged_objects = grouped
+            .values()
+            .filter(|writes| writes.iter().any(|write| write.challenge))
+            .count();
 
         let mut templates = Vec::new();
         for (object, writes) in grouped {
@@ -336,9 +385,10 @@ impl<'a> SetterTemplates<'a> {
             let mut fields: Vec<(usize, Result<Field>)> = fields.into_values().collect();
             fields.sort_by_key(|(index, _)| *index);
             if fields.len() > source::PAYLOAD_FIELDS {
+                diagnostics.eligible += 1;
                 templates.push(fields.into_iter().map(|(_, field)| field).collect());
             }
         }
-        templates
+        (templates, diagnostics)
     }
 }
