@@ -41,6 +41,17 @@ SHAPE_FIELDS = (
     "unresolved_keys",
 )
 
+STAGE2_TEMPLATE_FIELDS = (
+    "functions",
+    "publications",
+    "object_writes",
+    "payload_writes",
+    "header_candidates",
+    "zeroed_candidates",
+    "large_objects",
+    "layout_candidates",
+)
+
 # Native exception type names that are safe to expose without their messages.
 NATIVE_CATEGORIES = frozenset({
     "BlockedError",
@@ -86,30 +97,24 @@ ERROR_STAGES = (
 )
 
 
-def parse_install_shapes(text: str | None) -> dict[str, int] | None:
-    """Extract install_shapes fields from an error message.
-
-    All nine exact fields must be present in fixed order with nonnegative
-    integer values.  Returns None if the segment is missing, incomplete,
-    out-of-order, contains unknown fields, or has trailing junk.
-    """
+def _parse_fixed_shapes(
+    text: str | None, marker: str, fields: tuple[str, ...],
+) -> dict[str, int] | None:
+    """Parse one fixed-order, nonnegative integer shape segment."""
     if not text:
         return None
 
-    # Match install_shapes=... optionally wrapped in a single closing bracket.
-    # Real format from program.rs: "the initial ... [install_shapes=<all9>]"
-    # Bare format also accepted: "install_shapes=<all9>"
-    match = re.search(r"install_shapes=([^\]\s]+)\]?(?=$|\s)", text)
+    match = re.search(rf"{re.escape(marker)}=([^\]\s]+)\]?(?=$|\s)", text)
     if not match:
         return None
 
     candidate = match.group(1)
     pairs = candidate.split(",")
-    if len(pairs) != len(SHAPE_FIELDS):
+    if len(pairs) != len(fields):
         return None
 
     result: dict[str, int] = {}
-    for pair, expected_key in zip(pairs, SHAPE_FIELDS):
+    for pair, expected_key in zip(pairs, fields):
         pair = pair.strip()
         if ":" not in pair:
             return None
@@ -123,6 +128,16 @@ def parse_install_shapes(text: str | None) -> dict[str, int] | None:
         result[key] = int(value_str)
 
     return result
+
+
+def parse_install_shapes(text: str | None) -> dict[str, int] | None:
+    """Extract the exact nine installation counters from an error."""
+    return _parse_fixed_shapes(text, "install_shapes", SHAPE_FIELDS)
+
+
+def parse_stage2_template_shapes(text: str | None) -> dict[str, int] | None:
+    """Extract the exact eight stage2 payload-recovery counters."""
+    return _parse_fixed_shapes(text, "stage2_template_shapes", STAGE2_TEMPLATE_FIELDS)
 
 
 def categorize_error(exc: BaseException) -> str:
@@ -162,6 +177,9 @@ def _failure(exc: BaseException) -> dict[str, Any]:
     shapes = parse_install_shapes(str(exc))
     if shapes is not None:
         result["install_shapes"] = shapes
+    template_shapes = parse_stage2_template_shapes(str(exc))
+    if template_shapes is not None:
+        result["stage2_template_shapes"] = template_shapes
     return result
 
 
