@@ -1053,6 +1053,18 @@ mod tests {
     }
 
     #[test]
+    fn recovers_payload_through_encoded_local_send() {
+        let source = setter_fixture().replace(
+            "xhr.send(encode(payload));",
+            "const encoded = namespace._encode(payload); \
+             const body = wrap(encoded, true); xhr.send(body);",
+        );
+        let mut templates = setter_components(&source);
+        assert_eq!(templates.len(), 1);
+        assert_eq!(templates.pop().unwrap().unwrap().len(), 24);
+    }
+
+    #[test]
     fn does_not_guess_missing_callback_payload() {
         // A missing forwarded argument must not be guessed into an alias.
         let source = setter_fixture()
