@@ -165,10 +165,10 @@ fn extract_static_string<'a>(discriminant: &Expression<'a>) -> Option<&'a str> {
 /// Only this specific method name qualifies — other calls like `foo()` or `text.slice(i++)`
 /// are unrelated and should return `NotDispatcher`.
 fn looks_like_dispatcher_switch(switch: &SwitchStatement<'_>) -> bool {
-    if let Expression::CallExpression(call) = switch.discriminant.get_inner_expression() {
-        if let Expression::StaticMemberExpression(member) = call.callee.get_inner_expression() {
-            return member.property.name.as_str() == "charCodeAt";
-        }
+    if let Expression::CallExpression(call) = switch.discriminant.get_inner_expression()
+        && let Expression::StaticMemberExpression(member) = call.callee.get_inner_expression()
+    {
+        return member.property.name.as_str() == "charCodeAt";
     }
     false
 }
