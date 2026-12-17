@@ -14,7 +14,7 @@ use oxc::ast::ast::{
     Statement, VariableDeclarator,
 };
 use oxc::ast_visit::{Visit, walk};
-use oxc::semantic::{ScopeFlags, ScopeId, SymbolId};
+use oxc::semantic::{ScopeFlags, ScopeId};
 use oxc::span::Span;
 
 use crate::challenge::{expression, source};
@@ -24,7 +24,7 @@ use crate::js::{JsValue, Options};
 
 /// Fixed integer counters describing backward-flow outcomes. No source names are exposed.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct FlowDiagnostics {
+pub(super) struct FlowDiagnostics {
     pub send_anchors: usize,
     pub complete: usize,
     pub ambiguous: usize,
@@ -120,7 +120,7 @@ struct Trace<'a> {
 }
 
 /// Demand-driven backward extractor. The collected graph contains syntax facts, not aliases.
-pub struct BackwardTemplates<'a> {
+pub(super) struct BackwardTemplates<'a> {
     script: Script<'a>,
     options: &'a Options,
     graph: Graph<'a>,
@@ -128,11 +128,11 @@ pub struct BackwardTemplates<'a> {
 
 impl<'a> BackwardTemplates<'a> {
     #[must_use]
-    pub fn new(script: Script<'a>, options: &'a Options) -> Self {
+    pub(super) fn new(script: Script<'a>, options: &'a Options) -> Self {
         Self { script, options, graph: Graph::default() }
     }
 
-    pub fn finish(&mut self) -> (Vec<Result<Vec<Field>>>, FlowDiagnostics) {
+    pub(super) fn finish(&mut self) -> (Vec<Result<Vec<Field>>>, FlowDiagnostics) {
         let mut collector = Collector {
             script: self.script,
             graph: &mut self.graph,
@@ -182,14 +182,16 @@ impl<'a> BackwardTemplates<'a> {
     fn recover(&self, trace: Trace<'a>) -> Option<Result<Vec<Field>>> {
         let (creation, _, creation_context) = self.origin(trace.value)?;
         let mut fields = IndexMap::<&str, &Expression>::new();
-        let mut lower = creation.order;
-        let contexts = trace.segments.iter().copied().chain([creation_context]);
-        let targets = trace.targets.iter().copied().chain([trace.value]);
+        let contexts = [creation_context].into_iter().chain(trace.segments.iter().copied());
+        let targets = [trace.value].into_iter().chain(trace.targets.iter().copied());
         for (segment, target) in contexts.zip(targets) {
+            let upper = match target {
+                Value::Expression(_, context) | Value::Parameter(_, context) => context.before,
+            };
             let writes = self.graph.writes.iter().filter(|write| {
                 write.scope.function == segment.scope.function
-                    && write.order >= lower.min(segment.before)
-                    && write.order <= lower.max(segment.before)
+                    && write.order >= creation.order
+                    && write.order <= upper
                     && write.factory == creation.factory
                     && self.value_binding(target) == Some(write.target)
             });
@@ -197,7 +199,6 @@ impl<'a> BackwardTemplates<'a> {
                 let key = write.key?;
                 fields.insert(key, write.value);
             }
-            lower = segment.before;
         }
         if fields.len() <= 20
             || !source::reads_challenge_option(fields.values().copied(), self.options)
@@ -232,6 +233,15 @@ impl<'a> BackwardTemplates<'a> {
                     return self.trace_value(value, visiting);
                 }
                 let Some(definition) = self.reaching(binding, context) else { return Vec::new(); };
+                if self.graph.creations.iter().any(|creation| {
+                    creation.scope.id == definition.scope.id && creation.order == definition.order
+                }) {
+                    return vec![Trace {
+                        value: Value::Expression(expression, context),
+                        segments: Vec::new(),
+                        targets: Vec::new(),
+                    }];
+                }
                 self.trace_value(Value::Expression(definition.value, Context {
                     scope: definition.scope,
                     before: definition.order,
@@ -320,7 +330,7 @@ impl<'a> BackwardTemplates<'a> {
                 self.trace_payload(expression, context, visiting)
             }
             Value::Parameter(binding, context) => {
-                let Some(callable) = self.callable_at_scope(binding, context.scope) else { return Vec::new(); };
+                let Some(callable) = self.callable_in_scope(context.scope) else { return Vec::new(); };
                 let Some(position) = callable.params.items.iter().position(|parameter| {
                     matches!(&parameter.pattern, BindingPattern::BindingIdentifier(identifier)
                         if Binding::Symbol(identifier.symbol_id()) == binding)
@@ -376,7 +386,9 @@ impl<'a> BackwardTemplates<'a> {
         let position = self.graph.callables.values().chain(self.graph.functions.iter()).find(|callable| callable.scope == context.scope)?
             .params.items.iter().position(|parameter| matches!(&parameter.pattern,
                 BindingPattern::BindingIdentifier(identifier) if Binding::Symbol(identifier.symbol_id()) == binding))?;
-        context.bindings.get(position).copied().flatten()
+        Some(context.bindings.get(position).copied().flatten().unwrap_or(
+            Value::Parameter(binding, context),
+        ))
     }
 
     fn callable(&self, binding: Binding<'a>, context: Context<'a>) -> Option<Callable<'a>> {
@@ -390,8 +402,8 @@ impl<'a> BackwardTemplates<'a> {
         })
     }
 
-    fn callable_at_scope(&self, binding: Binding<'a>, scope: Scope) -> Option<Callable<'a>> {
-        self.graph.callables.values().chain(self.graph.functions.iter()).copied().find(|callable| callable.binding == binding && callable.scope == scope)
+    fn callable_in_scope(&self, scope: Scope) -> Option<Callable<'a>> {
+        self.graph.callables.values().chain(self.graph.functions.iter()).copied().find(|callable| callable.scope == scope)
     }
 
     fn resolve_callable(&self, expression: &Expression<'a>, context: Context<'a>) -> Option<Callable<'a>> {
@@ -498,7 +510,7 @@ impl<'a> Collector<'_, 'a> {
 
     fn factory(&self, member: &MemberExpression<'a>, slot: usize) -> Option<FactoryId<'a>> {
         let MemberExpression::ComputedMemberExpression(slot_member) = member else { return None; };
-        if ast::index_literal(&slot_member.expression) != Some(slot) {
+        if ast::array_index(ast::fold_number(&slot_member.expression, &|_| None)?) != Some(slot) {
             return None;
         }
         let mut path = Vec::new();
@@ -560,6 +572,13 @@ impl<'a> Visit<'a> for Collector<'_, 'a> {
                 target: self.script.binding(target), value: &assignment.right,
                 scope: self.scope, order: self.order,
             });
+            if let Expression::CallExpression(call) = assignment.right.without_parentheses()
+                && call.arguments.is_empty()
+                && let Some(factory) = call.callee.without_parentheses().as_member_expression()
+                    .and_then(|member| self.factory(member, 1))
+            {
+                self.graph.creations.push(Creation { factory, scope: self.scope, order: self.order });
+            }
         }
         walk::walk_assignment_expression(self, assignment);
     }
