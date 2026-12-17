@@ -151,6 +151,7 @@ impl<'source> PreparedSession<'source> {
             pending_functions: Vec::new(),
             visited_functions: BTreeSet::new(),
             setter: Default::default(),
+            visiting: None,
         };
         components.collect(script.program);
         let encoder = candidates::exactly_one(components.encoders, "XHR body encoder")?;
@@ -545,6 +546,7 @@ struct Components<'session, 'a> {
     pending_functions: Vec<SymbolId>,
     visited_functions: BTreeSet<SymbolId>,
     setter: setter::SetterTemplates<'a>,
+    visiting: Option<&'a Function<'a>>,
 }
 
 impl<'a> Components<'_, 'a> {
@@ -564,7 +566,9 @@ impl<'a> Components<'_, 'a> {
             if let Some(&function) = self.functions.get(&symbol)
                 && let Some(body) = &function.body
             {
+                self.visiting = Some(function);
                 self.visit_function_body(body);
+                self.visiting = None;
             }
         }
         self.templates
@@ -606,8 +610,13 @@ impl<'a> Visit<'a> for Components<'_, 'a> {
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        self.setter
-            .record_call(self.script, &self.functions, call, self.options);
+        self.setter.record_call(
+            self.script,
+            &self.functions,
+            call,
+            self.options,
+            self.visiting,
+        );
         if vm::calls_runner(call, &self.runner)
             && let Some(program) = call
                 .arguments
@@ -835,6 +844,7 @@ mod tests {
             pending_functions: Vec::new(),
             visited_functions: BTreeSet::new(),
             setter: Default::default(),
+            visiting: None,
         };
         components.collect(script.program);
         assert!(components.programs.contains_key("reachable-program"));
@@ -887,6 +897,7 @@ mod tests {
             pending_functions: Vec::new(),
             visited_functions: BTreeSet::new(),
             setter: Default::default(),
+            visiting: None,
         };
         components.collect(parsed.script().program);
         components.templates

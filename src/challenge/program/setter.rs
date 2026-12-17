@@ -109,43 +109,51 @@ impl<'a> SetterTemplates<'a> {
         functions.get(&symbol).copied()
     }
 
-    /// Aliases only arguments forwarded unchanged through a one-call wrapper. Setters, encoders,
-    /// projections and other multi-statement helpers never merge object identities.
+    fn is_forwarder(script: Script<'_>, function: &Function<'_>) -> bool {
+        let Some(forwarded) = Self::only_call(function) else {
+            return false;
+        };
+        if !matches!(forwarded.callee.without_parentheses(), Expression::Identifier(_))
+            || forwarded.arguments.len() != function.params.items.len()
+        {
+            return false;
+        }
+        function.params.items.iter().zip(&forwarded.arguments).all(
+            |(parameter, argument)| {
+                let BindingPattern::BindingIdentifier(parameter) = &parameter.pattern else {
+                    return false;
+                };
+                let Expression::Identifier(argument) =
+                    ast::argument_expression(argument).without_parentheses()
+                else {
+                    return false;
+                };
+                script.symbol(argument.as_ref()) == Some(parameter.symbol_id())
+            },
+        )
+    }
+
+    /// Aliases only when the caller or callee is a one-call forwarder. Setters and encoders do
+    /// not merge otherwise-distinct objects merely because they share a helper.
     fn forward_aliases(
         &mut self,
         script: Script<'a>,
         functions: &HashMap<oxc::semantic::SymbolId, &'a Function<'a>>,
         call: &CallExpression<'a>,
+        caller: Option<&Function<'a>>,
     ) {
         let Some(function) = Self::called_function(script, functions, call) else {
             return;
         };
-        let Some(forwarded) = Self::only_call(function) else {
-            return;
-        };
-        if !matches!(forwarded.callee.without_parentheses(), Expression::Identifier(_))
-            || forwarded.arguments.len() != function.params.items.len()
-            || call.arguments.len() != forwarded.arguments.len()
+        if !Self::is_forwarder(script, function)
+            && !caller.is_some_and(|caller| Self::is_forwarder(script, caller))
         {
             return;
         }
-        for ((parameter, inner), outer) in function
-            .params
-            .items
-            .iter()
-            .zip(&forwarded.arguments)
-            .zip(&call.arguments)
-        {
+        for (parameter, outer) in function.params.items.iter().zip(&call.arguments) {
             let BindingPattern::BindingIdentifier(parameter) = &parameter.pattern else {
-                return;
+                continue;
             };
-            let Expression::Identifier(inner) = ast::argument_expression(inner).without_parentheses()
-            else {
-                return;
-            };
-            if script.symbol(inner.as_ref()) != Some(parameter.symbol_id()) {
-                return;
-            }
             let Expression::Identifier(outer) = ast::argument_expression(outer).without_parentheses()
             else {
                 continue;
@@ -227,8 +235,9 @@ impl<'a> SetterTemplates<'a> {
         functions: &HashMap<oxc::semantic::SymbolId, &'a Function<'a>>,
         call: &CallExpression<'a>,
         options: &Options,
+        caller: Option<&Function<'a>>,
     ) {
-        self.forward_aliases(script, functions, call);
+        self.forward_aliases(script, functions, call, caller);
         self.record_setter(script, functions, call, options);
     }
 
