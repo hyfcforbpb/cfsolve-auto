@@ -118,7 +118,7 @@ def _parse_fixed_shapes(
     if not text:
         return None
 
-    match = re.search(rf"{re.escape(marker)}=([^\]\s]+)\]?(?=$|\s)", text)
+    match = re.search(rf"{re.escape(marker)}=([^\]\s]+?)\]?(?=$|\s|:\s)", text)
     if not match:
         return None
 

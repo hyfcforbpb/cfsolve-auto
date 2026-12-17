@@ -443,6 +443,16 @@ class TestTemplateShapesInFailure:
         reordered = ",".join(f"{field}:0" for field in fields)
         assert canary.parse_template_shapes(f"template_shapes={reordered}") is None
 
+    def test_initial_template_shape_accepts_anyhow_context_chain(self) -> None:
+        canary = _import_canary()
+        shapes = _template_shapes_text(writes=24, creations=1)
+        parsed = canary.parse_template_shapes(
+            f"template_shapes={shapes}: expected one first payload template, found 0"
+        )
+        assert parsed is not None
+        assert parsed["writes"] == 24
+        assert parsed["creations"] == 1
+
 
 class TestStage2TemplateShapesInFailure:
     def test_stage2_template_shapes_are_safe(self) -> None:
