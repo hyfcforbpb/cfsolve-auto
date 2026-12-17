@@ -59,7 +59,7 @@ impl<'a> SetterTemplates<'a> {
 
     fn factory_slot(
         script: Script<'a>,
-        call: &'a CallExpression<'a>,
+        call: &CallExpression<'a>,
         slot: usize,
     ) -> Option<Binding<'a>> {
         let Expression::ComputedMemberExpression(member) = call.callee.without_parentheses()
@@ -78,7 +78,9 @@ impl<'a> SetterTemplates<'a> {
         Some(script.binding(factory.as_ref()))
     }
 
-    fn only_call<'b>(function: &'b Function<'b>) -> Option<&'b CallExpression<'b>> {
+    fn only_call<'body, 'ast>(
+        function: &'body Function<'ast>,
+    ) -> Option<&'body CallExpression<'ast>> {
         let [statement] = function.body.as_deref()?.statements.as_slice() else {
             return None;
         };
@@ -98,7 +100,7 @@ impl<'a> SetterTemplates<'a> {
     fn called_function(
         script: Script<'a>,
         functions: &HashMap<oxc::semantic::SymbolId, &'a Function<'a>>,
-        call: &'a CallExpression<'a>,
+        call: &CallExpression<'a>,
     ) -> Option<&'a Function<'a>> {
         let Expression::Identifier(callee) = call.callee.without_parentheses() else {
             return None;
@@ -113,7 +115,7 @@ impl<'a> SetterTemplates<'a> {
         &mut self,
         script: Script<'a>,
         functions: &HashMap<oxc::semantic::SymbolId, &'a Function<'a>>,
-        call: &'a CallExpression<'a>,
+        call: &CallExpression<'a>,
     ) {
         let Some(function) = Self::called_function(script, functions, call) else {
             return;
@@ -158,7 +160,7 @@ impl<'a> SetterTemplates<'a> {
     fn transparent_setter(
         script: Script<'a>,
         functions: &HashMap<oxc::semantic::SymbolId, &'a Function<'a>>,
-        call: &'a CallExpression<'a>,
+        call: &CallExpression<'a>,
     ) -> Option<Binding<'a>> {
         let function = Self::called_function(script, functions, call)?;
         let forwarded = Self::only_call(function)?;
@@ -186,7 +188,7 @@ impl<'a> SetterTemplates<'a> {
         &mut self,
         script: Script<'a>,
         functions: &HashMap<oxc::semantic::SymbolId, &'a Function<'a>>,
-        call: &'a CallExpression<'a>,
+        call: &CallExpression<'a>,
         options: &Options,
     ) {
         let [object, key, value] = &call.arguments[..] else {
@@ -223,7 +225,7 @@ impl<'a> SetterTemplates<'a> {
         &mut self,
         script: Script<'a>,
         functions: &HashMap<oxc::semantic::SymbolId, &'a Function<'a>>,
-        call: &'a CallExpression<'a>,
+        call: &CallExpression<'a>,
         options: &Options,
     ) {
         self.forward_aliases(script, functions, call);
@@ -233,7 +235,7 @@ impl<'a> SetterTemplates<'a> {
     pub(super) fn record_variable(
         &mut self,
         script: Script<'a>,
-        declaration: &'a VariableDeclarator<'a>,
+        declaration: &VariableDeclarator<'a>,
     ) {
         let Some(init) = &declaration.init else {
             return;
@@ -250,7 +252,7 @@ impl<'a> SetterTemplates<'a> {
     pub(super) fn record_assignment(
         &mut self,
         script: Script<'a>,
-        assignment: &'a AssignmentExpression<'a>,
+        assignment: &AssignmentExpression<'a>,
     ) {
         let AssignmentTarget::AssignmentTargetIdentifier(object) = &assignment.left else {
             return;
@@ -260,7 +262,7 @@ impl<'a> SetterTemplates<'a> {
         }
     }
 
-    fn creation_factory(script: Script<'a>, value: &'a Expression<'a>) -> Option<Binding<'a>> {
+    fn creation_factory(script: Script<'a>, value: &Expression<'a>) -> Option<Binding<'a>> {
         let Expression::CallExpression(call) = value.without_parentheses() else {
             return None;
         };
@@ -270,7 +272,7 @@ impl<'a> SetterTemplates<'a> {
         Self::factory_slot(script, call, 1)
     }
 
-    pub(super) fn consume(&mut self, script: Script<'a>, value: &'a Expression<'a>) {
+    pub(super) fn consume(&mut self, script: Script<'a>, value: &Expression<'a>) {
         if let Expression::Identifier(object) = value.without_parentheses() {
             self.encoder_inputs.push(script.binding(object.as_ref()));
         }
