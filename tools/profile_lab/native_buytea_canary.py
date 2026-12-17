@@ -41,8 +41,22 @@ SHAPE_FIELDS = (
     "unresolved_keys",
 )
 
-# Allowlisted native error categories.
-SAFE_CATEGORIES = frozenset({
+# Native exception type names that are safe to expose without their messages.
+NATIVE_CATEGORIES = frozenset({
+    "BlockedError",
+    "ChallengedError",
+    "ConfigError",
+    "CfSolveError",
+    "NetworkError",
+    "NotChallengedError",
+    "RejectedError",
+    "SinkError",
+    "TimeoutError",
+    "UnsupportedError",
+})
+
+# Allowlisted fallback categories.
+SAFE_CATEGORIES = NATIVE_CATEGORIES | frozenset({
     "native_unavailable",
     "profile_load_failed",
     "construction_failed",
@@ -57,6 +71,19 @@ SAFE_CATEGORIES = frozenset({
     "invalid_timeout",
     "unknown_error",
 })
+
+ERROR_STAGES = (
+    ("key transform", "key_transform"),
+    ("program runner", "runner"),
+    ("payload template", "payload_template"),
+    ("base64 alphabet", "codec"),
+    ("constructor", "constructor"),
+    ("dispatch", "dispatch"),
+    ("handler", "handler"),
+    ("decoder", "decoder"),
+    ("intrinsics", "intrinsics"),
+    ("setup", "setup"),
+)
 
 
 def parse_install_shapes(text: str | None) -> dict[str, int] | None:
@@ -100,6 +127,9 @@ def parse_install_shapes(text: str | None) -> dict[str, int] | None:
 
 def categorize_error(exc: BaseException) -> str:
     """Map an exception to a safe, allowlisted category string."""
+    type_name = type(exc).__name__
+    if type_name in NATIVE_CATEGORIES:
+        return type_name
     message = str(exc).lower()
     if "timeout" in message or "timed out" in message:
         return "solve_timeout"
@@ -112,6 +142,27 @@ def categorize_error(exc: BaseException) -> str:
     if isinstance(exc, (RuntimeError, ValueError)):
         return "solve_failed"
     return "unknown_error"
+
+
+def error_stage(exc: BaseException) -> str:
+    """Return a fixed protocol-stage label without exposing the native message."""
+    message = str(exc).lower()
+    for marker, stage in ERROR_STAGES:
+        if marker in message:
+            return stage
+    return "unclassified"
+
+
+def _failure(exc: BaseException) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "status": "FAILED",
+        "category": categorize_error(exc),
+        "stage": error_stage(exc),
+    }
+    shapes = parse_install_shapes(str(exc))
+    if shapes is not None:
+        result["install_shapes"] = shapes
+    return result
 
 
 def run_canary(
@@ -144,14 +195,7 @@ def run_canary(
         try:
             browser = native.Browser.from_json(dict(profile), None, dict(answers))
         except Exception as exc:
-            result: dict[str, Any] = {
-                "status": "FAILED",
-                "category": categorize_error(exc),
-            }
-            shapes = parse_install_shapes(str(exc))
-            if shapes is not None:
-                result["install_shapes"] = shapes
-            return result
+            return _failure(exc)
 
         # Solve
         try:
@@ -162,11 +206,7 @@ def run_canary(
         except asyncio.TimeoutError:
             return {"status": "FAILED", "category": "solve_timeout"}
         except Exception as exc:
-            result = {"status": "FAILED", "category": categorize_error(exc)}
-            shapes = parse_install_shapes(str(exc))
-            if shapes is not None:
-                result["install_shapes"] = shapes
-            return result
+            return _failure(exc)
 
         if not outcome.is_cleared:
             return {"status": "NOT_CLEARED", "category": "not_cleared"}

@@ -220,6 +220,33 @@ class TestSanitization:
         assert "cookie=val" not in serialized
 
 
+class TestFailureStages:
+    def test_native_type_and_runner_stage_are_safe(self) -> None:
+        canary = _import_canary()
+        error = type("CfSolveError", (Exception,), {})(
+            "the script installs no program runner secret-random-name"
+        )
+        native = _fake_native(from_json_exc=error)
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=10,
+        )
+        assert result["category"] == "CfSolveError"
+        assert result["stage"] == "runner"
+        assert "secret-random-name" not in json.dumps(result)
+
+    def test_fixed_stage_labels(self) -> None:
+        canary = _import_canary()
+        for message, expected in [
+            ("the VM class has no constructor", "constructor"),
+            ("the dispatch loop has no handler switch", "dispatch"),
+            ("the initial VM program does not build the key transform x", "key_transform"),
+            ("the script has no payload template", "payload_template"),
+            ("expected one custom base64 alphabet", "codec"),
+            ("unrelated private error", "unclassified"),
+        ]:
+            assert canary.error_stage(RuntimeError(message)) == expected
+
+
 # ── Fake native success / failure ───────────────────────────────────────────
 
 
