@@ -98,6 +98,8 @@ FLOW_SHAPE_FIELDS = (
     "origins",
     "max_fields",
     "challenge_misses",
+    "raw_configured",
+    "filtered_unconfigured",
 )
 
 

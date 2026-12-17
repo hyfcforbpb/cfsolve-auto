@@ -38,6 +38,8 @@ pub(super) struct FlowDiagnostics {
     pub origins: usize,
     pub max_fields: usize,
     pub challenge_misses: usize,
+    pub raw_configured: usize,
+    pub filtered_unconfigured: usize,
 }
 
 impl FlowDiagnostics {
@@ -45,7 +47,7 @@ impl FlowDiagnostics {
     #[must_use]
     pub(super) fn shape_summary(self) -> String {
         format!(
-            "flow_shapes=send_anchors:{},complete:{},ambiguous:{},unsupported:{},ordered_dispatchers:{},unsupported_dispatchers:{},writes:{},creations:{},traces:{},origins:{},max_fields:{},challenge_misses:{}",
+            "flow_shapes=send_anchors:{},complete:{},ambiguous:{},unsupported:{},ordered_dispatchers:{},unsupported_dispatchers:{},writes:{},creations:{},traces:{},origins:{},max_fields:{},challenge_misses:{},raw_configured:{},filtered_unconfigured:{}",
             self.send_anchors,
             self.complete,
             self.ambiguous,
@@ -58,6 +60,8 @@ impl FlowDiagnostics {
             self.origins,
             self.max_fields,
             self.challenge_misses,
+            self.raw_configured,
+            self.filtered_unconfigured,
         )
     }
 }
@@ -149,6 +153,7 @@ struct Trace<'a> {
     value: Value<'a>,
     segments: Vec<Context<'a>>,
     targets: Vec<Value<'a>>,
+    raw_configured: bool,
 }
 
 /// Demand-driven backward extractor. The collected graph contains syntax facts, not aliases.
@@ -182,6 +187,7 @@ impl<'a> BackwardTemplates<'a> {
             ..FlowDiagnostics::default()
         };
         let mut candidates = Vec::new();
+        let mut raw_candidates = Vec::new();
         let anchors: Vec<_> = self
             .graph
             .calls
@@ -205,7 +211,7 @@ impl<'a> BackwardTemplates<'a> {
             }
             for trace in traces {
                 match self.recover(trace, &mut diagnostics) {
-                    Some((fields, origin)) => {
+                    Some((fields, origin, raw_configured)) => {
                         let duplicate = fields.as_ref().ok().is_some_and(|fields| {
                             let signature: Vec<(String, String)> = fields
                                 .iter()
@@ -222,11 +228,21 @@ impl<'a> BackwardTemplates<'a> {
                         if !duplicate {
                             diagnostics.complete += 1;
                             candidates.push(fields);
+                            raw_candidates.push(raw_configured);
                         }
                     }
                     None => diagnostics.unsupported += 1,
                 }
             }
+        }
+        diagnostics.raw_configured = raw_candidates.iter().filter(|&&raw| raw).count();
+        if candidates.len() > 1 && diagnostics.raw_configured == 1 {
+            let keep = raw_candidates.iter().position(|&raw| raw).expect("one raw candidate");
+            let fields = candidates.remove(keep);
+            diagnostics.filtered_unconfigured = candidates.len();
+            candidates.clear();
+            candidates.push(fields);
+            diagnostics.complete = 1;
         }
         if candidates.len() > 1 {
             diagnostics.ambiguous = 1;
@@ -239,7 +255,8 @@ impl<'a> BackwardTemplates<'a> {
         &self,
         trace: Trace<'a>,
         diagnostics: &mut FlowDiagnostics,
-    ) -> Option<(Result<Vec<Field>>, Creation<'a>)> {
+    ) -> Option<(Result<Vec<Field>>, Creation<'a>, bool)> {
+        let raw_configured = trace.raw_configured;
         let (creation, _, creation_context) = self.origin(trace.value)?;
         diagnostics.origins += 1;
         let mut fields = IndexMap::<&str, &Expression>::new();
@@ -279,7 +296,7 @@ impl<'a> BackwardTemplates<'a> {
                 )
             })
             .collect();
-        Some((fields, creation))
+        Some((fields, creation, raw_configured))
     }
 
     fn trace_encoded(
@@ -303,6 +320,7 @@ impl<'a> BackwardTemplates<'a> {
                         value: Value::Expression(expression, context),
                         segments: Vec::new(),
                         targets: Vec::new(),
+                        raw_configured: false,
                     }];
                 }
                 self.trace_encoded_value(Value::Expression(definition.value, Context {
@@ -325,7 +343,11 @@ impl<'a> BackwardTemplates<'a> {
                         Some(value) if matches!(expression::static_value(self.script, value, self.options),
                             Some(JsValue::Bool(true))));
                     if configured {
-                        return self.trace_encoded(payload, context, visiting);
+                        let mut traces = self.trace_encoded(payload, context, visiting);
+                        for trace in &mut traces {
+                            trace.raw_configured = true;
+                        }
+                        return traces;
                     }
                     if let Some(callable) = self.callable(binding, context) {
                         if self.transparent_return(callable).is_some_and(|returned| self.same_parameter(returned, callable, 0)) {
@@ -421,7 +443,12 @@ impl<'a> BackwardTemplates<'a> {
                     }?.as_expression()?;
                     let next = Context { scope: site.scope, before: site.order, bindings: &[] };
                     let value = Value::Expression(argument, next);
-                    Some(Trace { value, segments: vec![context], targets: vec![Value::Parameter(binding, context)] })
+                    Some(Trace {
+                        value,
+                        segments: vec![context],
+                        targets: vec![Value::Parameter(binding, context)],
+                        raw_configured: false,
+                    })
                 }).collect()
             }
         }
@@ -858,6 +885,17 @@ mod tests {
     }
 
     #[test]
+    fn one_raw_configured_origin_is_preferred_over_unconfigured_reports() {
+        let source = format!("{}{}", complete_source(), dispatcher_source());
+        let (candidates, diag) = extract(&source);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(diag.raw_configured, 1);
+        assert_eq!(diag.filtered_unconfigured, 1);
+        assert_eq!(diag.complete, 1);
+        assert_eq!(diag.ambiguous, 0);
+    }
+
+    #[test]
     fn two_complete_origins_remain_ambiguous() {
         let source = complete_source().repeat(2);
         let (candidates, diag) = extract(&source);
@@ -1036,6 +1074,8 @@ mod tests {
         let (candidates, diag) = extract(&source);
         assert_eq!(candidates.len(), 2);
         assert_eq!(diag.complete, 2);
+        assert_eq!(diag.raw_configured, 2);
+        assert_eq!(diag.filtered_unconfigured, 0);
         assert!(candidates::exactly_one(candidates, "first payload template").is_err());
         assert_eq!(diag.ambiguous, 1);
     }
