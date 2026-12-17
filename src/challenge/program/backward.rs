@@ -1,13 +1,26 @@
 //! Demand-driven backward data-flow recovery for payload templates.
 //!
-//! The initial implementation is deliberately a no-op so comprehensive fixtures prove RED by
-//! behavior. Production code traces only values proven to reach `send`.
+//! Only values reached from a `send` anchor are traced. Definitions, calls and writes retain
+//! their function scope and execution order; no global object-equivalence map is constructed.
+
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
+use indexmap::IndexMap;
+use oxc::ast::AstKind;
+use oxc::ast::ast::{
+    Argument, ArrowFunctionExpression, AssignmentExpression, AssignmentTarget, BindingPattern,
+    CallExpression, Expression, FormalParameters, Function, FunctionBody, FunctionType, MemberExpression,
+    Statement, VariableDeclarator,
+};
+use oxc::ast_visit::{Visit, walk};
+use oxc::semantic::{ScopeFlags, ScopeId, SymbolId};
+use oxc::span::Span;
 
+use crate::challenge::{expression, source};
 use crate::challenge::payload::Field;
-use crate::js::ast::Script;
-use crate::js::Options;
+use crate::js::ast::{self, Binding, Script};
+use crate::js::{JsValue, Options};
 
 /// Fixed integer counters describing backward-flow outcomes. No source names are exposed.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -18,22 +31,576 @@ pub struct FlowDiagnostics {
     pub unsupported: usize,
 }
 
-/// No-op backward extractor used by the test-first contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Scope {
+    id: ScopeId,
+    function: Span,
+}
+
+#[derive(Clone, Copy)]
+struct Definition<'a> {
+    target: Binding<'a>,
+    value: &'a Expression<'a>,
+    scope: Scope,
+    order: usize,
+}
+
+#[derive(Clone, Copy)]
+struct CallSite<'a> {
+    call: &'a CallExpression<'a>,
+    scope: Scope,
+    order: usize,
+}
+
+#[derive(Clone)]
+struct Creation<'a> {
+    factory: FactoryId<'a>,
+    scope: Scope,
+    order: usize,
+}
+
+#[derive(Clone)]
+struct Write<'a> {
+    target: Binding<'a>,
+    factory: FactoryId<'a>,
+    key: Option<&'a str>,
+    value: &'a Expression<'a>,
+    scope: Scope,
+    order: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Callable<'a> {
+    binding: Binding<'a>,
+    scope: Scope,
+    params: &'a FormalParameters<'a>,
+    body: CallableBody<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum CallableBody<'a> {
+    Function(&'a FunctionBody<'a>),
+    Expression(&'a Expression<'a>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct FactoryId<'a> {
+    root: Binding<'a>,
+    path: Vec<&'a str>,
+}
+
+#[derive(Default)]
+struct Graph<'a> {
+    definitions: Vec<Definition<'a>>,
+    calls: Vec<CallSite<'a>>,
+    creations: Vec<Creation<'a>>,
+    writes: Vec<Write<'a>>,
+    callables: HashMap<Binding<'a>, Callable<'a>>,
+    functions: Vec<Callable<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct Context<'a> {
+    scope: Scope,
+    before: usize,
+    bindings: &'a [Option<Value<'a>>],
+}
+
+#[derive(Clone, Copy)]
+enum Value<'a> {
+    Expression(&'a Expression<'a>, Context<'a>),
+    Parameter(Binding<'a>, Context<'a>),
+}
+
+#[derive(Clone)]
+struct Trace<'a> {
+    value: Value<'a>,
+    segments: Vec<Context<'a>>,
+    targets: Vec<Value<'a>>,
+}
+
+/// Demand-driven backward extractor. The collected graph contains syntax facts, not aliases.
 pub struct BackwardTemplates<'a> {
-    #[allow(dead_code)]
     script: Script<'a>,
-    #[allow(dead_code)]
     options: &'a Options,
+    graph: Graph<'a>,
 }
 
 impl<'a> BackwardTemplates<'a> {
     #[must_use]
     pub fn new(script: Script<'a>, options: &'a Options) -> Self {
-        Self { script, options }
+        Self { script, options, graph: Graph::default() }
     }
 
     pub fn finish(&mut self) -> (Vec<Result<Vec<Field>>>, FlowDiagnostics) {
-        (Vec::new(), FlowDiagnostics::default())
+        let mut collector = Collector {
+            script: self.script,
+            graph: &mut self.graph,
+            scope: Scope { id: self.script.scoping.root_scope_id(), function: Span::default() },
+            order: 0,
+        };
+        collector.preregister(self.script.program);
+        collector.visit_program(self.script.program);
+
+        let mut diagnostics = FlowDiagnostics::default();
+        let mut candidates = Vec::new();
+        let anchors: Vec<_> = self
+            .graph
+            .calls
+            .iter()
+            .copied()
+            .filter(|site| {
+                site.call.callee.without_parentheses().as_member_expression().is_some_and(
+                    |member| ast::member_str(member) == Some("send"),
+                ) && site.call.arguments.first().and_then(Argument::as_expression).is_some()
+            })
+            .collect();
+        diagnostics.send_anchors = anchors.len();
+        for anchor in anchors {
+            let argument = anchor.call.arguments[0].as_expression().expect("filtered above");
+            let context = Context { scope: anchor.scope, before: anchor.order, bindings: &[] };
+            let traces = self.trace_encoded(argument, context, &mut HashSet::new());
+            if traces.is_empty() {
+                diagnostics.unsupported += 1;
+            }
+            for trace in traces {
+                match self.recover(trace) {
+                    Some(fields) => {
+                        diagnostics.complete += 1;
+                        candidates.push(fields);
+                    }
+                    None => diagnostics.unsupported += 1,
+                }
+            }
+        }
+        if diagnostics.complete > 1 {
+            diagnostics.ambiguous = 1;
+        }
+        (candidates, diagnostics)
+    }
+
+    fn recover(&self, trace: Trace<'a>) -> Option<Result<Vec<Field>>> {
+        let (creation, _, creation_context) = self.origin(trace.value)?;
+        let mut fields = IndexMap::<&str, &Expression>::new();
+        let mut lower = creation.order;
+        let contexts = trace.segments.iter().copied().chain([creation_context]);
+        let targets = trace.targets.iter().copied().chain([trace.value]);
+        for (segment, target) in contexts.zip(targets) {
+            let writes = self.graph.writes.iter().filter(|write| {
+                write.scope.function == segment.scope.function
+                    && write.order >= lower.min(segment.before)
+                    && write.order <= lower.max(segment.before)
+                    && write.factory == creation.factory
+                    && self.value_binding(target) == Some(write.target)
+            });
+            for write in writes {
+                let key = write.key?;
+                fields.insert(key, write.value);
+            }
+            lower = segment.before;
+        }
+        if fields.len() <= 20
+            || !source::reads_challenge_option(fields.values().copied(), self.options)
+        {
+            return None;
+        }
+        Some(
+            fields
+                .into_iter()
+                .map(|(name, value)| {
+                    Field::parse(
+                        name.to_owned(),
+                        self.script.text(value).to_owned(),
+                        expression::static_value(self.script, value, self.options),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    fn trace_encoded(
+        &self,
+        expression: &'a Expression<'a>,
+        context: Context<'a>,
+        visiting: &mut HashSet<(Binding<'a>, usize)>,
+    ) -> Vec<Trace<'a>> {
+        let expression = expression.without_parentheses();
+        match expression {
+            Expression::Identifier(identifier) => {
+                let binding = self.script.binding(identifier);
+                if let Some(value) = self.bound_parameter(binding, context) {
+                    return self.trace_value(value, visiting);
+                }
+                let Some(definition) = self.reaching(binding, context) else { return Vec::new(); };
+                self.trace_value(Value::Expression(definition.value, Context {
+                    scope: definition.scope,
+                    before: definition.order,
+                    bindings: context.bindings,
+                }), visiting)
+            }
+            Expression::CallExpression(call) => {
+                let Some(payload) = call.arguments.first().and_then(Argument::as_expression) else {
+                    return Vec::new();
+                };
+                let callee = call.callee.without_parentheses();
+                if let Expression::Identifier(identifier) = callee {
+                    let binding = self.script.binding(identifier);
+                    if let Some(callable) = self.callable(binding, context) {
+                        if self.transparent_return(callable).is_some_and(|returned| self.same_parameter(returned, callable, 0)) {
+                            return self.trace_encoded(payload, context, visiting);
+                        }
+                        return Vec::new();
+                    }
+                    // An unresolved envelope is recognized only after its first argument has
+                    // independently resolved through an encoder to a payload.
+                    let traces = self.trace_encoded(payload, context, visiting);
+                    let configured = matches!(call.arguments.get(1).and_then(Argument::as_expression),
+                        Some(value) if matches!(expression::static_value(self.script, value, self.options),
+                            Some(JsValue::Bool(_))));
+                    return if configured { traces } else { Vec::new() };
+                }
+                // A member call is an encoder only because this send chain reached it.
+                self.trace_payload(payload, context, visiting)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn trace_payload(
+        &self,
+        expression: &'a Expression<'a>,
+        context: Context<'a>,
+        visiting: &mut HashSet<(Binding<'a>, usize)>,
+    ) -> Vec<Trace<'a>> {
+        let expression = expression.without_parentheses();
+        match expression {
+            Expression::Identifier(identifier) => {
+                let binding = self.script.binding(identifier);
+                if let Some(value) = self.bound_parameter(binding, context) {
+                    return self.trace_value(value, visiting);
+                }
+                let Some(definition) = self.reaching(binding, context) else { return Vec::new(); };
+                self.trace_value(Value::Expression(definition.value, Context {
+                    scope: definition.scope,
+                    before: definition.order,
+                    bindings: context.bindings,
+                }), visiting)
+            }
+            Expression::CallExpression(call) => {
+                let Expression::Identifier(identifier) = call.callee.without_parentheses() else {
+                    return Vec::new();
+                };
+                let Some(callable) = self.callable(self.script.binding(identifier), context) else {
+                    return Vec::new();
+                };
+                let Some(argument) = call.arguments.first().and_then(Argument::as_expression) else {
+                    return Vec::new();
+                };
+                if !self.transparent_return(callable).is_some_and(|returned| self.same_parameter(returned, callable, 0)) {
+                    return Vec::new();
+                }
+                self.trace_payload(argument, context, visiting)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn trace_value(&self, value: Value<'a>, visiting: &mut HashSet<(Binding<'a>, usize)>) -> Vec<Trace<'a>> {
+        match value {
+            Value::Expression(expression, context) => {
+                if let Expression::Identifier(identifier) = expression.without_parentheses() {
+                    let binding = self.script.binding(identifier);
+                    if visiting.insert((binding, context.before)) {
+                        let result = self.trace_payload(expression, context, visiting);
+                        visiting.remove(&(binding, context.before));
+                        return result;
+                    }
+                    return Vec::new();
+                }
+                self.trace_payload(expression, context, visiting)
+            }
+            Value::Parameter(binding, context) => {
+                let Some(callable) = self.callable_at_scope(binding, context.scope) else { return Vec::new(); };
+                let Some(position) = callable.params.items.iter().position(|parameter| {
+                    matches!(&parameter.pattern, BindingPattern::BindingIdentifier(identifier)
+                        if Binding::Symbol(identifier.symbol_id()) == binding)
+                }) else { return Vec::new(); };
+                let calls: Vec<_> = self.graph.calls.iter().copied().filter(|site| {
+                    self.script.is_global(&site.call.callee, "setTimeout")
+                        && site.call.arguments.first().and_then(Argument::as_expression).is_some_and(|callback| {
+                            self.resolve_callable(callback, Context { scope: site.scope, before: site.order, bindings: &[] })
+                                .is_some_and(|candidate| candidate.scope == callable.scope)
+                        }) || self.callee_binding(site.call).is_some_and(|callee| {
+                            self.callable(callee, Context { scope: site.scope, before: site.order, bindings: &[] })
+                                .is_some_and(|candidate| candidate.scope == callable.scope)
+                        })
+                }).collect();
+                calls.into_iter().filter_map(|site| {
+                    let timer = self.script.is_global(&site.call.callee, "setTimeout");
+                    let argument = if timer {
+                        site.call.arguments.get(position + 2)
+                    } else {
+                        site.call.arguments.get(position)
+                    }?.as_expression()?;
+                    let next = Context { scope: site.scope, before: site.order, bindings: &[] };
+                    let value = Value::Expression(argument, next);
+                    Some(Trace { value, segments: vec![context], targets: vec![Value::Parameter(binding, context)] })
+                }).collect()
+            }
+        }
+    }
+
+    fn origin(&self, value: Value<'a>) -> Option<(Creation<'a>, Value<'a>, Context<'a>)> {
+        match value {
+            Value::Expression(expression, context) => {
+                let Expression::Identifier(identifier) = expression.without_parentheses() else { return None; };
+                let definition = self.reaching(self.script.binding(identifier), context)?;
+                let creation = self.graph.creations.iter().find(|creation| {
+                    creation.scope.id == definition.scope.id && creation.order == definition.order
+                })?;
+                Some((creation.clone(), value, Context { scope: definition.scope, before: definition.order, bindings: &[] }))
+            }
+            Value::Parameter(_, _) => None,
+        }
+    }
+
+    fn reaching(&self, binding: Binding<'a>, context: Context<'a>) -> Option<Definition<'a>> {
+        self.graph.definitions.iter().copied().filter(|definition| {
+            definition.target == binding
+                && definition.order < context.before
+                && self.script.scoping.scope_ancestors(context.scope.id).any(|scope| scope == definition.scope.id)
+        }).max_by_key(|definition| definition.order)
+    }
+
+    fn bound_parameter(&self, binding: Binding<'a>, context: Context<'a>) -> Option<Value<'a>> {
+        let position = self.graph.callables.values().chain(self.graph.functions.iter()).find(|callable| callable.scope == context.scope)?
+            .params.items.iter().position(|parameter| matches!(&parameter.pattern,
+                BindingPattern::BindingIdentifier(identifier) if Binding::Symbol(identifier.symbol_id()) == binding))?;
+        context.bindings.get(position).copied().flatten()
+    }
+
+    fn callable(&self, binding: Binding<'a>, context: Context<'a>) -> Option<Callable<'a>> {
+        self.graph.callables.get(&binding).copied().or_else(|| {
+            let definition = self.reaching(binding, context)?;
+            self.graph.callables.values().chain(self.graph.functions.iter()).copied().find(|callable| match definition.value.without_parentheses() {
+                Expression::FunctionExpression(function) => callable.scope.function == function.span,
+                Expression::ArrowFunctionExpression(function) => callable.scope.function == function.span,
+                _ => false,
+            })
+        })
+    }
+
+    fn callable_at_scope(&self, binding: Binding<'a>, scope: Scope) -> Option<Callable<'a>> {
+        self.graph.callables.values().chain(self.graph.functions.iter()).copied().find(|callable| callable.binding == binding && callable.scope == scope)
+    }
+
+    fn resolve_callable(&self, expression: &Expression<'a>, context: Context<'a>) -> Option<Callable<'a>> {
+        match expression.without_parentheses() {
+            Expression::Identifier(identifier) => self.callable(self.script.binding(identifier), context),
+            Expression::FunctionExpression(function) => self.graph.callables.values().chain(self.graph.functions.iter()).copied().find(|callable| callable.scope.function == function.span),
+            Expression::ArrowFunctionExpression(function) => self.graph.callables.values().chain(self.graph.functions.iter()).copied().find(|callable| callable.scope.function == function.span),
+            _ => None,
+        }
+    }
+
+    fn callee_binding(&self, call: &CallExpression<'a>) -> Option<Binding<'a>> {
+        match call.callee.without_parentheses() {
+            Expression::Identifier(identifier) => Some(self.script.binding(identifier)),
+            _ => None,
+        }
+    }
+
+    fn transparent_return(&self, callable: Callable<'a>) -> Option<&'a Expression<'a>> {
+        match callable.body {
+            CallableBody::Expression(expression) => Some(expression),
+            CallableBody::Function(body) => match body.statements.as_slice() {
+                [Statement::ReturnStatement(statement)] => statement.argument.as_ref(),
+                _ => None,
+            },
+        }
+    }
+
+    fn same_parameter(&self, expression: &Expression<'a>, callable: Callable<'a>, position: usize) -> bool {
+        let Expression::Identifier(identifier) = expression.without_parentheses() else { return false; };
+        matches!(callable.params.items.get(position).map(|parameter| &parameter.pattern),
+            Some(BindingPattern::BindingIdentifier(parameter)) if self.script.binding(identifier) == Binding::Symbol(parameter.symbol_id()))
+    }
+
+    fn value_binding(&self, value: Value<'a>) -> Option<Binding<'a>> {
+        match value {
+            Value::Expression(Expression::Identifier(identifier), _) => Some(self.script.binding(identifier)),
+            Value::Parameter(binding, _) => Some(binding),
+            _ => None,
+        }
+    }
+
+}
+
+struct Collector<'b, 'a> {
+    script: Script<'a>,
+    graph: &'b mut Graph<'a>,
+    scope: Scope,
+    order: usize,
+}
+
+impl<'a> Collector<'_, 'a> {
+    fn preregister(&mut self, program: &'a oxc::ast::ast::Program<'a>) {
+        struct Functions<'b, 'c, 'a>(&'b mut Collector<'c, 'a>);
+        impl<'a> Visit<'a> for Functions<'_, '_, 'a> {
+            fn visit_function(&mut self, function: &Function<'a>, _: ScopeFlags) {
+                let function = self.0.script.lend(function, AstKind::as_function);
+                if function.r#type == FunctionType::FunctionDeclaration
+                    && let Some(id) = &function.id
+                    && let Some(body) = &function.body
+                {
+                    self.0.graph.callables.insert(Binding::Symbol(id.symbol_id()), Callable {
+                        binding: Binding::Symbol(id.symbol_id()),
+                        scope: Scope { id: function.scope_id(), function: function.span },
+                        params: &function.params,
+                        body: CallableBody::Function(body),
+                    });
+                }
+                if function.r#type == FunctionType::FunctionExpression
+                    && let Some(body) = &function.body
+                {
+                    self.0.graph.functions.push(Callable {
+                        binding: Binding::Global(""),
+                        scope: Scope { id: function.scope_id(), function: function.span },
+                        params: &function.params,
+                        body: CallableBody::Function(body),
+                    });
+                }
+                walk::walk_function(self, function, ScopeFlags::Function);
+            }
+            fn visit_arrow_function_expression(&mut self, arrow: &ArrowFunctionExpression<'a>) {
+                let arrow = self.0.script.lend(arrow, AstKind::as_arrow_function_expression);
+                self.0.graph.functions.push(Callable {
+                    binding: Binding::Global(""),
+                    scope: Scope { id: arrow.scope_id(), function: arrow.span },
+                    params: &arrow.params,
+                    body: match &arrow.body {
+                        oxc::ast::ast::ArrowFunctionBody::FunctionBody(body) => CallableBody::Function(body),
+                        expression => CallableBody::Expression(expression.to_expression()),
+                    },
+                });
+                walk::walk_arrow_function_expression(self, arrow);
+            }
+        }
+        Functions(self).visit_program(program);
+    }
+
+    fn in_scope(&mut self, scope: Scope, visit: impl FnOnce(&mut Self)) {
+        let previous = self.scope;
+        self.scope = scope;
+        visit(self);
+        self.scope = previous;
+    }
+
+    fn factory(&self, member: &MemberExpression<'a>, slot: usize) -> Option<FactoryId<'a>> {
+        let MemberExpression::ComputedMemberExpression(slot_member) = member else { return None; };
+        if ast::index_literal(&slot_member.expression) != Some(slot) {
+            return None;
+        }
+        let mut path = Vec::new();
+        let mut current = slot_member.object.without_parentheses();
+        while let Some(member) = current.as_member_expression() {
+            path.push(ast::member_str(member)?);
+            current = member.object().without_parentheses();
+        }
+        let Expression::Identifier(root) = current else { return None; };
+        path.reverse();
+        Some(FactoryId { root: self.script.binding(root), path })
+    }
+
+    fn same_parameter(&self, expression: &Expression<'a>, callable: Callable<'a>, position: usize) -> bool {
+        let Expression::Identifier(identifier) = expression.without_parentheses() else { return false; };
+        matches!(callable.params.items.get(position).map(|parameter| &parameter.pattern),
+            Some(BindingPattern::BindingIdentifier(parameter)) if self.script.binding(identifier) == Binding::Symbol(parameter.symbol_id()))
+    }
+}
+
+impl<'a> Visit<'a> for Collector<'_, 'a> {
+    fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
+        let function = self.script.lend(function, AstKind::as_function);
+        let scope = Scope { id: function.scope_id(), function: function.span };
+        self.in_scope(scope, |this| walk::walk_function(this, function, flags));
+    }
+
+    fn visit_arrow_function_expression(&mut self, arrow: &ArrowFunctionExpression<'a>) {
+        let arrow = self.script.lend(arrow, AstKind::as_arrow_function_expression);
+        let scope = Scope { id: arrow.scope_id(), function: arrow.span };
+        self.in_scope(scope, |this| walk::walk_arrow_function_expression(this, arrow));
+    }
+
+    fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
+        self.order += 1;
+        let declarator = self.script.lend(declarator, AstKind::as_variable_declarator);
+        if let BindingPattern::BindingIdentifier(target) = &declarator.id
+            && let Some(value) = &declarator.init
+        {
+            self.graph.definitions.push(Definition {
+                target: Binding::Symbol(target.symbol_id()), value, scope: self.scope, order: self.order,
+            });
+            if let Expression::CallExpression(call) = value.without_parentheses()
+                && call.arguments.is_empty()
+                && let Some(factory) = call.callee.without_parentheses().as_member_expression()
+                    .and_then(|member| self.factory(member, 1))
+            {
+                self.graph.creations.push(Creation { factory, scope: self.scope, order: self.order });
+            }
+        }
+        walk::walk_variable_declarator(self, declarator);
+    }
+
+    fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
+        self.order += 1;
+        let assignment = self.script.lend(assignment, AstKind::as_assignment_expression);
+        if let AssignmentTarget::AssignmentTargetIdentifier(target) = &assignment.left {
+            self.graph.definitions.push(Definition {
+                target: self.script.binding(target), value: &assignment.right,
+                scope: self.scope, order: self.order,
+            });
+        }
+        walk::walk_assignment_expression(self, assignment);
+    }
+
+    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        self.order += 1;
+        let call = self.script.lend(call, AstKind::as_call_expression);
+        let site = CallSite { call, scope: self.scope, order: self.order };
+        self.graph.calls.push(site);
+        if let Some(member) = call.callee.without_parentheses().as_member_expression()
+            && let Some(factory) = self.factory(member, 6)
+            && let [target, key, value] = &call.arguments[..]
+            && let Some(Expression::Identifier(target)) = target.as_expression()
+        {
+            self.graph.writes.push(Write {
+                target: self.script.binding(target), factory,
+                key: key.as_expression().and_then(ast::static_str),
+                value: value.as_expression().expect("three expression arguments"),
+                scope: self.scope, order: self.order,
+            });
+        } else if let Expression::Identifier(helper) = call.callee.without_parentheses()
+            && let Some(callable) = self.graph.callables.get(&self.script.binding(helper)).copied()
+            && let CallableBody::Function(body) = callable.body
+            && let [Statement::ReturnStatement(returned)] = body.statements.as_slice()
+            && let Some(Expression::CallExpression(inner)) = returned.argument.as_ref()
+            && let Some(member) = inner.callee.without_parentheses().as_member_expression()
+            && let Some(factory) = self.factory(member, 6)
+            && call.arguments.len() == 3
+            && inner.arguments.len() == 3
+            && (0..3).all(|index| self.same_parameter(
+                inner.arguments[index].as_expression().expect("helper argument"), callable, index))
+            && let Some(Expression::Identifier(target)) = call.arguments[0].as_expression()
+        {
+            self.graph.writes.push(Write {
+                target: self.script.binding(target), factory,
+                key: call.arguments[1].as_expression().and_then(ast::static_str),
+                value: call.arguments[2].as_expression().expect("three helper arguments"),
+                scope: self.scope, order: self.order,
+            });
+        }
+        walk::walk_call_expression(self, call);
     }
 }
 

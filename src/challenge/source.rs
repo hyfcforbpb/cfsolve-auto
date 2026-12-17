@@ -189,17 +189,27 @@ pub(crate) fn script_globals(source: &Source) -> Window {
 /// option.
 #[must_use]
 pub(crate) fn is_payload_template(object: &ObjectExpression<'_>, options: &Options) -> bool {
+    object.properties.len() > PAYLOAD_FIELDS && reads_challenge_option(
+        ast::key_values(object).map(|property| &property.value),
+        options,
+    )
+}
+
+/// Whether a payload expression reads the challenge type accepted for this options object.
+pub(crate) fn reads_challenge_option<'a>(
+    values: impl IntoIterator<Item = &'a Expression<'a>>,
+    options: &Options,
+) -> bool {
     let challenge = |value: &str| value.starts_with(INITIAL_CHALLENGE);
     let in_iframe = options
         .values()
         .any(|value| value.as_str().is_some_and(challenge));
     // The string values of the options the fields read.
-    let mut read = ast::key_values(object).filter_map(|property| {
-        let member = property.value.as_member_expression()?;
+    let mut read = values.into_iter().filter_map(|value| {
+        let member = value.as_member_expression()?;
         options.get(ast::member_str(member)?)?.as_str()
     });
-    object.properties.len() > PAYLOAD_FIELDS
-        && read.any(|value| challenge(value) || !in_iframe && PAGE_CHALLENGES.contains(&value))
+    read.any(|value| challenge(value) || !in_iframe && PAGE_CHALLENGES.contains(&value))
 }
 
 fn option_branch(conditional: &IfStatement<'_>, options: &Options) -> Option<bool> {

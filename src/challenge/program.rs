@@ -152,20 +152,14 @@ impl<'source> PreparedSession<'source> {
             visited_functions: BTreeSet::new(),
         };
         components.collect(script.program);
+        let mut backward = backward::BackwardTemplates::new(script, &request.options);
+        let (backward_templates, _backward_diag) = backward.finish();
+        components.templates.extend(backward_templates);
         let encoder = candidates::exactly_one(components.encoders, "XHR body encoder")?;
         let (initial_program, initialize_key) =
             candidates::exactly_one(components.programs, "literal initial VM program")?;
         let payload_fields =
             candidates::exactly_one(components.templates, "first payload template")??;
-
-        // Run backward analysis separately to avoid borrowing request.options across the move.
-        let mut backward = backward::BackwardTemplates::new(script, &request.options);
-        let (backward_templates, _backward_diag) = backward.finish();
-        let payload_fields = if backward_templates.is_empty() {
-            payload_fields
-        } else {
-            candidates::exactly_one(backward_templates, "backward payload template")??
-        };
 
         // The encoder assignment may be a standalone statement or part of a sequence or chain.
         // Search within IIFE statements without entering their nested functions.
