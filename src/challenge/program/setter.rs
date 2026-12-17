@@ -306,6 +306,17 @@ impl<'a> SetterTemplates<'a> {
 
         let mut templates = Vec::new();
         for (object, writes) in grouped {
+            #[cfg(debug_assertions)]
+            eprintln!(
+                "setter gate created={} consumed={} writes={} challenge={} factory_mismatch={}",
+                created.get(&object).is_some_and(Option::is_some),
+                consumed.contains(&object),
+                writes.len(),
+                writes.iter().any(|write| write.challenge),
+                writes
+                    .iter()
+                    .any(|write| self.find(write.factory) != created.get(&object).and_then(|factory| *factory).unwrap_or_else(|| self.find(write.factory)))
+            );
             let Some(Some(factory)) = created.get(&object) else {
                 continue;
             };
