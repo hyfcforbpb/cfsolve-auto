@@ -32,20 +32,6 @@ EXPECTED_SHAPE_FIELDS = (
     "unresolved_keys",
 )
 
-EXPECTED_TEMPLATE_FIELDS = (
-    "writes",
-    "creations",
-    "encoder_inputs",
-    "aliases",
-    "objects",
-    "created_objects",
-    "consumed_objects",
-    "challenged_objects",
-    "eligible",
-    "literal",
-    "candidates",
-)
-
 
 def _import_canary() -> Any:
     try:
@@ -59,12 +45,6 @@ def _shapes_text(**overrides: int) -> str:
     defaults = {f: 0 for f in EXPECTED_SHAPE_FIELDS}
     defaults.update(overrides)
     return ",".join(f"{k}:{v}" for k, v in defaults.items())
-
-
-def _template_shapes_text(**overrides: int) -> str:
-    values = {field: 0 for field in EXPECTED_TEMPLATE_FIELDS}
-    values.update(overrides)
-    return ",".join(f"{key}:{value}" for key, value in values.items())
 
 
 def _fake_native(
@@ -401,32 +381,6 @@ class TestInstallShapesInFailure:
         )
         serialized = json.dumps(result)
         assert "secret_name" not in serialized
-
-
-class TestTemplateShapesInFailure:
-    def test_template_shapes_are_extracted_without_raw_error(self) -> None:
-        canary = _import_canary()
-        shapes = _template_shapes_text(writes=24, creations=1, eligible=0)
-        native = _fake_native(
-            from_json_exc=RuntimeError(
-                f"secret-template-name [template_shapes={shapes}]"
-            ),
-        )
-        result = canary.run_canary(
-            _native=native, _profile_loader=_loader, timeout=10,
-        )
-        assert result["template_shapes"]["writes"] == 24
-        assert result["template_shapes"]["eligible"] == 0
-        assert "secret-template-name" not in json.dumps(result)
-
-    def test_template_shape_order_and_trailing_junk_are_rejected(self) -> None:
-        canary = _import_canary()
-        fields = list(EXPECTED_TEMPLATE_FIELDS)
-        fields[0], fields[1] = fields[1], fields[0]
-        reordered = ",".join(f"{field}:0" for field in fields)
-        assert canary.parse_template_shapes(f"template_shapes={reordered}") is None
-        valid = _template_shapes_text()
-        assert canary.parse_template_shapes(f"template_shapes={valid}junk") is None
 
 
 # ── CLI --execute with dependency injection ──────────────────────────────────

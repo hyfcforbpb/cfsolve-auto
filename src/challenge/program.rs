@@ -30,8 +30,6 @@ use crate::js::{JsValue, Options, Payload};
 use crate::script::Source;
 use crate::{candidates, vm};
 
-mod setter;
-
 /// The session's base64 alphabet: 64 distinct characters, optionally followed by the padding
 /// character.
 const ALPHABET_LENGTH: RangeInclusive<usize> = 64..=65;
@@ -150,18 +148,13 @@ impl<'source> PreparedSession<'source> {
             functions: HashMap::new(),
             pending_functions: Vec::new(),
             visited_functions: BTreeSet::new(),
-            setter: Default::default(),
-            setter_diagnostics: Default::default(),
-            visiting: None,
         };
         components.collect(script.program);
         let encoder = candidates::exactly_one(components.encoders, "XHR body encoder")?;
         let (initial_program, initialize_key) =
             candidates::exactly_one(components.programs, "literal initial VM program")?;
-        let template_shapes = components.setter_diagnostics.shape_text();
         let payload_fields =
-            candidates::exactly_one(components.templates, "first payload template")
-                .with_context(|| template_shapes)??;
+            candidates::exactly_one(components.templates, "first payload template")??;
 
         // The encoder assignment may be a standalone statement or part of a sequence or chain.
         // Search within IIFE statements without entering their nested functions.
@@ -548,39 +541,18 @@ struct Components<'session, 'a> {
     functions: HashMap<SymbolId, &'a Function<'a>>,
     pending_functions: Vec<SymbolId>,
     visited_functions: BTreeSet<SymbolId>,
-    setter: setter::SetterTemplates<'a>,
-    setter_diagnostics: setter::SetterDiagnostics,
-    visiting: Option<&'a Function<'a>>,
 }
 
 impl<'a> Components<'_, 'a> {
     fn collect(&mut self, program: &'a Program<'a>) {
-        for node in self.script.nodes.iter() {
-            if let AstKind::Function(function) = node.kind()
-                && function.r#type == FunctionType::FunctionDeclaration
-                && let Some(id) = &function.id
-            {
-                let symbol = id.symbol_id();
-                let ptr = self.script.lend(function, AstKind::as_function);
-                self.functions.insert(symbol, ptr);
-            }
-        }
         self.visit_program(program);
         while let Some(symbol) = self.pending_functions.pop() {
             if let Some(&function) = self.functions.get(&symbol)
                 && let Some(body) = &function.body
             {
-                self.visiting = Some(function);
                 self.visit_function_body(body);
-                self.visiting = None;
             }
         }
-        let literal = self.templates.len();
-        let (setter_templates, mut diagnostics) = std::mem::take(&mut self.setter).finish();
-        diagnostics.literal = literal;
-        diagnostics.candidates = literal + setter_templates.len();
-        self.templates.extend(setter_templates);
-        self.setter_diagnostics = diagnostics;
     }
 }
 
@@ -618,13 +590,6 @@ impl<'a> Visit<'a> for Components<'_, 'a> {
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        self.setter.record_call(
-            self.script,
-            &self.functions,
-            call,
-            self.options,
-            self.visiting,
-        );
         if vm::calls_runner(call, &self.runner)
             && let Some(program) = call
                 .arguments
@@ -637,24 +602,11 @@ impl<'a> Visit<'a> for Components<'_, 'a> {
         if let Some(member) = call.callee.without_parentheses().as_member_expression()
             && ast::member_str(member) == Some("send")
             && let Some(argument) = call.arguments.first().and_then(Argument::as_expression)
-            && let Some((encoder, arguments)) = ast::direct_call(argument)
+            && let Some((encoder, _)) = ast::direct_call(argument)
         {
             self.encoders.insert(self.script.binding(encoder));
-            if let Some(value) = arguments.first().and_then(Argument::as_expression) {
-                self.setter.consume(self.script, value);
-            }
         }
         walk::walk_call_expression(self, call);
-    }
-
-    fn visit_variable_declarator(&mut self, declaration: &VariableDeclarator<'a>) {
-        self.setter.record_variable(self.script, declaration);
-        walk::walk_variable_declarator(self, declaration);
-    }
-
-    fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
-        self.setter.record_assignment(self.script, assignment);
-        walk::walk_assignment_expression(self, assignment);
     }
 
     fn visit_if_statement(&mut self, conditional: &IfStatement<'a>) {
@@ -851,110 +803,10 @@ mod tests {
             functions: HashMap::new(),
             pending_functions: Vec::new(),
             visited_functions: BTreeSet::new(),
-            setter: Default::default(),
-            setter_diagnostics: Default::default(),
-            visiting: None,
         };
         components.collect(script.program);
         assert!(components.programs.contains_key("reachable-program"));
         assert!(!components.programs.contains_key("unreachable-program"));
-    }
-
-    fn qualified_setter_builder(label: &str, object: &str) -> String {
-        let put = format!("put_{label}");
-        let send = format!("send_{label}");
-        let schedule = format!("schedule_{label}");
-        let build = format!("build_{label}");
-        let mut writes = String::new();
-        for index in 1..=22 {
-            let value = match index {
-                1 => "opts.challenge_type",
-                2 => "opts.version",
-                10 => "opts.timestamp",
-                17 => "''",
-                18 => "factory[2]()",
-                19 => "undefined",
-                22 => "(opts.nested || {}).language",
-                _ => "0",
-            };
-            if index % 2 == 0 {
-                writes.push_str(&format!("factory[6]({object}, 'k{index:02}', {value});"));
-            } else {
-                writes.push_str(&format!("{put}({object}, 'k{index:02}', {value});"));
-            }
-        }
-        format!(
-            "function {put}(o, k, v) {{ return factory[6](o, k, v); }} \
-             function encode(value) {{ return value; }} \
-             function {send}(url, payload) {{ \
-               {put}(payload, 'k23', Date.now() - opts.started); \
-               {put}(payload, 'k24', opts.opaque); \
-               xhr.send(encode(payload)); }} \
-             function {schedule}(url, payload) {{ {send}(url, payload); }} \
-             function {build}() {{ const {object} = factory[1](); {writes} {schedule}(url, {object}); }} \
-             {build}();"
-        )
-    }
-
-    fn setter_fixture() -> String {
-        qualified_setter_builder("first", "p")
-    }
-
-    fn setter_components(source: &str) -> Vec<Result<Vec<Field>>> {
-        let parsed = ParsedScript::parse("t.js", source).unwrap();
-        let options = Options::from_iter([(
-            "challenge_type".to_owned(),
-            JsValue::String("interactive".into()),
-        )]);
-        let mut components = Components {
-            script: parsed.script(),
-            options: &options,
-            runner: "run".into(),
-            encoders: BTreeSet::new(),
-            programs: BTreeMap::new(),
-            templates: Vec::new(),
-            functions: HashMap::new(),
-            pending_functions: Vec::new(),
-            visited_functions: BTreeSet::new(),
-            setter: Default::default(),
-            setter_diagnostics: Default::default(),
-            visiting: None,
-        };
-        components.collect(parsed.script().program);
-        components.templates
-    }
-
-    #[test]
-    fn recovers_ordered_fields_from_factory_and_setter_payload() {
-        let mut templates = setter_components(&setter_fixture());
-        assert_eq!(templates.len(), 1);
-        let fields = templates.pop().unwrap().unwrap();
-        let names: Vec<&str> = fields.iter().map(|field| field.name.as_str()).collect();
-        let expected: Vec<String> = (1..=24).map(|index| format!("k{index:02}")).collect();
-        assert_eq!(names, expected.iter().map(String::as_str).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn rejects_counter_and_dynamic_projection_objects() {
-        let source = "function encode(value) { return value; } \
-             const counters = factory[1](); \
-             factory[6](counters, 'c1', 0); factory[6](counters, 'c2', 0); \
-             factory[6](counters, 'c3', 0); factory[6](counters, 'c4', 0); \
-             factory[6](counters, 'c5', 0); factory[6](counters, 'c6', 0); \
-             factory[6](counters, 'c7', 0); factory[6](counters, 'c8', 0); \
-             factory[6](counters, keys[i], 0); xhr.send(encode(counters));";
-        assert!(setter_components(source).is_empty());
-    }
-
-    #[test]
-    fn repeated_qualified_setter_payloads_remain_ambiguous() {
-        let source = format!(
-            "{}{}",
-            qualified_setter_builder("first", "p"),
-            qualified_setter_builder("second", "q")
-        );
-        let templates = setter_components(&source);
-        assert!(candidates::exactly_one(templates, "first payload template").is_err());
     }
 
     // ── install_shapes error message tests ───────────────────────────────
