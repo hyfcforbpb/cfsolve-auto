@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-17
 
-**Status:** Approved for an analysis-only spike under the user's standing autonomous-continuation instruction. It is not a solver-compatibility claim or a stable-candidate/release feature.
+**Status:** Superseded before implementation. The user subsequently supplied a real AO3 g-generation handoff with a working VM overlay and deobfuscated evidence, making this exporter unnecessary. The partial tests-only draft was removed; no exporter production code or workflow change is retained.
 
 ## Problem
 

@@ -1,5 +1,7 @@
 # g-generation Structure Export Implementation Plan
 
+**Superseded before implementation:** replaced by the user's real AO3 g-generation handoff; no code from this plan is retained.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Export one bounded, normalized AST dependency-closure report from the real Cloudflare g-generation capture without exposing raw challenge material.
