@@ -851,7 +851,11 @@ mod tests {
         assert!(!components.programs.contains_key("unreachable-program"));
     }
 
-    fn setter_fixture() -> String {
+    fn qualified_setter_builder(label: &str, object: &str) -> String {
+        let put = format!("put_{label}");
+        let send = format!("send_{label}");
+        let schedule = format!("schedule_{label}");
+        let build = format!("build_{label}");
         let mut writes = String::new();
         for index in 1..=22 {
             let value = match index {
@@ -864,20 +868,27 @@ mod tests {
                 22 => "(opts.nested || {}).language",
                 _ => "0",
             };
-            let setter = if index % 2 == 0 { "factory[6]" } else { "put" };
-            writes.push_str(&format!("{setter}(p, 'k{index:02}', {value});"));
+            if index % 2 == 0 {
+                writes.push_str(&format!("factory[6]({object}, 'k{index:02}', {value});"));
+            } else {
+                writes.push_str(&format!("{put}({object}, 'k{index:02}', {value});"));
+            }
         }
         format!(
-            "function put(o, k, v) {{ return factory[6](o, k, v); }} \
+            "function {put}(o, k, v) {{ return factory[6](o, k, v); }} \
              function encode(value) {{ return value; }} \
-             function send_first(url, payload) {{ \
-               put(payload, 'k23', Date.now() - opts.started); \
-               put(payload, 'k24', opts.opaque); \
+             function {send}(url, payload) {{ \
+               {put}(payload, 'k23', Date.now() - opts.started); \
+               {put}(payload, 'k24', opts.opaque); \
                xhr.send(encode(payload)); }} \
-             function schedule_send(url, payload) {{ send_first(url, payload); }} \
-             function build_first() {{ const p = factory[1](); {writes} schedule_send(url, p); }} \
-             build_first();"
+             function {schedule}(url, payload) {{ {send}(url, payload); }} \
+             function {build}() {{ const {object} = factory[1](); {writes} {schedule}(url, {object}); }} \
+             {build}();"
         )
+    }
+
+    fn setter_fixture() -> String {
+        qualified_setter_builder("first", "p")
     }
 
     fn setter_components(source: &str) -> Vec<Result<Vec<Field>>> {
@@ -927,7 +938,11 @@ mod tests {
 
     #[test]
     fn repeated_qualified_setter_payloads_remain_ambiguous() {
-        let source = setter_fixture().replace("build_first();", "build_first(); build_first();");
+        let source = format!(
+            "{}{}",
+            qualified_setter_builder("first", "p"),
+            qualified_setter_builder("second", "q")
+        );
         let templates = setter_components(&source);
         assert!(candidates::exactly_one(templates, "first payload template").is_err());
     }
