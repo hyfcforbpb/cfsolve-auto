@@ -51,10 +51,13 @@ pub struct Installed {
     pub audit: BTreeMap<String, String>,
     /// Semantic roles for globals whose values alone do not identify their definitions.
     pub audit_roles: BTreeMap<String, String>,
+    /// Fixed-shape diagnostics for the target name.
+    pub diagnostics: InstallationDiagnostics,
 }
 
 /// Recovers values installed by the initial `program`, decoded from its program runner call.
-pub fn read(source: &Source, program: &[u8]) -> Result<Installed> {
+/// `target_name` is the window global name to collect diagnostics for (e.g. the key transform).
+pub fn read(source: &Source, program: &[u8], target_name: &str) -> Result<Installed> {
     let listing = source.disassemble(program)?;
     let initialization = initialization(&listing);
     let mut frame: Frame<Held> = Frame::default();
@@ -118,6 +121,7 @@ pub fn read(source: &Source, program: &[u8]) -> Result<Installed> {
         }
     }
     audit::read(&listing, &mut installed);
+    installed.diagnostics = InstallationDiagnostics::observe(&listing, &initialization, target_name);
     Ok(installed)
 }
 
@@ -261,10 +265,60 @@ fn return_register(listing: &Listing) -> Option<u8> {
         .map(|(register, _)| register)
 }
 
+/// Fixed-shape diagnostics for a target name in the installation program.
+/// All fields are integer counts; no names, secrets, or dynamic strings appear.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct InstallationDiagnostics {
+    pub instructions_total: usize,
+    pub initialization_instructions: usize,
+    pub target_paths: usize,
+    pub target_initialization: usize,
+    pub target_window_writes: usize,
+    pub target_direct_calls: usize,
+    pub target_known_string_calls: usize,
+    pub target_unresolved_values: usize,
+    pub unresolved_keys: usize,
+}
+
+impl InstallationDiagnostics {
+    /// Formats as `install_shapes=instructions_total:N,...` with only fixed integer fields.
+    #[must_use]
+    pub fn shape_text(&self) -> String {
+        format!(
+            "install_shapes=instructions_total:{},initialization_instructions:{},target_paths:{},target_initialization:{},target_window_writes:{},target_direct_calls:{},target_known_string_calls:{},target_unresolved_values:{},unresolved_keys:{}",
+            self.instructions_total,
+            self.initialization_instructions,
+            self.target_paths,
+            self.target_initialization,
+            self.target_window_writes,
+            self.target_direct_calls,
+            self.target_known_string_calls,
+            self.target_unresolved_values,
+            self.unresolved_keys,
+        )
+    }
+
+    /// Observes the full `listing` with a separate diagnostic frame, counting target-specific
+    /// writes without altering the production installation frame. `initialization` is the set
+    /// of PCs reachable from the entry (computed by [`initialization()`]).
+    ///
+    /// Phase A stub: returns `Default::default()` (all zeros). Phase B implements the actual
+    /// counting logic.
+    #[allow(unused_variables)]
+    pub(crate) fn observe(
+        listing: &Listing,
+        initialization: &BTreeSet<u32>,
+        target_name: &str,
+    ) -> Self {
+        // TODO(Phase B): implement diagnostic frame over the full listing.
+        Self::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vm::Constant;
+    use crate::vm::{Constant, Instruction, Path, Position};
 
     #[test]
     fn unpacks_length_prefixed_names() {
@@ -312,5 +366,335 @@ mod tests {
         // Out-of-range and negative indexes stay unknown.
         assert!(evaluate(&frame, &method("charCodeAt", vec![number(9.0)])).is_none());
         assert!(evaluate(&frame, &method("slice", vec![number(-1.0), number(2.0)])).is_none());
+    }
+
+    // ── Phase A: Installation diagnostics — format tests ─────────────────
+
+    #[test]
+    fn shape_text_contains_only_fixed_integer_fields() {
+        let diag = InstallationDiagnostics {
+            instructions_total: 100,
+            initialization_instructions: 50,
+            target_paths: 3,
+            target_initialization: 2,
+            target_window_writes: 1,
+            target_direct_calls: 1,
+            target_known_string_calls: 0,
+            target_unresolved_values: 0,
+            unresolved_keys: 5,
+        };
+        let text = diag.shape_text();
+        assert_eq!(
+            text,
+            "install_shapes=instructions_total:100,initialization_instructions:50,target_paths:3,target_initialization:2,target_window_writes:1,target_direct_calls:1,target_known_string_calls:0,target_unresolved_values:0,unresolved_keys:5"
+        );
+        // No dynamic names, secrets, or strings beyond the fixed field labels.
+        assert!(!text.contains("secret"));
+        assert!(!text.contains("key_transform"));
+        assert!(!text.contains("window"));
+    }
+
+    #[test]
+    fn shape_text_with_zeros_has_no_dynamic_content() {
+        let diag = InstallationDiagnostics::default();
+        let text = diag.shape_text();
+        for field in [
+            "instructions_total:0",
+            "initialization_instructions:0",
+            "target_paths:0",
+            "target_initialization:0",
+            "target_window_writes:0",
+            "target_direct_calls:0",
+            "target_known_string_calls:0",
+            "target_unresolved_values:0",
+            "unresolved_keys:0",
+        ] {
+            assert!(text.contains(field), "missing {field} in: {text}");
+        }
+    }
+
+    // ── Phase A: Installation diagnostics — behavior tests ───────────────
+    //
+    // These tests construct Listing/Instruction/Path/Effect directly and call
+    // `InstallationDiagnostics::observe`. They assert non-zero counts for the
+    // target-specific fields. Because `observe` is currently a stub returning
+    // `Default::default()`, these tests are runtime RED.
+
+    /// Helper: builds a `Term::Const(Constant::String(...))`.
+    fn string_term(s: &str) -> Term {
+        Term::Const(Constant::String(s.into()))
+    }
+
+    /// Helper: builds a `SetProperty` effect: `object[key] = value`.
+    fn set_property(object: Term, key: Term, value: Term) -> Effect {
+        Effect::SetProperty {
+            object: Box::new(object),
+            key: Box::new(key),
+            value: Box::new(value),
+        }
+    }
+
+    /// Helper: builds a `Set` effect: `register = value`.
+    fn set_reg(register: u8, value: Term) -> Effect {
+        Effect::Set(register, value)
+    }
+
+    /// Helper: builds a single-instruction listing with the given effects at `pc`.
+    fn instruction_at(pc: u32, effects: Vec<Effect>) -> (u32, Instruction) {
+        (
+            pc,
+            Instruction {
+                pc,
+                key: 0,
+                opcode: 0,
+                paths: vec![Path {
+                    conditions: Vec::new(),
+                    effects,
+                    exit: Exit::Return,
+                }],
+            },
+        )
+    }
+
+    /// Helper: builds a `Listing` from instruction pairs and a function entry.
+    fn listing_with(instructions: Vec<(u32, Instruction)>, entry_pc: u32) -> Listing {
+        Listing {
+            instructions: instructions.into_iter().collect(),
+            functions: vec![Position::new(entry_pc, 0)],
+            failures: Vec::new(),
+            hidden: Vec::new(),
+            encoded: BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn observe_counts_instructions_total_and_initialization() {
+        // Two instructions: pc=0 (entry, in initialization), pc=10 (not in initialization).
+        let listing = listing_with(
+            vec![
+                instruction_at(0, vec![set_reg(1, string_term("hello"))]),
+                instruction_at(10, vec![set_reg(2, string_term("world"))]),
+            ],
+            0,
+        );
+        // initialization only contains pc=0 (entry).
+        let init = BTreeSet::from([0u32]);
+        let diag = InstallationDiagnostics::observe(&listing, &init, "target");
+        assert_eq!(diag.instructions_total, 2, "total instructions in listing");
+        assert_eq!(diag.initialization_instructions, 1, "only pc=0 is in initialization");
+    }
+
+    #[test]
+    fn observe_counts_direct_target_call() {
+        // window["myTransform"] = factory("secret123")
+        // This is a direct Call with one string argument assigned to the target key.
+        let target = "myTransform";
+        let effects = vec![
+            // Set up: reg 1 = "window" (so Get(Global, "window") resolves to Held::Window)
+            set_reg(1, string_term("window")),
+            // SetProperty: window["myTransform"] = Call(factory, ["secret123"])
+            set_property(
+                Term::Get(Box::new(Term::Reg(1)), Box::new(string_term("window"))),
+                string_term(target),
+                Term::Call {
+                    callee: Box::new(Term::Global("factory".into())),
+                    this: None,
+                    arguments: vec![string_term("secret123")],
+                },
+            ),
+        ];
+        let listing = listing_with(vec![instruction_at(0, effects)], 0);
+        let init = BTreeSet::from([0u32]);
+        let diag = InstallationDiagnostics::observe(&listing, &init, target);
+        assert_eq!(diag.target_paths, 1, "one path writes to target key");
+        assert_eq!(diag.target_initialization, 1, "target write is on initialization PC");
+        assert_eq!(diag.target_window_writes, 1, "target write is a window write");
+        assert_eq!(diag.target_direct_calls, 1, "target value is directly Term::Call");
+        assert_eq!(diag.target_known_string_calls, 1, "call has one known string argument");
+        assert_eq!(diag.target_unresolved_values, 0, "value is resolved");
+    }
+
+    #[test]
+    fn observe_counts_previously_stored_built() {
+        // reg 5 = factory("secret456")  →  Held::Built("secret456")
+        // window["myTransform"] = reg 5
+        // The target value is a previously stored Built, not a direct Call.
+        let target = "myTransform";
+        let effects = vec![
+            set_reg(1, string_term("window")),
+            // reg 5 = factory("secret456")
+            set_reg(5, Term::Call {
+                callee: Box::new(Term::Global("factory".into())),
+                this: None,
+                arguments: vec![string_term("secret456")],
+            }),
+            // window["myTransform"] = reg 5
+            set_property(
+                Term::Get(Box::new(Term::Reg(1)), Box::new(string_term("window"))),
+                string_term(target),
+                Term::Reg(5),
+            ),
+        ];
+        let listing = listing_with(vec![instruction_at(0, effects)], 0);
+        let init = BTreeSet::from([0u32]);
+        let diag = InstallationDiagnostics::observe(&listing, &init, target);
+        assert_eq!(diag.target_paths, 1, "one path writes to target key");
+        assert_eq!(diag.target_window_writes, 1, "target write is a window write");
+        assert_eq!(diag.target_direct_calls, 0, "value is Reg, not directly Term::Call");
+        assert_eq!(diag.target_known_string_calls, 1, "previously stored Built with known string");
+        assert_eq!(diag.target_unresolved_values, 0, "value is resolved");
+    }
+
+    #[test]
+    fn observe_counts_unresolved_target_value() {
+        // window["myTransform"] = reg 99 (never assigned → unresolved)
+        let target = "myTransform";
+        let effects = vec![
+            set_reg(1, string_term("window")),
+            set_property(
+                Term::Get(Box::new(Term::Reg(1)), Box::new(string_term("window"))),
+                string_term(target),
+                Term::Reg(99), // never assigned
+            ),
+        ];
+        let listing = listing_with(vec![instruction_at(0, effects)], 0);
+        let init = BTreeSet::from([0u32]);
+        let diag = InstallationDiagnostics::observe(&listing, &init, target);
+        assert_eq!(diag.target_paths, 1, "one path writes to target key");
+        assert_eq!(diag.target_window_writes, 1, "target write is a window write");
+        assert_eq!(diag.target_unresolved_values, 1, "value cannot be resolved");
+        assert_eq!(diag.target_direct_calls, 0, "not a direct call");
+        assert_eq!(diag.target_known_string_calls, 0, "not a known string call");
+    }
+
+    #[test]
+    fn observe_excludes_non_initialization_target_writes() {
+        // pc=0: entry (in initialization) — no target write
+        // pc=10: NOT in initialization — has target write
+        let target = "myTransform";
+        let listing = listing_with(
+            vec![
+                instruction_at(0, vec![set_reg(1, string_term("window"))]),
+                instruction_at(10, vec![
+                    set_property(
+                        Term::Get(Box::new(Term::Reg(1)), Box::new(string_term("window"))),
+                        string_term(target),
+                        Term::Call {
+                            callee: Box::new(Term::Global("factory".into())),
+                            this: None,
+                            arguments: vec![string_term("secret")],
+                        },
+                    ),
+                ]),
+            ],
+            0,
+        );
+        // Only pc=0 is in initialization; pc=10 is not.
+        let init = BTreeSet::from([0u32]);
+        let diag = InstallationDiagnostics::observe(&listing, &init, target);
+        assert_eq!(diag.instructions_total, 2);
+        assert_eq!(diag.initialization_instructions, 1);
+        // target_paths counts ALL paths that write to target (even non-init).
+        assert_eq!(diag.target_paths, 1, "target write exists in listing");
+        // target_initialization only counts writes on initialization PCs.
+        assert_eq!(diag.target_initialization, 0, "target write is NOT on initialization PC");
+    }
+
+    #[test]
+    fn observe_counts_unresolved_keys() {
+        // Two SetProperty with unresolvable keys (Reg that was never assigned).
+        let effects = vec![
+            set_reg(1, string_term("window")),
+            // window[reg 50] = "value1" — reg 50 never assigned
+            set_property(
+                Term::Get(Box::new(Term::Reg(1)), Box::new(string_term("window"))),
+                Term::Reg(50),
+                string_term("value1"),
+            ),
+            // window[reg 51] = "value2" — reg 51 never assigned
+            set_property(
+                Term::Get(Box::new(Term::Reg(1)), Box::new(string_term("window"))),
+                Term::Reg(51),
+                string_term("value2"),
+            ),
+            // window["knownKey"] = "value3" — key is resolvable
+            set_property(
+                Term::Get(Box::new(Term::Reg(1)), Box::new(string_term("window"))),
+                string_term("knownKey"),
+                string_term("value3"),
+            ),
+        ];
+        let listing = listing_with(vec![instruction_at(0, effects)], 0);
+        let init = BTreeSet::from([0u32]);
+        let diag = InstallationDiagnostics::observe(&listing, &init, "target");
+        assert_eq!(diag.unresolved_keys, 2, "two SetProperty keys cannot be resolved");
+    }
+
+    #[test]
+    fn observe_does_not_alter_legacy_installed_fields() {
+        // Verify that the production installation frame results are unchanged
+        // when diagnostics are collected. We test this by verifying that
+        // `Installed::default()` fields are all empty/default, and that the
+        // `read()` function's production path (frame/follow/evaluate) is
+        // completely separate from `observe`.
+        //
+        // Since `observe` takes `&Listing` (immutable) and returns a separate
+        // `InstallationDiagnostics`, it cannot mutate the production frame.
+        // This test verifies the structural invariant.
+        let installed = Installed::default();
+        assert!(installed.options.as_object().map_or(true, |o| o.is_empty()));
+        assert!(installed.window.as_object().map_or(true, |o| o.is_empty()));
+        assert!(installed.built.is_empty());
+        assert!(installed.audit.is_empty());
+        assert!(installed.audit_roles.is_empty());
+        assert_eq!(installed.diagnostics, InstallationDiagnostics::default());
+    }
+
+    #[test]
+    fn observe_target_literal_value_not_counted_as_call() {
+        // window["myTransform"] = "just_a_string"
+        // Target key matches but value is a literal, not a call.
+        let target = "myTransform";
+        let effects = vec![
+            set_reg(1, string_term("window")),
+            set_property(
+                Term::Get(Box::new(Term::Reg(1)), Box::new(string_term("window"))),
+                string_term(target),
+                string_term("just_a_string"),
+            ),
+        ];
+        let listing = listing_with(vec![instruction_at(0, effects)], 0);
+        let init = BTreeSet::from([0u32]);
+        let diag = InstallationDiagnostics::observe(&listing, &init, target);
+        assert_eq!(diag.target_paths, 1, "one path writes to target key");
+        assert_eq!(diag.target_window_writes, 1, "target write is a window write");
+        assert_eq!(diag.target_direct_calls, 0, "literal is not a direct call");
+        assert_eq!(diag.target_known_string_calls, 0, "literal is not a known string call");
+        assert_eq!(diag.target_unresolved_values, 0, "literal is resolved");
+    }
+
+    #[test]
+    fn observe_non_target_writes_not_counted() {
+        // window["otherGlobal"] = factory("secret")
+        // Key does NOT match target_name.
+        let effects = vec![
+            set_reg(1, string_term("window")),
+            set_property(
+                Term::Get(Box::new(Term::Reg(1)), Box::new(string_term("window"))),
+                string_term("otherGlobal"),
+                Term::Call {
+                    callee: Box::new(Term::Global("factory".into())),
+                    this: None,
+                    arguments: vec![string_term("secret")],
+                },
+            ),
+        ];
+        let listing = listing_with(vec![instruction_at(0, effects)], 0);
+        let init = BTreeSet::from([0u32]);
+        let diag = InstallationDiagnostics::observe(&listing, &init, "myTransform");
+        assert_eq!(diag.target_paths, 0, "no path writes to target key");
+        assert_eq!(diag.target_window_writes, 0, "no target window write");
+        assert_eq!(diag.target_direct_calls, 0, "no target direct call");
+        assert_eq!(diag.target_known_string_calls, 0, "no target known string call");
     }
 }

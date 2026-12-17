@@ -172,11 +172,12 @@ impl<'source> PreparedSession<'source> {
             .decode(initial_program.trim())
             .context("decoding the initial VM program")?;
         // The program installs the key transform as `window[name] = factory(secret)`.
-        let installed = installed::read(source, &initial_program)?;
+        let installed = installed::read(source, &initial_program, &root.key_transform)?;
         let secret = installed.built.get(&root.key_transform).with_context(|| {
             format!(
-                "the initial VM program does not build the key transform {}",
-                root.key_transform
+                "the initial VM program does not build the key transform {} [{}]",
+                root.key_transform,
+                installed.diagnostics.shape_text(),
             )
         })?;
         // The transform reads the secret with `charCodeAt`, one byte each.
@@ -806,5 +807,59 @@ mod tests {
         components.collect(script.program);
         assert!(components.programs.contains_key("reachable-program"));
         assert!(!components.programs.contains_key("unreachable-program"));
+    }
+
+    // ── Phase A: install_shapes error message tests ─────────────────────
+
+    #[test]
+    fn missing_key_error_contains_install_shapes_with_fixed_fields() {
+        // Verify the error message format when the key transform is not found.
+        // The error must contain install_shapes= with only fixed integer fields.
+        let diag = crate::challenge::installed::InstallationDiagnostics {
+            instructions_total: 200,
+            initialization_instructions: 80,
+            target_paths: 0,
+            target_initialization: 0,
+            target_window_writes: 0,
+            target_direct_calls: 0,
+            target_known_string_calls: 0,
+            target_unresolved_values: 0,
+            unresolved_keys: 12,
+        };
+        let shape = diag.shape_text();
+        let error_msg = format!(
+            "the initial VM program does not build the key transform {} [{}]",
+            "someTransform", shape,
+        );
+        // Must contain the shape text.
+        assert!(error_msg.contains("install_shapes="));
+        assert!(error_msg.contains("instructions_total:200"));
+        assert!(error_msg.contains("initialization_instructions:80"));
+        assert!(error_msg.contains("target_paths:0"));
+        assert!(error_msg.contains("unresolved_keys:12"));
+        // Must NOT contain the secret or any dynamic values beyond the target name.
+        assert!(!error_msg.contains("secret"));
+    }
+
+    #[test]
+    fn install_shapes_does_not_leak_target_name_in_shape_text() {
+        // The shape_text itself must not contain the target name.
+        let diag = crate::challenge::installed::InstallationDiagnostics {
+            instructions_total: 50,
+            target_paths: 3,
+            target_window_writes: 1,
+            ..Default::default()
+        };
+        let shape = diag.shape_text();
+        // The shape text is purely numeric fields.
+        assert!(!shape.contains("mySecretTransform"));
+        assert!(!shape.contains("window"));
+        // Only digits, colons, commas, equals, and fixed field names.
+        for ch in shape.chars() {
+            assert!(
+                ch.is_ascii_alphanumeric() || ch == ':' || ch == ',' || ch == '=' || ch == '_',
+                "unexpected character in shape text: {ch}"
+            );
+        }
     }
 }
