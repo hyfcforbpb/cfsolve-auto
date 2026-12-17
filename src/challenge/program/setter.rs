@@ -73,7 +73,7 @@ pub(super) struct SetterTemplates<'a> {
     writes: Vec<Write<'a>>,
     creations: Vec<(Binding<'a>, FactoryId<'a>)>,
     encoder_inputs: Vec<Binding<'a>>,
-    encoded_values: HashMap<Binding<'a>, Binding<'a>>,
+    encoded_values: HashMap<Binding<'a>, BTreeSet<Binding<'a>>>,
     parameter_aliases: Vec<ParameterAlias<'a>>,
     static_key_calls: usize,
     direct_static_key_calls: usize,
@@ -593,12 +593,12 @@ impl<'a> SetterTemplates<'a> {
         value: &Expression<'a>,
     ) {
         if let Expression::Identifier(source) = value.without_parentheses() {
-            if let Some(payload) = self
+            if let Some(payloads) = self
                 .encoded_values
                 .get(&script.binding(source.as_ref()))
-                .copied()
+                .cloned()
             {
-                self.encoded_values.insert(target, payload);
+                self.encoded_values.entry(target).or_default().extend(payloads);
                 self.encoded_copies += 1;
             }
             return;
@@ -613,15 +613,15 @@ impl<'a> SetterTemplates<'a> {
             return;
         };
         let source = script.binding(source.as_ref());
-        if let Some(payload) = self.encoded_values.get(&source).copied() {
-            self.encoded_values.insert(target, payload);
+        if let Some(payloads) = self.encoded_values.get(&source).cloned() {
+            self.encoded_values.entry(target).or_default().extend(payloads);
             self.encoded_copies += 1;
             return;
         }
         if call.callee.without_parentheses().as_member_expression().is_some()
             && !matches!(Self::computed_index(call), Some(1 | 6))
         {
-            self.encoded_values.insert(target, source);
+            self.encoded_values.entry(target).or_default().insert(source);
             self.encoded_starts += 1;
         }
     }
@@ -630,13 +630,15 @@ impl<'a> SetterTemplates<'a> {
         let Expression::Identifier(encoded) = value.without_parentheses() else {
             return;
         };
-        if let Some(payload) = self
+        if let Some(payloads) = self
             .encoded_values
             .get(&script.binding(encoded.as_ref()))
-            .copied()
+            .cloned()
         {
-            self.encoder_inputs.push(payload);
-            self.encoded_sends += 1;
+            for payload in payloads {
+                self.encoder_inputs.push(payload);
+                self.encoded_sends += 1;
+            }
         }
     }
 

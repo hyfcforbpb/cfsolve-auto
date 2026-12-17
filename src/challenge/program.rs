@@ -1068,12 +1068,23 @@ mod tests {
 
     #[test]
     fn preserves_encoded_payload_candidates_across_overwrites() {
-        let source = setter_fixture().replace(
-            "xhr.send(encode(payload));",
-            "let encoded = namespace._encode(payload); \
-             encoded = namespace._encode(other); \
-             const body = wrap(encoded, true); xhr.send(body);",
-        );
+        let source = setter_fixture()
+            .replace("factory[", "vm.factory[")
+            .replace(
+                "function send_first(url, payload)",
+                "function send_first(url, payload, unused)",
+            )
+            .replace(
+                "function schedule_first(url, payload) { send_first(url, payload); }",
+                "",
+            )
+            .replace("schedule_first(url, p);", "setTimeout(send_first, 100, url, p);")
+            .replace(
+                "xhr.send(encode(payload));",
+                "let encoded = namespace._encode(payload); \
+                 encoded = namespace._encode(other); \
+                 const body = wrap(encoded, true); xhr.send(body);",
+            );
         let mut templates = setter_components(&source);
         assert_eq!(templates.len(), 1);
         assert_eq!(templates.pop().unwrap().unwrap().len(), 24);
