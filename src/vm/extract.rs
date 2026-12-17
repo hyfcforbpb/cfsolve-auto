@@ -1554,4 +1554,233 @@ mod tests {
         assert_eq!(found.class.id.as_ref().unwrap().name, "M");
         assert_eq!(found.run.id.as_ref().unwrap().name, "run");
     }
+
+    // ── Phase A: Switch handler metadata and argument tests ─────────────────
+    // These tests define the contract for Phase B implementation of
+    // Handler<'ast> { function, arguments } replacing bare &Function in the
+    // handlers map.  They are expected to FAIL against the current code which
+    // only supports single-argument (machine-only) handler calls.
+
+    /// Helper: builds a script with a dispatch switch and returns the parsed
+    /// pieces needed to call `extract::handlers`.
+    fn dispatch_source(switch_body: &str) -> String {
+        format!(
+            "function f(O) {{ class M {{}} \
+             function run(m, pc, key, cells) {{ dispatch(m); }} \
+             function dispatch(m) {{ switch (x) {{ {switch_body} }} }} \
+             function handlerA(m) {{}} \
+             function handlerB(m) {{}} \
+             function handlerC(m) {{}} \
+             O.vlJM8 = function(p) {{ return run(new M(p), 0, 238, []); }}; }}"
+        )
+    }
+
+    /// Helper: parses a dispatch source and calls `extract::handlers`.
+    fn extract_handlers_from(source: &str) -> Result<HashMap<u8, &Function<'_>>> {
+        let parsed = ParsedScript::parse("t", source).unwrap();
+        let script = parsed.script();
+        let found = find(script).unwrap();
+        let functions = functions(&found.body.statements);
+        let run = run_function(script, &functions, found.run).unwrap();
+        handlers(script, &functions, &run.dispatch)
+    }
+
+    #[test]
+    fn legacy_machine_only_handlers() {
+        // Existing behavior: each case calls handler(machine) with exactly one arg.
+        let source = dispatch_source(
+            "case 0: handlerA(m); break; \
+             case 1: handlerB(m); break; \
+             case 2: handlerC(m); break;",
+        );
+        let result = extract_handlers_from(&source);
+        assert!(
+            result.is_ok(),
+            "legacy machine-only handlers should work: {source}"
+        );
+        let map = result.unwrap();
+        assert_eq!(map.len(), 3);
+        assert!(map.contains_key(&0));
+        assert!(map.contains_key(&1));
+        assert!(map.contains_key(&2));
+    }
+
+    #[test]
+    fn handler_with_extra_numeric_arguments() {
+        // Handlers called with extra numeric constants after the machine arg.
+        // e.g. case 0: handlerA(m, 5, 10); break;
+        let source = dispatch_source(
+            "case 0: handlerA(m, 5, 10); break; \
+             case 1: handlerB(m, 42); break;",
+        );
+        let result = extract_handlers_from(&source);
+        assert!(
+            result.is_ok(),
+            "handlers with extra numeric arguments should be recognized: {source}"
+        );
+        let map = result.unwrap();
+        assert_eq!(map.len(), 2);
+        assert!(map.contains_key(&0));
+        assert!(map.contains_key(&1));
+    }
+
+    #[test]
+    fn handler_with_no_extra_arguments_is_machine_only() {
+        // A handler with just the machine arg should have empty extra arguments.
+        let source = dispatch_source("case 0: handlerA(m); break;");
+        let result = extract_handlers_from(&source);
+        assert!(result.is_ok(), "machine-only handler should work: {source}");
+        let map = result.unwrap();
+        assert_eq!(map.len(), 1);
+    }
+
+    #[test]
+    fn fall_through_cases_share_next_handler() {
+        // Consecutive cases without a call share the next handler.
+        // case 0: case 1: handlerA(m); break;
+        // Both opcode 0 and 1 should map to handlerA.
+        let source = dispatch_source(
+            "case 0: case 1: handlerA(m); break; \
+             case 2: handlerB(m); break;",
+        );
+        let result = extract_handlers_from(&source);
+        assert!(
+            result.is_ok(),
+            "fall-through cases should share the next handler: {source}"
+        );
+        let map = result.unwrap();
+        assert_eq!(map.len(), 3, "opcodes 0, 1, and 2 should all be present");
+        assert!(map.contains_key(&0));
+        assert!(map.contains_key(&1));
+        assert!(map.contains_key(&2));
+    }
+
+    #[test]
+    fn fall_through_with_extra_args() {
+        // Fall-through cases where the shared handler has extra numeric args.
+        let source = dispatch_source(
+            "case 0: case 1: case 2: handlerA(m, 7, 8); break;",
+        );
+        let result = extract_handlers_from(&source);
+        assert!(
+            result.is_ok(),
+            "fall-through with extra args should work: {source}"
+        );
+        let map = result.unwrap();
+        assert_eq!(map.len(), 3);
+    }
+
+    #[test]
+    fn default_case_is_skipped() {
+        // A default case should be skipped (not treated as an opcode handler).
+        let source = dispatch_source(
+            "case 0: handlerA(m); break; \
+             default: handlerB(m); break;",
+        );
+        let result = extract_handlers_from(&source);
+        assert!(
+            result.is_ok(),
+            "default case should be skipped: {source}"
+        );
+        let map = result.unwrap();
+        assert_eq!(map.len(), 1, "only opcode 0 should be present");
+        assert!(map.contains_key(&0));
+    }
+
+    #[test]
+    fn duplicate_opcode_fails() {
+        // Two cases with the same opcode should fail.
+        let source = dispatch_source(
+            "case 0: handlerA(m); break; \
+             case 0: handlerB(m); break;",
+        );
+        let result = extract_handlers_from(&source);
+        assert!(
+            result.is_err(),
+            "duplicate opcode should fail: {source}"
+        );
+    }
+
+    #[test]
+    fn missing_handler_call_fails() {
+        // A case with no handler call should fail.
+        let source = dispatch_source(
+            "case 0: break;",
+        );
+        let result = extract_handlers_from(&source);
+        assert!(
+            result.is_err(),
+            "case with no handler call should fail: {source}"
+        );
+    }
+
+    #[test]
+    fn non_numeric_case_test_fails() {
+        // A case with a non-numeric test should fail.
+        let source = dispatch_source(
+            "case x: handlerA(m); break;",
+        );
+        let result = extract_handlers_from(&source);
+        assert!(
+            result.is_err(),
+            "non-numeric case test should fail: {source}"
+        );
+    }
+
+    #[test]
+    fn non_numeric_extra_argument_fails() {
+        // A handler call with a non-numeric extra argument should fail.
+        let source = dispatch_source(
+            "case 0: handlerA(m, x); break;",
+        );
+        let result = extract_handlers_from(&source);
+        assert!(
+            result.is_err(),
+            "non-numeric extra argument should fail: {source}"
+        );
+    }
+
+    #[test]
+    fn handler_not_passing_machine_fails() {
+        // A handler call that doesn't pass the machine as first arg should fail.
+        let source = dispatch_source(
+            "case 0: handlerA(42); break;",
+        );
+        let result = extract_handlers_from(&source);
+        assert!(
+            result.is_err(),
+            "handler not passing machine should fail: {source}"
+        );
+    }
+
+    #[test]
+    fn trailing_pending_case_without_call_fails() {
+        // A trailing case with no subsequent handler call should fail.
+        let source = dispatch_source(
+            "case 0: handlerA(m); break; \
+             case 1:",
+        );
+        let result = extract_handlers_from(&source);
+        assert!(
+            result.is_err(),
+            "trailing pending case without call should fail: {source}"
+        );
+    }
+
+    #[test]
+    fn mixed_args_and_machine_only() {
+        // Mix of machine-only and extra-args handlers.
+        let source = dispatch_source(
+            "case 0: handlerA(m); break; \
+             case 1: handlerB(m, 99); break; \
+             case 2: handlerC(m, 1, 2, 3); break;",
+        );
+        let result = extract_handlers_from(&source);
+        assert!(
+            result.is_ok(),
+            "mixed machine-only and extra-args handlers should work: {source}"
+        );
+        let map = result.unwrap();
+        assert_eq!(map.len(), 3);
+    }
 }
