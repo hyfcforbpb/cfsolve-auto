@@ -196,6 +196,32 @@ class TestInstallShapesParser:
 # ── Sanitization ────────────────────────────────────────────────────────────
 
 
+class TestFlowShapesParser:
+    def test_valid_flow_shapes_and_failure_output(self) -> None:
+        canary = _import_canary()
+        text = ",".join(
+            f"{field}:{index}" for index, field in enumerate(canary.FLOW_SHAPE_FIELDS)
+        )
+        parsed = canary.parse_flow_shapes(f"first payload template [flow_shapes={text}]")
+        assert parsed == {field: index for index, field in enumerate(canary.FLOW_SHAPE_FIELDS)}
+        failure = canary._failure(ValueError(f"first payload template [flow_shapes={text}]"))
+        assert failure["flow_shapes"] == parsed
+        assert failure["stage"] == "payload_template"
+
+    def test_missing_out_of_order_negative_and_trailing_junk_rejected(self) -> None:
+        canary = _import_canary()
+        fields = list(canary.FLOW_SHAPE_FIELDS)
+        missing = ",".join(f"{field}:0" for field in fields[:-1])
+        assert canary.parse_flow_shapes(f"flow_shapes={missing}") is None
+        fields[0], fields[1] = fields[1], fields[0]
+        reordered = ",".join(f"{field}:0" for field in fields)
+        assert canary.parse_flow_shapes(f"flow_shapes={reordered}") is None
+        valid = ",".join(f"{field}:0" for field in canary.FLOW_SHAPE_FIELDS)
+        negative = valid.replace("send_anchors:0", "send_anchors:-1", 1)
+        assert canary.parse_flow_shapes(f"flow_shapes={negative}") is None
+        assert canary.parse_flow_shapes(f"[flow_shapes={valid}]junk") is None
+
+
 class TestSanitization:
     def test_error_category_never_contains_raw_text(self) -> None:
         canary = _import_canary()

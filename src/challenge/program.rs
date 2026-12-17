@@ -154,13 +154,13 @@ impl<'source> PreparedSession<'source> {
         };
         components.collect(script.program);
         let mut backward = backward::BackwardTemplates::new(script, &request.options);
-        let (backward_templates, _backward_diag) = backward.finish();
+        let (backward_templates, backward_diag) = backward.finish();
         components.templates.extend(backward_templates);
         let encoder = candidates::exactly_one(components.encoders, "XHR body encoder")?;
         let (initial_program, initialize_key) =
             candidates::exactly_one(components.programs, "literal initial VM program")?;
-        let payload_fields =
-            candidates::exactly_one(components.templates, "first payload template")??;
+        let payload_fields = candidates::exactly_one(components.templates, "first payload template")
+            .with_context(|| backward_diag.shape_summary())??;
 
         // The encoder assignment may be a standalone statement or part of a sequence or chain.
         // Search within IIFE statements without entering their nested functions.

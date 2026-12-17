@@ -30,6 +30,36 @@ pub(super) struct FlowDiagnostics {
     pub complete: usize,
     pub ambiguous: usize,
     pub unsupported: usize,
+    pub ordered_dispatchers: usize,
+    pub unsupported_dispatchers: usize,
+    pub writes: usize,
+    pub creations: usize,
+    pub traces: usize,
+    pub origins: usize,
+    pub max_fields: usize,
+    pub challenge_misses: usize,
+}
+
+impl FlowDiagnostics {
+    /// Stable, source-free counters for maintenance diagnostics.
+    #[must_use]
+    pub(super) fn shape_summary(self) -> String {
+        format!(
+            "flow_shapes=send_anchors:{},complete:{},ambiguous:{},unsupported:{},ordered_dispatchers:{},unsupported_dispatchers:{},writes:{},creations:{},traces:{},origins:{},max_fields:{},challenge_misses:{}",
+            self.send_anchors,
+            self.complete,
+            self.ambiguous,
+            self.unsupported,
+            self.ordered_dispatchers,
+            self.unsupported_dispatchers,
+            self.writes,
+            self.creations,
+            self.traces,
+            self.origins,
+            self.max_fields,
+            self.challenge_misses,
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -97,6 +127,7 @@ struct Graph<'a> {
     writes: Vec<Write<'a>>,
     callables: HashMap<Binding<'a>, Callable<'a>>,
     functions: Vec<Callable<'a>>,
+    ordered_dispatchers: usize,
     unsupported_dispatchers: usize,
 }
 
@@ -144,6 +175,10 @@ impl<'a> BackwardTemplates<'a> {
         collector.visit_program(self.script.program);
 
         let mut diagnostics = FlowDiagnostics::default();
+        diagnostics.ordered_dispatchers = self.graph.ordered_dispatchers;
+        diagnostics.unsupported_dispatchers = self.graph.unsupported_dispatchers;
+        diagnostics.writes = self.graph.writes.len();
+        diagnostics.creations = self.graph.creations.len();
         let mut candidates = Vec::new();
         let anchors: Vec<_> = self
             .graph
@@ -161,11 +196,12 @@ impl<'a> BackwardTemplates<'a> {
             let argument = anchor.call.arguments[0].as_expression().expect("filtered above");
             let context = Context { scope: anchor.scope, before: anchor.order, bindings: &[] };
             let traces = self.trace_encoded(argument, context, &mut HashSet::new());
+            diagnostics.traces += traces.len();
             if traces.is_empty() {
                 diagnostics.unsupported += 1;
             }
             for trace in traces {
-                match self.recover(trace) {
+                match self.recover(trace, &mut diagnostics) {
                     Some(fields) => {
                         diagnostics.complete += 1;
                         candidates.push(fields);
@@ -181,8 +217,13 @@ impl<'a> BackwardTemplates<'a> {
         (candidates, diagnostics)
     }
 
-    fn recover(&self, trace: Trace<'a>) -> Option<Result<Vec<Field>>> {
+    fn recover(
+        &self,
+        trace: Trace<'a>,
+        diagnostics: &mut FlowDiagnostics,
+    ) -> Option<Result<Vec<Field>>> {
         let (creation, _, creation_context) = self.origin(trace.value)?;
+        diagnostics.origins += 1;
         let mut fields = IndexMap::<&str, &Expression>::new();
         let contexts = [creation_context].into_iter().chain(trace.segments.iter().copied());
         let targets = [trace.value].into_iter().chain(trace.targets.iter().copied());
@@ -202,9 +243,12 @@ impl<'a> BackwardTemplates<'a> {
                 fields.insert(key, write.value);
             }
         }
-        if fields.len() <= 20
-            || !source::reads_challenge_option(fields.values().copied(), self.options)
-        {
+        diagnostics.max_fields = diagnostics.max_fields.max(fields.len());
+        if fields.len() <= 20 {
+            return None;
+        }
+        if !source::reads_challenge_option(fields.values().copied(), self.options) {
+            diagnostics.challenge_misses += 1;
             return None;
         }
         Some(
@@ -640,6 +684,7 @@ impl<'a> Visit<'a> for Collector<'_, 'a> {
         let while_stmt = self.script.lend(while_stmt, AstKind::as_while_statement);
         match flow_order::linear_dispatch(while_stmt) {
             LinearDispatcher::Ordered(cases) => {
+                self.graph.ordered_dispatchers += 1;
                 // Visit each case's statements in execution order, preserving statement
                 // order within each case. The integer case test needs no walk.
                 for case in cases {
@@ -841,6 +886,7 @@ mod tests {
             complete: 1,
             ambiguous: 1,
             unsupported: 2,
+            ..FlowDiagnostics::default()
         };
         let text = format!("{diag:?}");
         assert!(text.contains("send_anchors: 3"));
@@ -850,6 +896,11 @@ mod tests {
         assert!(!text.contains("payload"));
         assert!(!text.contains("encode"));
         assert!(!text.contains("send("));
+        let summary = diag.shape_summary();
+        assert!(summary.starts_with("flow_shapes=send_anchors:3,complete:1,ambiguous:1,unsupported:2,ordered_dispatchers:0"));
+        assert!(!summary.contains("payload"));
+        assert!(!summary.contains("encode"));
+        assert!(!summary.contains("send("));
     }
 
     /// Comprehensive 27-case dispatcher fixture with scrambled source order.

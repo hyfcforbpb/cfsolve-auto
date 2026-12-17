@@ -85,31 +85,40 @@ ERROR_STAGES = (
     ("setup", "setup"),
 )
 
+FLOW_SHAPE_FIELDS = (
+    "send_anchors",
+    "complete",
+    "ambiguous",
+    "unsupported",
+    "ordered_dispatchers",
+    "unsupported_dispatchers",
+    "writes",
+    "creations",
+    "traces",
+    "origins",
+    "max_fields",
+    "challenge_misses",
+)
 
-def parse_install_shapes(text: str | None) -> dict[str, int] | None:
-    """Extract install_shapes fields from an error message.
 
-    All nine exact fields must be present in fixed order with nonnegative
-    integer values.  Returns None if the segment is missing, incomplete,
-    out-of-order, contains unknown fields, or has trailing junk.
-    """
+def _parse_shapes(
+    text: str | None, marker: str, fields: tuple[str, ...]
+) -> dict[str, int] | None:
+    """Parse one fixed-order integer shape segment without exposing native messages."""
     if not text:
         return None
 
-    # Match install_shapes=... optionally wrapped in a single closing bracket.
-    # Real format from program.rs: "the initial ... [install_shapes=<all9>]"
-    # Bare format also accepted: "install_shapes=<all9>"
-    match = re.search(r"install_shapes=([^\]\s]+)\]?(?=$|\s)", text)
+    match = re.search(re.escape(marker) + r"=([^\]\s]+)\]?(?=$|\s)", text)
     if not match:
         return None
 
     candidate = match.group(1)
     pairs = candidate.split(",")
-    if len(pairs) != len(SHAPE_FIELDS):
+    if len(pairs) != len(fields):
         return None
 
     result: dict[str, int] = {}
-    for pair, expected_key in zip(pairs, SHAPE_FIELDS):
+    for pair, expected_key in zip(pairs, fields):
         pair = pair.strip()
         if ":" not in pair:
             return None
@@ -123,6 +132,16 @@ def parse_install_shapes(text: str | None) -> dict[str, int] | None:
         result[key] = int(value_str)
 
     return result
+
+
+def parse_install_shapes(text: str | None) -> dict[str, int] | None:
+    """Extract all nine install-shape counters in their required order."""
+    return _parse_shapes(text, "install_shapes", SHAPE_FIELDS)
+
+
+def parse_flow_shapes(text: str | None) -> dict[str, int] | None:
+    """Extract source-free backward-flow counters in their required order."""
+    return _parse_shapes(text, "flow_shapes", FLOW_SHAPE_FIELDS)
 
 
 def categorize_error(exc: BaseException) -> str:
@@ -162,6 +181,9 @@ def _failure(exc: BaseException) -> dict[str, Any]:
     shapes = parse_install_shapes(str(exc))
     if shapes is not None:
         result["install_shapes"] = shapes
+    flow_shapes = parse_flow_shapes(str(exc))
+    if flow_shapes is not None:
+        result["flow_shapes"] = flow_shapes
     return result
 
 
