@@ -83,7 +83,7 @@ struct CallSite<'a> {
     order: usize,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Creation<'a> {
     factory: FactoryId<'a>,
     scope: Scope,
@@ -194,6 +194,7 @@ impl<'a> BackwardTemplates<'a> {
             })
             .collect();
         diagnostics.send_anchors = anchors.len();
+        let mut seen = HashSet::new();
         for anchor in anchors {
             let argument = anchor.call.arguments[0].as_expression().expect("filtered above");
             let context = Context { scope: anchor.scope, before: anchor.order, bindings: &[] };
@@ -204,15 +205,30 @@ impl<'a> BackwardTemplates<'a> {
             }
             for trace in traces {
                 match self.recover(trace, &mut diagnostics) {
-                    Some(fields) => {
-                        diagnostics.complete += 1;
-                        candidates.push(fields);
+                    Some((fields, origin)) => {
+                        let duplicate = fields.as_ref().ok().is_some_and(|fields| {
+                            let signature: Vec<(String, String)> = fields
+                                .iter()
+                                .map(|field| (field.name.clone(), field.text.clone()))
+                                .collect();
+                            !seen.insert((
+                                anchor.scope,
+                                anchor.order,
+                                origin.scope,
+                                origin.order,
+                                signature,
+                            ))
+                        });
+                        if !duplicate {
+                            diagnostics.complete += 1;
+                            candidates.push(fields);
+                        }
                     }
                     None => diagnostics.unsupported += 1,
                 }
             }
         }
-        if diagnostics.complete > 1 {
+        if candidates.len() > 1 {
             diagnostics.ambiguous = 1;
         }
         diagnostics.unsupported += self.graph.unsupported_dispatchers;
@@ -223,7 +239,7 @@ impl<'a> BackwardTemplates<'a> {
         &self,
         trace: Trace<'a>,
         diagnostics: &mut FlowDiagnostics,
-    ) -> Option<Result<Vec<Field>>> {
+    ) -> Option<(Result<Vec<Field>>, Creation<'a>)> {
         let (creation, _, creation_context) = self.origin(trace.value)?;
         diagnostics.origins += 1;
         let mut fields = IndexMap::<&str, &Expression>::new();
@@ -253,18 +269,17 @@ impl<'a> BackwardTemplates<'a> {
             diagnostics.challenge_misses += 1;
             return None;
         }
-        Some(
-            fields
-                .into_iter()
-                .map(|(name, value)| {
-                    Field::parse(
-                        name.to_owned(),
-                        self.script.text(value).to_owned(),
-                        expression::static_value(self.script, value, self.options),
-                    )
-                })
-                .collect(),
-        )
+        let fields = fields
+            .into_iter()
+            .map(|(name, value)| {
+                Field::parse(
+                    name.to_owned(),
+                    self.script.text(value).to_owned(),
+                    expression::static_value(self.script, value, self.options),
+                )
+            })
+            .collect();
+        Some((fields, creation))
     }
 
     fn trace_encoded(
