@@ -211,19 +211,13 @@ impl<'a> BackwardTemplates<'a> {
             }
             for trace in traces {
                 match self.recover(trace, &mut diagnostics) {
-                    Some((fields, origin, raw_configured)) => {
+                    Some((fields, raw_configured)) => {
                         let duplicate = fields.as_ref().ok().is_some_and(|fields| {
                             let signature: Vec<(String, String)> = fields
                                 .iter()
                                 .map(|field| (field.name.clone(), field.text.clone()))
                                 .collect();
-                            !seen.insert((
-                                anchor.scope,
-                                anchor.order,
-                                origin.scope,
-                                origin.order,
-                                signature,
-                            ))
+                            !seen.insert((anchor.scope, anchor.order, signature))
                         });
                         if !duplicate {
                             diagnostics.complete += 1;
@@ -255,7 +249,7 @@ impl<'a> BackwardTemplates<'a> {
         &self,
         trace: Trace<'a>,
         diagnostics: &mut FlowDiagnostics,
-    ) -> Option<(Result<Vec<Field>>, Creation<'a>, bool)> {
+    ) -> Option<(Result<Vec<Field>>, bool)> {
         let raw_configured = trace.raw_configured;
         let (creation, _, creation_context) = self.origin(trace.value)?;
         diagnostics.origins += 1;
@@ -296,7 +290,7 @@ impl<'a> BackwardTemplates<'a> {
                 )
             })
             .collect();
-        Some((fields, creation, raw_configured))
+        Some((fields, raw_configured))
     }
 
     fn trace_encoded(
@@ -865,6 +859,38 @@ mod tests {
             "setTimeout(callback, 100, 'url', o);",
             "setTimeout(callback, 100, 'url', o); setTimeout(callback, 100, 'url', o);",
         );
+        let (candidates, diag) = extract(&source);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(diag.origins, 2);
+        assert_eq!(diag.complete, 1);
+        assert_eq!(diag.ambiguous, 0);
+    }
+
+    #[test]
+    fn one_send_deduplicates_identical_templates_from_distinct_origins() {
+        let mut writes = String::new();
+        for index in 0..22 {
+            let value = match index {
+                0 => "opts.challenge_type".to_owned(),
+                10 => "opts.timestamp".to_owned(),
+                17 => "''".to_owned(),
+                18 => "vm.factory[2]()".to_owned(),
+                19 => "undefined".to_owned(),
+                _ => format!("{index}"),
+            };
+            writes.push_str(&format!("put(p, 'f{index}', {value});"));
+        }
+        let source = complete_source()
+            .replace(
+                "var o = vm.factory[1]();",
+                "var o = vm.factory[1](); var p = vm.factory[1]();",
+            )
+            .replace(
+                "setTimeout(callback, 100, 'url', o);",
+                &format!(
+                    "{writes}setTimeout(callback, 100, 'url', o); setTimeout(callback, 100, 'url', p);",
+                ),
+            );
         let (candidates, diag) = extract(&source);
         assert_eq!(candidates.len(), 1);
         assert_eq!(diag.origins, 2);
