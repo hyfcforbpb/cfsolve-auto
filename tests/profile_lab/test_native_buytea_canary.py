@@ -44,6 +44,12 @@ EXPECTED_TEMPLATE_FIELDS = (
     "eligible",
     "literal",
     "candidates",
+    "static_key_calls",
+    "direct_static_key_calls",
+    "computed_static_key_calls",
+    "computed_zero_arg_calls",
+    "string_slot_calls",
+    "recognized_helpers",
 )
 
 EXPECTED_STAGE2_TEMPLATE_FIELDS = (

@@ -935,6 +935,17 @@ mod tests {
     }
 
     #[test]
+    fn recovers_payload_with_folded_factory_slot_expressions() {
+        let source = setter_fixture()
+            .replace("factory[1]", "factory[3 - 2]")
+            .replace("factory[6]", "factory[2 * 3]");
+        let mut templates = setter_components(&source);
+        assert_eq!(templates.len(), 1);
+        let fields = templates.pop().unwrap().unwrap();
+        assert_eq!(fields.len(), 24);
+    }
+
+    #[test]
     fn rejects_counter_and_dynamic_projection_objects() {
         let source = "function encode(value) { return value; } \
              const counters = factory[1](); \

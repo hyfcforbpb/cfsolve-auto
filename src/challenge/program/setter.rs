@@ -32,6 +32,12 @@ pub(super) struct SetterTemplates<'a> {
     writes: Vec<Write<'a>>,
     creations: Vec<(Binding<'a>, Binding<'a>)>,
     encoder_inputs: Vec<Binding<'a>>,
+    static_key_calls: usize,
+    direct_static_key_calls: usize,
+    computed_static_key_calls: usize,
+    computed_zero_arg_calls: usize,
+    string_slot_calls: usize,
+    recognized_helpers: usize,
 }
 
 /// Fixed-shape evidence for failed template selection. Never contains source identifiers.
@@ -48,12 +54,18 @@ pub(super) struct SetterDiagnostics {
     pub eligible: usize,
     pub literal: usize,
     pub candidates: usize,
+    pub static_key_calls: usize,
+    pub direct_static_key_calls: usize,
+    pub computed_static_key_calls: usize,
+    pub computed_zero_arg_calls: usize,
+    pub string_slot_calls: usize,
+    pub recognized_helpers: usize,
 }
 
 impl SetterDiagnostics {
     pub(super) fn shape_text(&self) -> String {
         format!(
-            "template_shapes=writes:{},creations:{},encoder_inputs:{},aliases:{},objects:{},created_objects:{},consumed_objects:{},challenged_objects:{},eligible:{},literal:{},candidates:{}",
+            "template_shapes=writes:{},creations:{},encoder_inputs:{},aliases:{},objects:{},created_objects:{},consumed_objects:{},challenged_objects:{},eligible:{},literal:{},candidates:{},static_key_calls:{},direct_static_key_calls:{},computed_static_key_calls:{},computed_zero_arg_calls:{},string_slot_calls:{},recognized_helpers:{}",
             self.writes,
             self.creations,
             self.encoder_inputs,
@@ -65,7 +77,47 @@ impl SetterDiagnostics {
             self.eligible,
             self.literal,
             self.candidates,
+            self.static_key_calls,
+            self.direct_static_key_calls,
+            self.computed_static_key_calls,
+            self.computed_zero_arg_calls,
+            self.string_slot_calls,
+            self.recognized_helpers,
         )
+    }
+}
+
+impl SetterTemplates<'_> {
+    fn observe_call(&mut self, call: &CallExpression<'_>) {
+        if call.arguments.is_empty()
+            && matches!(
+                call.callee.without_parentheses(),
+                Expression::ComputedMemberExpression(_)
+            )
+        {
+            self.computed_zero_arg_calls += 1;
+        }
+        let [object, key, _] = &call.arguments[..] else {
+            return;
+        };
+        if !matches!(
+            ast::argument_expression(object).without_parentheses(),
+            Expression::Identifier(_)
+        ) || ast::static_str(ast::argument_expression(key)).is_none()
+        {
+            return;
+        }
+        self.static_key_calls += 1;
+        match call.callee.without_parentheses() {
+            Expression::Identifier(_) => self.direct_static_key_calls += 1,
+            Expression::ComputedMemberExpression(member) => {
+                self.computed_static_key_calls += 1;
+                if matches!(member.expression.without_parentheses(), Expression::StringLiteral(_)) {
+                    self.string_slot_calls += 1;
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -245,9 +297,15 @@ impl<'a> SetterTemplates<'a> {
         let Some(name) = ast::static_str(ast::argument_expression(key)) else {
             return;
         };
-        let Some(factory) = Self::factory_slot(script, call, 6)
-            .or_else(|| Self::transparent_setter(script, functions, call))
-        else {
+        let direct = Self::factory_slot(script, call, 6);
+        let helper = direct
+            .is_none()
+            .then(|| Self::transparent_setter(script, functions, call))
+            .flatten();
+        if helper.is_some() {
+            self.recognized_helpers += 1;
+        }
+        let Some(factory) = direct.or(helper) else {
             return;
         };
         let value = ast::argument_expression(value);
@@ -272,6 +330,7 @@ impl<'a> SetterTemplates<'a> {
         options: &Options,
         caller: Option<&Function<'a>>,
     ) {
+        self.observe_call(call);
         self.forward_aliases(script, functions, call, caller);
         self.record_setter(script, functions, call, options);
     }
@@ -330,6 +389,12 @@ impl<'a> SetterTemplates<'a> {
             creations: self.creations.len(),
             encoder_inputs: self.encoder_inputs.len(),
             aliases: self.aliases.len(),
+            static_key_calls: self.static_key_calls,
+            direct_static_key_calls: self.direct_static_key_calls,
+            computed_static_key_calls: self.computed_static_key_calls,
+            computed_zero_arg_calls: self.computed_zero_arg_calls,
+            string_slot_calls: self.string_slot_calls,
+            recognized_helpers: self.recognized_helpers,
             ..Default::default()
         };
         let mut created: BTreeMap<Binding<'a>, Option<Binding<'a>>> = BTreeMap::new();
