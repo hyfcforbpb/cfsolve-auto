@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use anyhow::Result;
 use oxc::semantic::SymbolId;
 use oxc::ast::ast::{
-    Argument, ArrowFunctionExpression, AssignmentExpression, AssignmentTarget, BindingPattern,
-    CallExpression, Expression, FormalParameters, Function, FunctionBody, Statement,
+    Argument, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentTarget,
+    BindingPattern, CallExpression, Expression, FormalParameters, Function, FunctionBody, Statement,
     VariableDeclarator,
 };
 
@@ -38,7 +38,10 @@ impl<'a> Callable<'a> {
     pub(super) fn body(self) -> Option<&'a FunctionBody<'a>> {
         match self {
             Callable::Function(function) => function.body.as_deref(),
-            Callable::Arrow(function) => Some(&function.body),
+            Callable::Arrow(function) => match &function.body {
+                ArrowFunctionBody::FunctionBody(body) => Some(body.as_ref()),
+                ArrowFunctionBody::Expression(_) => None,
+            },
         }
     }
 }
