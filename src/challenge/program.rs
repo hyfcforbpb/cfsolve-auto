@@ -1036,7 +1036,24 @@ mod tests {
     }
 
     #[test]
-    fn rejects_set_timeout_forwarding_with_arity_mismatch() {
+    fn preserves_identity_when_timeout_callback_declares_unused_parameters() {
+        let source = setter_fixture()
+            .replace(
+                "function send_first(url, payload)",
+                "function send_first(url, payload, unused)",
+            )
+            .replace(
+                "function schedule_first(url, payload) { send_first(url, payload); }",
+                "",
+            )
+            .replace("schedule_first(url, p);", "setTimeout(send_first, 100, url, p);");
+        let mut templates = setter_components(&source);
+        assert_eq!(templates.len(), 1);
+        assert_eq!(templates.pop().unwrap().unwrap().len(), 24);
+    }
+
+    #[test]
+    fn does_not_guess_missing_callback_payload() {
         // A missing forwarded argument must not be guessed into an alias.
         let source = setter_fixture()
             .replace(
