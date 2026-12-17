@@ -41,62 +41,6 @@ SHAPE_FIELDS = (
     "unresolved_keys",
 )
 
-TEMPLATE_FIELDS = (
-    "writes",
-    "creations",
-    "encoder_inputs",
-    "aliases",
-    "objects",
-    "created_objects",
-    "consumed_objects",
-    "challenged_objects",
-    "eligible",
-    "literal",
-    "candidates",
-    "static_key_calls",
-    "direct_static_key_calls",
-    "computed_static_key_calls",
-    "computed_zero_arg_calls",
-    "string_slot_calls",
-    "recognized_helpers",
-    "direct_bound_callees",
-    "direct_indexed_functions",
-    "direct_only_call",
-    "direct_only_computed",
-    "direct_only_slot6",
-    "computed_slot6",
-    "zero_slot1",
-    "zero_factory_slot1",
-    "merged_created_objects",
-    "created_challenged",
-    "consumed_challenged",
-    "created_consumed",
-    "created_consumed_challenged",
-    "factory_mismatches",
-    "fields_over_20",
-    "complete_chain",
-    "max_fields",
-    "created_max_fields",
-    "consumed_max_fields",
-    "challenged_max_fields",
-    "encoded_starts",
-    "encoded_copies",
-    "encoded_sends",
-    "encoded_values_size",
-    "consumed_unmatched",
-)
-
-STAGE2_TEMPLATE_FIELDS = (
-    "functions",
-    "publications",
-    "object_writes",
-    "payload_writes",
-    "header_candidates",
-    "zeroed_candidates",
-    "large_objects",
-    "layout_candidates",
-)
-
 # Native exception type names that are safe to expose without their messages.
 NATIVE_CATEGORIES = frozenset({
     "BlockedError",
@@ -142,24 +86,30 @@ ERROR_STAGES = (
 )
 
 
-def _parse_fixed_shapes(
-    text: str | None, marker: str, fields: tuple[str, ...],
-) -> dict[str, int] | None:
-    """Parse one fixed-order, nonnegative integer shape segment."""
+def parse_install_shapes(text: str | None) -> dict[str, int] | None:
+    """Extract install_shapes fields from an error message.
+
+    All nine exact fields must be present in fixed order with nonnegative
+    integer values.  Returns None if the segment is missing, incomplete,
+    out-of-order, contains unknown fields, or has trailing junk.
+    """
     if not text:
         return None
 
-    match = re.search(rf"{re.escape(marker)}=([^\]\s]+?)\]?(?=$|\s|:\s)", text)
+    # Match install_shapes=... optionally wrapped in a single closing bracket.
+    # Real format from program.rs: "the initial ... [install_shapes=<all9>]"
+    # Bare format also accepted: "install_shapes=<all9>"
+    match = re.search(r"install_shapes=([^\]\s]+)\]?(?=$|\s)", text)
     if not match:
         return None
 
     candidate = match.group(1)
     pairs = candidate.split(",")
-    if len(pairs) != len(fields):
+    if len(pairs) != len(SHAPE_FIELDS):
         return None
 
     result: dict[str, int] = {}
-    for pair, expected_key in zip(pairs, fields):
+    for pair, expected_key in zip(pairs, SHAPE_FIELDS):
         pair = pair.strip()
         if ":" not in pair:
             return None
@@ -173,21 +123,6 @@ def _parse_fixed_shapes(
         result[key] = int(value_str)
 
     return result
-
-
-def parse_install_shapes(text: str | None) -> dict[str, int] | None:
-    """Extract the exact nine installation counters from an error."""
-    return _parse_fixed_shapes(text, "install_shapes", SHAPE_FIELDS)
-
-
-def parse_template_shapes(text: str | None) -> dict[str, int] | None:
-    """Extract the exact eleven initial AST-template counters."""
-    return _parse_fixed_shapes(text, "template_shapes", TEMPLATE_FIELDS)
-
-
-def parse_stage2_template_shapes(text: str | None) -> dict[str, int] | None:
-    """Extract the exact eight stage2 payload-recovery counters."""
-    return _parse_fixed_shapes(text, "stage2_template_shapes", STAGE2_TEMPLATE_FIELDS)
 
 
 def categorize_error(exc: BaseException) -> str:
@@ -227,12 +162,6 @@ def _failure(exc: BaseException) -> dict[str, Any]:
     shapes = parse_install_shapes(str(exc))
     if shapes is not None:
         result["install_shapes"] = shapes
-    initial_shapes = parse_template_shapes(str(exc))
-    if initial_shapes is not None:
-        result["template_shapes"] = initial_shapes
-    template_shapes = parse_stage2_template_shapes(str(exc))
-    if template_shapes is not None:
-        result["stage2_template_shapes"] = template_shapes
     return result
 
 

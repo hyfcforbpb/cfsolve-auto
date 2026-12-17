@@ -32,62 +32,6 @@ EXPECTED_SHAPE_FIELDS = (
     "unresolved_keys",
 )
 
-EXPECTED_TEMPLATE_FIELDS = (
-    "writes",
-    "creations",
-    "encoder_inputs",
-    "aliases",
-    "objects",
-    "created_objects",
-    "consumed_objects",
-    "challenged_objects",
-    "eligible",
-    "literal",
-    "candidates",
-    "static_key_calls",
-    "direct_static_key_calls",
-    "computed_static_key_calls",
-    "computed_zero_arg_calls",
-    "string_slot_calls",
-    "recognized_helpers",
-    "direct_bound_callees",
-    "direct_indexed_functions",
-    "direct_only_call",
-    "direct_only_computed",
-    "direct_only_slot6",
-    "computed_slot6",
-    "zero_slot1",
-    "zero_factory_slot1",
-    "merged_created_objects",
-    "created_challenged",
-    "consumed_challenged",
-    "created_consumed",
-    "created_consumed_challenged",
-    "factory_mismatches",
-    "fields_over_20",
-    "complete_chain",
-    "max_fields",
-    "created_max_fields",
-    "consumed_max_fields",
-    "challenged_max_fields",
-    "encoded_starts",
-    "encoded_copies",
-    "encoded_sends",
-    "encoded_values_size",
-    "consumed_unmatched",
-)
-
-EXPECTED_STAGE2_TEMPLATE_FIELDS = (
-    "functions",
-    "publications",
-    "object_writes",
-    "payload_writes",
-    "header_candidates",
-    "zeroed_candidates",
-    "large_objects",
-    "layout_candidates",
-)
-
 
 def _import_canary() -> Any:
     try:
@@ -101,18 +45,6 @@ def _shapes_text(**overrides: int) -> str:
     defaults = {f: 0 for f in EXPECTED_SHAPE_FIELDS}
     defaults.update(overrides)
     return ",".join(f"{k}:{v}" for k, v in defaults.items())
-
-
-def _template_shapes_text(**overrides: int) -> str:
-    values = {field: 0 for field in EXPECTED_TEMPLATE_FIELDS}
-    values.update(overrides)
-    return ",".join(f"{key}:{value}" for key, value in values.items())
-
-
-def _stage2_template_shapes_text(**overrides: int) -> str:
-    values = {field: 0 for field in EXPECTED_STAGE2_TEMPLATE_FIELDS}
-    values.update(overrides)
-    return ",".join(f"{key}:{value}" for key, value in values.items())
 
 
 def _fake_native(
@@ -449,70 +381,6 @@ class TestInstallShapesInFailure:
         )
         serialized = json.dumps(result)
         assert "secret_name" not in serialized
-
-
-class TestTemplateShapesInFailure:
-    def test_initial_template_shapes_are_safe(self) -> None:
-        canary = _import_canary()
-        shapes = _template_shapes_text(writes=24, creations=1, eligible=0)
-        native = _fake_native(
-            from_json_exc=RuntimeError(
-                f"secret-initial-name [template_shapes={shapes}]"
-            ),
-        )
-        result = canary.run_canary(
-            _native=native, _profile_loader=_loader, timeout=10,
-        )
-        assert result["template_shapes"]["writes"] == 24
-        assert result["template_shapes"]["eligible"] == 0
-        assert "secret-initial-name" not in json.dumps(result)
-
-    def test_initial_template_shape_order_is_enforced(self) -> None:
-        canary = _import_canary()
-        fields = list(EXPECTED_TEMPLATE_FIELDS)
-        fields[0], fields[1] = fields[1], fields[0]
-        reordered = ",".join(f"{field}:0" for field in fields)
-        assert canary.parse_template_shapes(f"template_shapes={reordered}") is None
-
-    def test_initial_template_shape_accepts_anyhow_context_chain(self) -> None:
-        canary = _import_canary()
-        shapes = _template_shapes_text(writes=24, creations=1)
-        parsed = canary.parse_template_shapes(
-            f"template_shapes={shapes}: expected one first payload template, found 0"
-        )
-        assert parsed is not None
-        assert parsed["writes"] == 24
-        assert parsed["creations"] == 1
-
-
-class TestStage2TemplateShapesInFailure:
-    def test_stage2_template_shapes_are_safe(self) -> None:
-        canary = _import_canary()
-        shapes = _stage2_template_shapes_text(publications=1, layout_candidates=0)
-        native = _fake_native(
-            from_json_exc=RuntimeError(
-                f"secret-stage2-name [stage2_template_shapes={shapes}]"
-            ),
-        )
-        result = canary.run_canary(
-            _native=native, _profile_loader=_loader, timeout=10,
-        )
-        assert result["stage2_template_shapes"]["publications"] == 1
-        assert result["stage2_template_shapes"]["layout_candidates"] == 0
-        assert "secret-stage2-name" not in json.dumps(result)
-
-    def test_stage2_template_shape_order_and_boundary(self) -> None:
-        canary = _import_canary()
-        fields = list(EXPECTED_STAGE2_TEMPLATE_FIELDS)
-        fields[0], fields[1] = fields[1], fields[0]
-        reordered = ",".join(f"{field}:0" for field in fields)
-        assert canary.parse_stage2_template_shapes(
-            f"stage2_template_shapes={reordered}"
-        ) is None
-        valid = _stage2_template_shapes_text()
-        assert canary.parse_stage2_template_shapes(
-            f"stage2_template_shapes={valid}junk"
-        ) is None
 
 
 # ── CLI --execute with dependency injection ──────────────────────────────────

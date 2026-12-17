@@ -179,35 +179,6 @@ pub(in crate::stage2) struct Recovered<'listing> {
     pub literals: Vec<RecordLiteral>,
 }
 
-/// Fixed-shape stage2 evidence. Counts structures only; no listing names or values are exposed.
-#[derive(Default)]
-struct TemplateDiagnostics {
-    functions: usize,
-    publications: usize,
-    object_writes: usize,
-    payload_writes: usize,
-    header_candidates: usize,
-    zeroed_candidates: usize,
-    large_objects: usize,
-    layout_candidates: usize,
-}
-
-impl TemplateDiagnostics {
-    fn shape_text(&self) -> String {
-        format!(
-            "stage2_template_shapes=functions:{},publications:{},object_writes:{},payload_writes:{},header_candidates:{},zeroed_candidates:{},large_objects:{},layout_candidates:{}",
-            self.functions,
-            self.publications,
-            self.object_writes,
-            self.payload_writes,
-            self.header_candidates,
-            self.zeroed_candidates,
-            self.large_objects,
-            self.layout_candidates,
-        )
-    }
-}
-
 /// Recovers the payload and any checkbox record. Tries unique header names as record-counter
 /// candidates, then, for programs whose header holds no names, the fields published objects
 /// start at zero. Uses `program` to identify errors.
@@ -219,46 +190,12 @@ pub(in crate::stage2) fn recover_unique<'listing>(
         .pool()
         .with_context(|| format!("{program} has no string pool"))?;
     let scan = scan(index, pool);
-    let header = index.header().values().cloned().collect::<Vec<_>>();
-    let zeroed = scan.zeroed_fields();
-    let mut diagnostics = TemplateDiagnostics {
-        functions: scan.0.len(),
-        publications: scan
-            .0
-            .iter()
-            .filter(|function| function.published.is_some())
-            .count(),
-        object_writes: scan
-            .writes()
-            .filter(|write| matches!(write.target, WriteTarget::Object(_)))
-            .count(),
-        payload_writes: scan
-            .0
-            .iter()
-            .flat_map(FunctionWrites::payload_writes)
-            .count(),
-        header_candidates: header.len(),
-        zeroed_candidates: zeroed.len(),
-        large_objects: scan
-            .0
-            .iter()
-            .filter(|function| {
-                let Some(publication) = function.published else {
-                    return false;
-                };
-                function
-                    .writes
-                    .iter()
-                    .filter(|write| write.target == WriteTarget::Object(publication.object))
-                    .count()
-                    > 20
-            })
-            .count(),
-        ..Default::default()
-    };
     let mut layouts = Vec::new();
     let mut failure = None;
-    for candidates in [header, zeroed] {
+    for candidates in [
+        index.header().values().cloned().collect(),
+        scan.zeroed_fields(),
+    ] {
         for counter in candidates {
             match scan.layout(&counter) {
                 Ok(layout) => layouts.push((counter, layout)),
@@ -269,19 +206,11 @@ pub(in crate::stage2) fn recover_unique<'listing>(
             break;
         }
     }
-    diagnostics.layout_candidates = layouts.len();
-    ensure!(
-        layouts.len() <= 1,
-        "ambiguous {program} payload counter [{}]",
-        diagnostics.shape_text()
-    );
+    ensure!(layouts.len() <= 1, "ambiguous {program} payload counter");
     let Some((counter, layout)) = layouts.pop() else {
         // Keep the last counter-candidate error to explain which required structure was
         // missing.
-        let missing = format!(
-            "{program} has no payload template [{}]",
-            diagnostics.shape_text()
-        );
+        let missing = format!("{program} has no payload template");
         return Err(match failure {
             Some(error) => error.context(missing),
             None => anyhow!(missing),
