@@ -156,32 +156,14 @@ impl<'a> BackwardTemplates<'a> {
             })
             .collect();
         diagnostics.send_anchors = anchors.len();
-        #[cfg(debug_assertions)]
-        eprintln!(
-            "backward graph calls={} anchors={} writes={} creations={} callables={} functions={}",
-            self.graph.calls.len(),
-            anchors.len(),
-            self.graph.writes.len(),
-            self.graph.creations.len(),
-            self.graph.callables.len(),
-            self.graph.functions.len(),
-        );
         for anchor in anchors {
             let argument = anchor.call.arguments[0].as_expression().expect("filtered above");
             let context = Context { scope: anchor.scope, before: anchor.order, bindings: &[] };
             let traces = self.trace_encoded(argument, context, &mut HashSet::new());
-            #[cfg(debug_assertions)]
-            eprintln!("backward traces={}", traces.len());
             if traces.is_empty() {
                 diagnostics.unsupported += 1;
             }
             for trace in traces {
-                #[cfg(debug_assertions)]
-                eprintln!(
-                    "backward trace segments={} targets={}",
-                    trace.segments.len(),
-                    trace.targets.len(),
-                );
                 match self.recover(trace) {
                     Some(fields) => {
                         diagnostics.complete += 1;
@@ -202,13 +184,13 @@ impl<'a> BackwardTemplates<'a> {
         let mut fields = IndexMap::<&str, &Expression>::new();
         let contexts = [creation_context].into_iter().chain(trace.segments.iter().copied());
         let targets = [trace.value].into_iter().chain(trace.targets.iter().copied());
-        for (segment, target) in contexts.zip(targets) {
+        for (index, (segment, target)) in contexts.zip(targets).enumerate() {
             let upper = match target {
                 Value::Expression(_, context) | Value::Parameter(_, context) => context.before,
             };
             let writes = self.graph.writes.iter().filter(|write| {
                 write.scope.function == segment.scope.function
-                    && write.order >= creation.order
+                    && (index != 0 || write.order >= creation.order)
                     && write.order <= upper
                     && write.factory == creation.factory
                     && self.value_binding(target) == Some(write.target)
@@ -221,12 +203,8 @@ impl<'a> BackwardTemplates<'a> {
         if fields.len() <= 20
             || !source::reads_challenge_option(fields.values().copied(), self.options)
         {
-            #[cfg(debug_assertions)]
-            eprintln!("backward rejected fields={}", fields.len());
             return None;
         }
-        #[cfg(debug_assertions)]
-        eprintln!("backward recovered fields={}", fields.len());
         Some(
             fields
                 .into_iter()
@@ -264,7 +242,7 @@ impl<'a> BackwardTemplates<'a> {
                         targets: Vec::new(),
                     }];
                 }
-                self.trace_value(Value::Expression(definition.value, Context {
+                self.trace_encoded_value(Value::Expression(definition.value, Context {
                     scope: definition.scope,
                     before: definition.order,
                     bindings: context.bindings,
@@ -379,6 +357,17 @@ impl<'a> BackwardTemplates<'a> {
                     Some(Trace { value, segments: vec![context], targets: vec![Value::Parameter(binding, context)] })
                 }).collect()
             }
+        }
+    }
+
+    fn trace_encoded_value(
+        &self,
+        value: Value<'a>,
+        visiting: &mut HashSet<(Binding<'a>, usize)>,
+    ) -> Vec<Trace<'a>> {
+        match value {
+            Value::Expression(expression, context) => self.trace_encoded(expression, context, visiting),
+            Value::Parameter(_, _) => self.trace_value(value, visiting),
         }
     }
 
