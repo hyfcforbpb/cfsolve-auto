@@ -1,6 +1,8 @@
 //! Extracts a session's encoding constants and payload template without relying on randomized
 //! names. The encoding algorithms are implemented in `crate::challenge::codec`.
 
+mod backward;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::RangeInclusive;
 
@@ -155,6 +157,15 @@ impl<'source> PreparedSession<'source> {
             candidates::exactly_one(components.programs, "literal initial VM program")?;
         let payload_fields =
             candidates::exactly_one(components.templates, "first payload template")??;
+
+        // Run backward analysis separately to avoid borrowing request.options across the move.
+        let mut backward = backward::BackwardTemplates::new(script, &request.options);
+        let (backward_templates, _backward_diag) = backward.finish();
+        let payload_fields = if backward_templates.is_empty() {
+            payload_fields
+        } else {
+            candidates::exactly_one(backward_templates, "backward payload template")??
+        };
 
         // The encoder assignment may be a standalone statement or part of a sequence or chain.
         // Search within IIFE statements without entering their nested functions.
