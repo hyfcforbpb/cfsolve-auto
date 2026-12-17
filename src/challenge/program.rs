@@ -30,6 +30,8 @@ use crate::js::{JsValue, Options, Payload};
 use crate::script::Source;
 use crate::{candidates, vm};
 
+mod setter;
+
 /// The session's base64 alphabet: 64 distinct characters, optionally followed by the padding
 /// character.
 const ALPHABET_LENGTH: RangeInclusive<usize> = 64..=65;
@@ -148,6 +150,7 @@ impl<'source> PreparedSession<'source> {
             functions: HashMap::new(),
             pending_functions: Vec::new(),
             visited_functions: BTreeSet::new(),
+            setter: Default::default(),
         };
         components.collect(script.program);
         let encoder = candidates::exactly_one(components.encoders, "XHR body encoder")?;
@@ -541,10 +544,21 @@ struct Components<'session, 'a> {
     functions: HashMap<SymbolId, &'a Function<'a>>,
     pending_functions: Vec<SymbolId>,
     visited_functions: BTreeSet<SymbolId>,
+    setter: setter::SetterTemplates<'a>,
 }
 
 impl<'a> Components<'_, 'a> {
     fn collect(&mut self, program: &'a Program<'a>) {
+        for node in self.script.nodes.iter() {
+            if let AstKind::Function(function) = node.kind()
+                && function.r#type == FunctionType::FunctionDeclaration
+                && let Some(id) = &function.id
+            {
+                let symbol = id.symbol_id();
+                let ptr = self.script.lend(function, AstKind::as_function);
+                self.functions.insert(symbol, ptr);
+            }
+        }
         self.visit_program(program);
         while let Some(symbol) = self.pending_functions.pop() {
             if let Some(&function) = self.functions.get(&symbol)
@@ -553,6 +567,8 @@ impl<'a> Components<'_, 'a> {
                 self.visit_function_body(body);
             }
         }
+        self.templates
+            .extend(std::mem::take(&mut self.setter).finish());
     }
 }
 
@@ -590,6 +606,8 @@ impl<'a> Visit<'a> for Components<'_, 'a> {
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        self.setter
+            .record_call(self.script, &self.functions, call, self.options);
         if vm::calls_runner(call, &self.runner)
             && let Some(program) = call
                 .arguments
@@ -602,11 +620,24 @@ impl<'a> Visit<'a> for Components<'_, 'a> {
         if let Some(member) = call.callee.without_parentheses().as_member_expression()
             && ast::member_str(member) == Some("send")
             && let Some(argument) = call.arguments.first().and_then(Argument::as_expression)
-            && let Some((encoder, _)) = ast::direct_call(argument)
+            && let Some((encoder, arguments)) = ast::direct_call(argument)
         {
             self.encoders.insert(self.script.binding(encoder));
+            if let Some(value) = arguments.first().and_then(Argument::as_expression) {
+                self.setter.consume(self.script, value);
+            }
         }
         walk::walk_call_expression(self, call);
+    }
+
+    fn visit_variable_declarator(&mut self, declaration: &VariableDeclarator<'a>) {
+        self.setter.record_variable(self.script, declaration);
+        walk::walk_variable_declarator(self, declaration);
+    }
+
+    fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
+        self.setter.record_assignment(self.script, assignment);
+        walk::walk_assignment_expression(self, assignment);
     }
 
     fn visit_if_statement(&mut self, conditional: &IfStatement<'a>) {
@@ -803,6 +834,7 @@ mod tests {
             functions: HashMap::new(),
             pending_functions: Vec::new(),
             visited_functions: BTreeSet::new(),
+            setter: Default::default(),
         };
         components.collect(script.program);
         assert!(components.programs.contains_key("reachable-program"));
@@ -854,6 +886,7 @@ mod tests {
             functions: HashMap::new(),
             pending_functions: Vec::new(),
             visited_functions: BTreeSet::new(),
+            setter: Default::default(),
         };
         components.collect(parsed.script().program);
         components.templates

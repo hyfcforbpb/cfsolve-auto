@@ -31,7 +31,7 @@ pub(crate) fn is_hex_name(text: &str) -> bool {
 }
 
 /// Minimum property count distinguishing a payload template from an ordinary options object.
-const PAYLOAD_FIELDS: usize = 20;
+pub(crate) const PAYLOAD_FIELDS: usize = 20;
 /// Stable prefix of the initial challenge type: `chl_api_m` for managed widgets or `chl_api_ni`
 /// for non-interactive widgets. The containing option name varies by session.
 const INITIAL_CHALLENGE: &str = "chl_api_";
@@ -189,17 +189,27 @@ pub(crate) fn script_globals(source: &Source) -> Window {
 /// option.
 #[must_use]
 pub(crate) fn is_payload_template(object: &ObjectExpression<'_>, options: &Options) -> bool {
+    object.properties.len() > PAYLOAD_FIELDS
+        && ast::key_values(object)
+            .any(|property| is_challenge_option_read(&property.value, options))
+}
+
+/// Whether `value` directly reads the option that identifies this page's challenge type.
+pub(crate) fn is_challenge_option_read(value: &Expression<'_>, options: &Options) -> bool {
     let challenge = |value: &str| value.starts_with(INITIAL_CHALLENGE);
     let in_iframe = options
         .values()
         .any(|value| value.as_str().is_some_and(challenge));
-    // The string values of the options the fields read.
-    let mut read = ast::key_values(object).filter_map(|property| {
-        let member = property.value.as_member_expression()?;
-        options.get(ast::member_str(member)?)?.as_str()
-    });
-    object.properties.len() > PAYLOAD_FIELDS
-        && read.any(|value| challenge(value) || !in_iframe && PAGE_CHALLENGES.contains(&value))
+    let Some(member) = value.as_member_expression() else {
+        return false;
+    };
+    let Some(option) = ast::member_str(member).and_then(|name| options.get(name)) else {
+        return false;
+    };
+    let Some(value) = option.as_str() else {
+        return false;
+    };
+    challenge(value) || !in_iframe && PAGE_CHALLENGES.contains(&value)
 }
 
 fn option_branch(conditional: &IfStatement<'_>, options: &Options) -> Option<bool> {

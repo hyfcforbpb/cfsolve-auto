@@ -1,0 +1,336 @@
+//! Recovers payload templates built through a VM factory and property setters.
+//!
+//! Object identity comes from creation, not from a setter's name. Transparent forwarding helpers
+//! preserve that identity across functions; encoder/setter calls deliberately do not create
+//! aliases, so unrelated payloads cannot merge merely because they share a helper.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use anyhow::Result;
+use oxc::ast::ast::{
+    AssignmentExpression, AssignmentTarget, BindingPattern, CallExpression, Expression, Function,
+    Statement, VariableDeclarator,
+};
+
+use crate::challenge::payload::Field;
+use crate::challenge::{expression, source};
+use crate::js::ast::{self, Binding, Script};
+use crate::js::Options;
+
+struct Write<'a> {
+    object: Binding<'a>,
+    factory: Binding<'a>,
+    name: String,
+    field: Result<Field>,
+    challenge: bool,
+}
+
+/// Setter writes and data-flow edges collected while Components visits reachable code.
+#[derive(Default)]
+pub(super) struct SetterTemplates<'a> {
+    aliases: HashMap<Binding<'a>, Binding<'a>>,
+    writes: Vec<Write<'a>>,
+    creations: Vec<(Binding<'a>, Binding<'a>)>,
+    encoder_inputs: Vec<Binding<'a>>,
+}
+
+impl<'a> SetterTemplates<'a> {
+    fn find(&mut self, binding: Binding<'a>) -> Binding<'a> {
+        let mut root = binding;
+        for _ in 0..64 {
+            let Some(parent) = self.aliases.get(&root).copied() else {
+                break;
+            };
+            if parent == root {
+                break;
+            }
+            root = parent;
+        }
+        root
+    }
+
+    fn alias(&mut self, left: Binding<'a>, right: Binding<'a>) {
+        let left = self.find(left);
+        let right = self.find(right);
+        if left != right {
+            self.aliases.insert(left, right);
+        }
+    }
+
+    fn factory_slot(
+        script: Script<'a>,
+        call: &'a CallExpression<'a>,
+        slot: usize,
+    ) -> Option<Binding<'a>> {
+        let Expression::ComputedMemberExpression(member) = call.callee.without_parentheses()
+        else {
+            return None;
+        };
+        let Expression::NumericLiteral(number) = member.expression.without_parentheses() else {
+            return None;
+        };
+        if number.value != slot as f64 {
+            return None;
+        }
+        let Expression::Identifier(factory) = &member.object else {
+            return None;
+        };
+        Some(script.binding(factory.as_ref()))
+    }
+
+    fn only_call<'b>(function: &'b Function<'b>) -> Option<&'b CallExpression<'b>> {
+        let [statement] = function.body.as_deref()?.statements.as_slice() else {
+            return None;
+        };
+        match statement {
+            Statement::ExpressionStatement(statement) => match &statement.expression {
+                Expression::CallExpression(call) => Some(call),
+                _ => None,
+            },
+            Statement::ReturnStatement(statement) => match &statement.argument {
+                Some(Expression::CallExpression(call)) => Some(call),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn called_function(
+        script: Script<'a>,
+        functions: &HashMap<oxc::semantic::SymbolId, &'a Function<'a>>,
+        call: &'a CallExpression<'a>,
+    ) -> Option<&'a Function<'a>> {
+        let Expression::Identifier(callee) = call.callee.without_parentheses() else {
+            return None;
+        };
+        let symbol = script.symbol(callee.as_ref())?;
+        functions.get(&symbol).copied()
+    }
+
+    /// Aliases only arguments forwarded unchanged through a one-call wrapper. Setters, encoders,
+    /// projections and other multi-statement helpers never merge object identities.
+    fn forward_aliases(
+        &mut self,
+        script: Script<'a>,
+        functions: &HashMap<oxc::semantic::SymbolId, &'a Function<'a>>,
+        call: &'a CallExpression<'a>,
+    ) {
+        let Some(function) = Self::called_function(script, functions, call) else {
+            return;
+        };
+        let Some(forwarded) = Self::only_call(function) else {
+            return;
+        };
+        if !matches!(forwarded.callee.without_parentheses(), Expression::Identifier(_))
+            || forwarded.arguments.len() != function.params.items.len()
+            || call.arguments.len() != forwarded.arguments.len()
+        {
+            return;
+        }
+        for ((parameter, inner), outer) in function
+            .params
+            .items
+            .iter()
+            .zip(&forwarded.arguments)
+            .zip(&call.arguments)
+        {
+            let BindingPattern::BindingIdentifier(parameter) = &parameter.pattern else {
+                return;
+            };
+            let Expression::Identifier(inner) = ast::argument_expression(inner).without_parentheses()
+            else {
+                return;
+            };
+            if script.symbol(inner.as_ref()) != Some(parameter.symbol_id()) {
+                return;
+            }
+            let Expression::Identifier(outer) = ast::argument_expression(outer).without_parentheses()
+            else {
+                continue;
+            };
+            self.alias(
+                Binding::Symbol(parameter.symbol_id()),
+                script.binding(outer.as_ref()),
+            );
+        }
+    }
+
+    fn transparent_setter(
+        script: Script<'a>,
+        functions: &HashMap<oxc::semantic::SymbolId, &'a Function<'a>>,
+        call: &'a CallExpression<'a>,
+    ) -> Option<Binding<'a>> {
+        let function = Self::called_function(script, functions, call)?;
+        let forwarded = Self::only_call(function)?;
+        let factory = Self::factory_slot(script, forwarded, 6)?;
+        if forwarded.arguments.len() != function.params.items.len() {
+            return None;
+        }
+        for (parameter, argument) in function.params.items.iter().zip(&forwarded.arguments) {
+            let BindingPattern::BindingIdentifier(parameter) = &parameter.pattern else {
+                return None;
+            };
+            let Expression::Identifier(argument) =
+                ast::argument_expression(argument).without_parentheses()
+            else {
+                return None;
+            };
+            if script.symbol(argument.as_ref()) != Some(parameter.symbol_id()) {
+                return None;
+            }
+        }
+        Some(factory)
+    }
+
+    fn record_setter(
+        &mut self,
+        script: Script<'a>,
+        functions: &HashMap<oxc::semantic::SymbolId, &'a Function<'a>>,
+        call: &'a CallExpression<'a>,
+        options: &Options,
+    ) {
+        let [object, key, value] = &call.arguments[..] else {
+            return;
+        };
+        let Expression::Identifier(object) =
+            ast::argument_expression(object).without_parentheses()
+        else {
+            return;
+        };
+        let Some(name) = ast::static_str(ast::argument_expression(key)) else {
+            return;
+        };
+        let Some(factory) = Self::factory_slot(script, call, 6)
+            .or_else(|| Self::transparent_setter(script, functions, call))
+        else {
+            return;
+        };
+        let value = ast::argument_expression(value);
+        self.writes.push(Write {
+            object: script.binding(object.as_ref()),
+            factory,
+            name: name.to_owned(),
+            field: Field::parse(
+                name.to_owned(),
+                script.text(value).to_owned(),
+                expression::static_value(script, value, options),
+            ),
+            challenge: source::is_challenge_option_read(value, options),
+        });
+    }
+
+    pub(super) fn record_call(
+        &mut self,
+        script: Script<'a>,
+        functions: &HashMap<oxc::semantic::SymbolId, &'a Function<'a>>,
+        call: &'a CallExpression<'a>,
+        options: &Options,
+    ) {
+        self.forward_aliases(script, functions, call);
+        self.record_setter(script, functions, call, options);
+    }
+
+    pub(super) fn record_variable(
+        &mut self,
+        script: Script<'a>,
+        declaration: &'a VariableDeclarator<'a>,
+    ) {
+        let Some(init) = &declaration.init else {
+            return;
+        };
+        let BindingPattern::BindingIdentifier(object) = &declaration.id else {
+            return;
+        };
+        if let Some(factory) = Self::creation_factory(script, init) {
+            self.creations
+                .push((Binding::Symbol(object.symbol_id()), factory));
+        }
+    }
+
+    pub(super) fn record_assignment(
+        &mut self,
+        script: Script<'a>,
+        assignment: &'a AssignmentExpression<'a>,
+    ) {
+        let AssignmentTarget::AssignmentTargetIdentifier(object) = &assignment.left else {
+            return;
+        };
+        if let Some(factory) = Self::creation_factory(script, &assignment.right) {
+            self.creations.push((script.binding(object.as_ref()), factory));
+        }
+    }
+
+    fn creation_factory(script: Script<'a>, value: &'a Expression<'a>) -> Option<Binding<'a>> {
+        let Expression::CallExpression(call) = value.without_parentheses() else {
+            return None;
+        };
+        if !call.arguments.is_empty() {
+            return None;
+        }
+        Self::factory_slot(script, call, 1)
+    }
+
+    pub(super) fn consume(&mut self, script: Script<'a>, value: &'a Expression<'a>) {
+        if let Expression::Identifier(object) = value.without_parentheses() {
+            self.encoder_inputs.push(script.binding(object.as_ref()));
+        }
+    }
+
+    /// Selects only objects with a complete creation -> ordered writes -> encoder chain and a
+    /// challenge-option field. Multiple qualifying objects remain ambiguous for exactly_one.
+    pub(super) fn finish(mut self) -> Vec<Result<Vec<Field>>> {
+        let mut created: BTreeMap<Binding<'a>, Option<Binding<'a>>> = BTreeMap::new();
+        for (object, factory) in std::mem::take(&mut self.creations) {
+            let object = self.find(object);
+            let factory = self.find(factory);
+            created
+                .entry(object)
+                .and_modify(|existing| {
+                    if *existing != Some(factory) {
+                        *existing = None;
+                    }
+                })
+                .or_insert(Some(factory));
+        }
+        let consumed: BTreeSet<Binding<'a>> = std::mem::take(&mut self.encoder_inputs)
+            .into_iter()
+            .map(|object| self.find(object))
+            .collect();
+        let mut grouped: BTreeMap<Binding<'a>, Vec<Write<'a>>> = BTreeMap::new();
+        for write in std::mem::take(&mut self.writes) {
+            let object = self.find(write.object);
+            grouped.entry(object).or_default().push(write);
+        }
+
+        let mut templates = Vec::new();
+        for (object, writes) in grouped {
+            let Some(Some(factory)) = created.get(&object) else {
+                continue;
+            };
+            if !consumed.contains(&object) || !writes.iter().any(|write| write.challenge) {
+                continue;
+            }
+            if writes
+                .iter()
+                .any(|write| self.find(write.factory) != *factory)
+            {
+                continue;
+            }
+            // Last write wins, while the first occurrence keeps the original field position.
+            let mut fields: BTreeMap<String, (usize, Result<Field>)> = BTreeMap::new();
+            for (index, write) in writes.into_iter().enumerate() {
+                if let Some((_, field)) = fields.get_mut(&write.name) {
+                    *field = write.field;
+                } else {
+                    fields.insert(write.name, (index, write.field));
+                }
+            }
+            let mut fields: Vec<(usize, Result<Field>)> = fields.into_values().collect();
+            fields.sort_by_key(|(index, _)| *index);
+            if fields.len() > source::PAYLOAD_FIELDS {
+                templates.push(fields.into_iter().map(|(_, field)| field).collect());
+            }
+        }
+        templates
+    }
+}
