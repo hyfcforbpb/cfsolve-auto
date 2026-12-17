@@ -417,7 +417,7 @@ mod tests {
         assert!(evaluate(&frame, &method("slice", vec![number(-1.0), number(2.0)])).is_none());
     }
 
-    // ── Phase A: Installation diagnostics — format tests ─────────────────
+    // ── Installation diagnostics — format tests ──────────────────────────
 
     #[test]
     fn shape_text_contains_only_fixed_integer_fields() {
@@ -437,10 +437,10 @@ mod tests {
             text,
             "install_shapes=instructions_total:100,initialization_instructions:50,target_paths:3,target_initialization:2,target_window_writes:1,target_direct_calls:1,target_known_string_calls:0,target_unresolved_values:0,unresolved_keys:5"
         );
-        // No dynamic names, secrets, or strings beyond the fixed field labels.
-        assert!(!text.contains("secret"));
-        assert!(!text.contains("key_transform"));
-        assert!(!text.contains("window"));
+        // No dynamic canary strings beyond the fixed field labels.
+        assert!(!text.contains("myTransform"));
+        assert!(!text.contains("secret123"));
+        assert!(!text.contains("target_name"));
     }
 
     #[test]
@@ -462,12 +462,7 @@ mod tests {
         }
     }
 
-    // ── Phase A: Installation diagnostics — behavior tests ───────────────
-    //
-    // These tests construct Listing/Instruction/Path/Effect directly and call
-    // `InstallationDiagnostics::observe`. They assert non-zero counts for the
-    // target-specific fields. Because `observe` is currently a stub returning
-    // `Default::default()`, these tests are runtime RED.
+    // ── Installation diagnostics — behavior tests ────────────────────────
 
     /// Helper: builds a `Term::Const(Constant::String(...))`.
     fn string_term(s: &str) -> Term {
@@ -516,6 +511,21 @@ mod tests {
         }
     }
 
+    /// Helper: window setup effects — after these, `Term::Reg(1)` resolves to `Held::Window`.
+    /// Uses the production shape: `reg1 = Get(Global, "window")` which `evaluate` maps to
+    /// `Held::Window`.
+    fn window_setup() -> Vec<Effect> {
+        vec![set_reg(1, Term::Get(
+            Box::new(Term::Global(String::new())),
+            Box::new(string_term("window")),
+        ))]
+    }
+
+    /// Helper: `SetProperty` on `window` (reg 1) with the given key and value.
+    fn window_set(key: Term, value: Term) -> Effect {
+        set_property(Term::Reg(1), key, value)
+    }
+
     #[test]
     fn observe_counts_instructions_total_and_initialization() {
         // Two instructions: pc=0 (entry, in initialization), pc=10 (not in initialization).
@@ -536,22 +546,17 @@ mod tests {
     #[test]
     fn observe_counts_direct_target_call() {
         // window["myTransform"] = factory("secret123")
-        // This is a direct Call with one string argument assigned to the target key.
+        // Direct Call with one string argument assigned to the target key.
         let target = "myTransform";
-        let effects = vec![
-            // Set up: reg 1 = "window" (so Get(Global, "window") resolves to Held::Window)
-            set_reg(1, string_term("window")),
-            // SetProperty: window["myTransform"] = Call(factory, ["secret123"])
-            set_property(
-                Term::Get(Box::new(Term::Reg(1)), Box::new(string_term("window"))),
-                string_term(target),
-                Term::Call {
-                    callee: Box::new(Term::Global("factory".into())),
-                    this: None,
-                    arguments: vec![string_term("secret123")],
-                },
-            ),
-        ];
+        let mut effects = window_setup();
+        effects.push(window_set(
+            string_term(target),
+            Term::Call {
+                callee: Box::new(Term::Global("factory".into())),
+                this: None,
+                arguments: vec![string_term("secret123")],
+            },
+        ));
         let listing = listing_with(vec![instruction_at(0, effects)], 0);
         let init = BTreeSet::from([0u32]);
         let diag = InstallationDiagnostics::observe(&listing, &init, target);
@@ -569,21 +574,13 @@ mod tests {
         // window["myTransform"] = reg 5
         // The target value is a previously stored Built, not a direct Call.
         let target = "myTransform";
-        let effects = vec![
-            set_reg(1, string_term("window")),
-            // reg 5 = factory("secret456")
-            set_reg(5, Term::Call {
-                callee: Box::new(Term::Global("factory".into())),
-                this: None,
-                arguments: vec![string_term("secret456")],
-            }),
-            // window["myTransform"] = reg 5
-            set_property(
-                Term::Get(Box::new(Term::Reg(1)), Box::new(string_term("window"))),
-                string_term(target),
-                Term::Reg(5),
-            ),
-        ];
+        let mut effects = window_setup();
+        effects.push(set_reg(5, Term::Call {
+            callee: Box::new(Term::Global("factory".into())),
+            this: None,
+            arguments: vec![string_term("secret456")],
+        }));
+        effects.push(window_set(string_term(target), Term::Reg(5)));
         let listing = listing_with(vec![instruction_at(0, effects)], 0);
         let init = BTreeSet::from([0u32]);
         let diag = InstallationDiagnostics::observe(&listing, &init, target);
@@ -598,14 +595,8 @@ mod tests {
     fn observe_counts_unresolved_target_value() {
         // window["myTransform"] = reg 99 (never assigned → unresolved)
         let target = "myTransform";
-        let effects = vec![
-            set_reg(1, string_term("window")),
-            set_property(
-                Term::Get(Box::new(Term::Reg(1)), Box::new(string_term("window"))),
-                string_term(target),
-                Term::Reg(99), // never assigned
-            ),
-        ];
+        let mut effects = window_setup();
+        effects.push(window_set(string_term(target), Term::Reg(99)));
         let listing = listing_with(vec![instruction_at(0, effects)], 0);
         let init = BTreeSet::from([0u32]);
         let diag = InstallationDiagnostics::observe(&listing, &init, target);
@@ -618,15 +609,14 @@ mod tests {
 
     #[test]
     fn observe_excludes_non_initialization_target_writes() {
-        // pc=0: entry (in initialization) — no target write
+        // pc=0: entry (in initialization) — window setup only
         // pc=10: NOT in initialization — has target write
         let target = "myTransform";
         let listing = listing_with(
             vec![
-                instruction_at(0, vec![set_reg(1, string_term("window"))]),
+                instruction_at(0, window_setup()),
                 instruction_at(10, vec![
-                    set_property(
-                        Term::Get(Box::new(Term::Reg(1)), Box::new(string_term("window"))),
+                    window_set(
                         string_term(target),
                         Term::Call {
                             callee: Box::new(Term::Global("factory".into())),
@@ -652,27 +642,13 @@ mod tests {
     #[test]
     fn observe_counts_unresolved_keys() {
         // Two SetProperty with unresolvable keys (Reg that was never assigned).
-        let effects = vec![
-            set_reg(1, string_term("window")),
-            // window[reg 50] = "value1" — reg 50 never assigned
-            set_property(
-                Term::Get(Box::new(Term::Reg(1)), Box::new(string_term("window"))),
-                Term::Reg(50),
-                string_term("value1"),
-            ),
-            // window[reg 51] = "value2" — reg 51 never assigned
-            set_property(
-                Term::Get(Box::new(Term::Reg(1)), Box::new(string_term("window"))),
-                Term::Reg(51),
-                string_term("value2"),
-            ),
-            // window["knownKey"] = "value3" — key is resolvable
-            set_property(
-                Term::Get(Box::new(Term::Reg(1)), Box::new(string_term("window"))),
-                string_term("knownKey"),
-                string_term("value3"),
-            ),
-        ];
+        let mut effects = window_setup();
+        // window[reg 50] = "value1" — reg 50 never assigned
+        effects.push(window_set(Term::Reg(50), string_term("value1")));
+        // window[reg 51] = "value2" — reg 51 never assigned
+        effects.push(window_set(Term::Reg(51), string_term("value2")));
+        // window["knownKey"] = "value3" — key is resolvable
+        effects.push(window_set(string_term("knownKey"), string_term("value3")));
         let listing = listing_with(vec![instruction_at(0, effects)], 0);
         let init = BTreeSet::from([0u32]);
         let diag = InstallationDiagnostics::observe(&listing, &init, "target");
@@ -704,14 +680,8 @@ mod tests {
         // window["myTransform"] = "just_a_string"
         // Target key matches but value is a literal, not a call.
         let target = "myTransform";
-        let effects = vec![
-            set_reg(1, string_term("window")),
-            set_property(
-                Term::Get(Box::new(Term::Reg(1)), Box::new(string_term("window"))),
-                string_term(target),
-                string_term("just_a_string"),
-            ),
-        ];
+        let mut effects = window_setup();
+        effects.push(window_set(string_term(target), string_term("just_a_string")));
         let listing = listing_with(vec![instruction_at(0, effects)], 0);
         let init = BTreeSet::from([0u32]);
         let diag = InstallationDiagnostics::observe(&listing, &init, target);
@@ -726,18 +696,15 @@ mod tests {
     fn observe_non_target_writes_not_counted() {
         // window["otherGlobal"] = factory("secret")
         // Key does NOT match target_name.
-        let effects = vec![
-            set_reg(1, string_term("window")),
-            set_property(
-                Term::Get(Box::new(Term::Reg(1)), Box::new(string_term("window"))),
-                string_term("otherGlobal"),
-                Term::Call {
-                    callee: Box::new(Term::Global("factory".into())),
-                    this: None,
-                    arguments: vec![string_term("secret")],
-                },
-            ),
-        ];
+        let mut effects = window_setup();
+        effects.push(window_set(
+            string_term("otherGlobal"),
+            Term::Call {
+                callee: Box::new(Term::Global("factory".into())),
+                this: None,
+                arguments: vec![string_term("secret")],
+            },
+        ));
         let listing = listing_with(vec![instruction_at(0, effects)], 0);
         let init = BTreeSet::from([0u32]);
         let diag = InstallationDiagnostics::observe(&listing, &init, "myTransform");

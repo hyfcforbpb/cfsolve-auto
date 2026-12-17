@@ -809,7 +809,7 @@ mod tests {
         assert!(!components.programs.contains_key("unreachable-program"));
     }
 
-    // ── Phase A: install_shapes error message tests ─────────────────────
+    // ── install_shapes error message tests ───────────────────────────────
 
     #[test]
     fn missing_key_error_contains_install_shapes_with_fixed_fields() {
@@ -837,8 +837,9 @@ mod tests {
         assert!(error_msg.contains("initialization_instructions:80"));
         assert!(error_msg.contains("target_paths:0"));
         assert!(error_msg.contains("unresolved_keys:12"));
-        // Must NOT contain the secret or any dynamic values beyond the target name.
-        assert!(!error_msg.contains("secret"));
+        // Must NOT contain dynamic canary strings beyond the target name.
+        assert!(!error_msg.contains("secret123"));
+        assert!(!error_msg.contains("myTransform"));
     }
 
     #[test]
@@ -851,9 +852,10 @@ mod tests {
             ..Default::default()
         };
         let shape = diag.shape_text();
-        // The shape text is purely numeric fields.
+        // The shape text is purely numeric fields — no dynamic canary strings.
         assert!(!shape.contains("mySecretTransform"));
-        assert!(!shape.contains("window"));
+        assert!(!shape.contains("secret123"));
+        assert!(!shape.contains("target_name"));
         // Only digits, colons, commas, equals, and fixed field names.
         for ch in shape.chars() {
             assert!(
