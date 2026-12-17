@@ -11,12 +11,13 @@ use oxc::ast::AstKind;
 use oxc::ast::ast::{
     Argument, ArrowFunctionExpression, AssignmentExpression, AssignmentTarget, BindingPattern,
     CallExpression, Expression, FormalParameters, Function, FunctionBody, FunctionType, MemberExpression,
-    Statement, VariableDeclarator,
+    Statement, VariableDeclarator, WhileStatement,
 };
 use oxc::ast_visit::{Visit, walk};
 use oxc::semantic::{ScopeFlags, ScopeId};
 use oxc::span::Span;
 
+use super::flow_order::{self, LinearDispatcher};
 use crate::challenge::{expression, source};
 use crate::challenge::payload::Field;
 use crate::js::ast::{self, Binding, Script};
@@ -96,6 +97,7 @@ struct Graph<'a> {
     writes: Vec<Write<'a>>,
     callables: HashMap<Binding<'a>, Callable<'a>>,
     functions: Vec<Callable<'a>>,
+    unsupported_dispatchers: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -175,6 +177,7 @@ impl<'a> BackwardTemplates<'a> {
         if diagnostics.complete > 1 {
             diagnostics.ambiguous = 1;
         }
+        diagnostics.unsupported += self.graph.unsupported_dispatchers;
         (candidates, diagnostics)
     }
 
@@ -254,19 +257,23 @@ impl<'a> BackwardTemplates<'a> {
                 let callee = call.callee.without_parentheses();
                 if let Expression::Identifier(identifier) = callee {
                     let binding = self.script.binding(identifier);
+                    // Check for a static-bool second argument (e.g. `envelope(encoded, true)`).
+                    // When present, the call is a configured envelope: allow tracing the first
+                    // argument regardless of whether the callable is transparent/identity.
+                    let configured = matches!(call.arguments.get(1).and_then(Argument::as_expression),
+                        Some(value) if matches!(expression::static_value(self.script, value, self.options),
+                            Some(JsValue::Bool(true))));
+                    if configured {
+                        return self.trace_encoded(payload, context, visiting);
+                    }
                     if let Some(callable) = self.callable(binding, context) {
                         if self.transparent_return(callable).is_some_and(|returned| self.same_parameter(returned, callable, 0)) {
                             return self.trace_encoded(payload, context, visiting);
                         }
                         return Vec::new();
                     }
-                    // An unresolved envelope is recognized only after its first argument has
-                    // independently resolved through an encoder to a payload.
-                    let traces = self.trace_encoded(payload, context, visiting);
-                    let configured = matches!(call.arguments.get(1).and_then(Argument::as_expression),
-                        Some(value) if matches!(expression::static_value(self.script, value, self.options),
-                            Some(JsValue::Bool(_))));
-                    return if configured { traces } else { Vec::new() };
+                    // An unresolved envelope without a bool second arg is not recognized.
+                    return Vec::new();
                 }
                 // A member call is an encoder only because this send chain reached it.
                 self.trace_payload(payload, context, visiting)
@@ -628,6 +635,38 @@ impl<'a> Visit<'a> for Collector<'_, 'a> {
         }
         walk::walk_call_expression(self, call);
     }
+
+    fn visit_while_statement(&mut self, while_stmt: &WhileStatement<'a>) {
+        let while_stmt = self.script.lend(while_stmt, AstKind::as_while_statement);
+        match flow_order::linear_dispatch(while_stmt) {
+            LinearDispatcher::Ordered(cases) => {
+                // Visit each case's statements in execution order, preserving statement
+                // order within each case. The integer case test needs no walk.
+                for case in cases {
+                    for statement in &case.consequent {
+                        self.visit_statement(statement);
+                        // Direct `continue` ends the current case; direct `return`/`throw`
+                        // is visited (including its argument) and then terminates the
+                        // dispatcher without visiting later cases.
+                        match statement {
+                            Statement::ContinueStatement(_) => break,
+                            Statement::ReturnStatement(_) | Statement::ThrowStatement(_) => return,
+                            _ => {}
+                        }
+                    }
+                }
+                // Do not call visit_switch_case/walk_switch_statement for recognized
+                // cases or walk them a second time.
+            }
+            LinearDispatcher::Unsupported => {
+                self.graph.unsupported_dispatchers += 1;
+                // Do not recover a candidate from the malformed dispatcher.
+            }
+            LinearDispatcher::NotDispatcher => {
+                walk::walk_while_statement(self, while_stmt);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -866,6 +905,7 @@ mod tests {
     var xhr = {{ send: function(body) {{ return body; }} }};
     var namespace = {{ _encode: function(x) {{ return x; }} }};
     function encode(x) {{ return x; }}
+    var envelope = function(value, raw) {{ return value + 'encoded'; }};
     function put(o, k, v) {{ return vm.factory[6](o, k, v); }}
     function callback(url, payload, p3, p4, p5, p6, p7, p8) {{
         put(payload, 'f22', Date.now() - opts.started);
