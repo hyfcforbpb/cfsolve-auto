@@ -812,4 +812,97 @@ mod tests {
         assert!(!text.contains("encode"));
         assert!(!text.contains("send("));
     }
+
+    /// Comprehensive 27-case dispatcher fixture with scrambled source order.
+    /// Execution order is determined by the static string's UTF-16 code units (cases 100-126).
+    /// Entries 0-2: setup, entry 3: creation with alias, entries 4-25: 22 mixed writes,
+    /// entry 26: timer handoff. Source order deliberately places timer before creation.
+    fn dispatcher_source() -> String {
+        let mut cases = String::new();
+        // Build cases in source order (scrambled): timer (126) first, then creation (103),
+        // then setup (100-102), then writes (104-125) in reverse
+        let execution_to_source = [
+            126, 103, 100, 101, 102, 125, 124, 123, 122, 121, 120, 119, 118, 117, 116, 115, 114,
+            113, 112, 111, 110, 109, 108, 107, 106, 105, 104,
+        ];
+        for &label in &execution_to_source {
+            let body = match label {
+                100 => "var vm = { factory: {} };".to_owned(),
+                101 => "vm.factory[1] = function() { return {}; };".to_owned(),
+                102 => "vm.factory[6] = function(o, k, v) { o[k] = v; };".to_owned(),
+                103 => "var alias = o = vm.factory[1]();".to_owned(),
+                126 => "setTimeout(callback, 100, 'url', o);".to_owned(),
+                n if (104..=125).contains(&n) => {
+                    let index = n - 104;
+                    let value = match index {
+                        0 => "opts.challenge_type".to_owned(),
+                        10 => "opts.timestamp".to_owned(),
+                        17 => "''".to_owned(),
+                        18 => "vm.factory[2]()".to_owned(),
+                        19 => "undefined".to_owned(),
+                        _ => format!("{index}"),
+                    };
+                    if index % 2 == 0 {
+                        format!("put(o, 'f{index}', {value});")
+                    } else {
+                        format!("vm.factory[6](o, 'f{index}', {value});")
+                    }
+                }
+                _ => unreachable!(),
+            };
+            cases.push_str(&format!("                case {label}: {body} continue;\n"));
+        }
+        // The static string encodes execution order: charCodeAt(0)=100, charCodeAt(1)=101, etc.
+        // We need a string where charCodeAt(i) maps to the i-th execution label.
+        // For simplicity, use a string of 27 chars where each char's code unit is the label.
+        let mut encoded = String::new();
+        for i in 0..27 {
+            encoded.push(char::from_u32(100 + i).unwrap());
+        }
+        format!(
+            r#"(function() {{
+    var o;
+    var opts = {{ challenge_type: 'interactive' }};
+    var xhr = {{ send: function(body) {{ return body; }} }};
+    var namespace = {{ _encode: function(x) {{ return x; }} }};
+    function encode(x) {{ return x; }}
+    function wrap(x) {{ return x; }}
+    function put(o, k, v) {{ return vm.factory[6](o, k, v); }}
+    function callback(url, payload, p3, p4, p5, p6, p7, p8) {{
+        put(payload, 'f22', Date.now() - opts.started);
+        put(payload, 'f23', opts.opaque);
+        var encoded = namespace._encode(payload);
+        var local = wrap(encoded);
+        xhr.send(local);
+    }}
+    var counter = 0;
+    while (true) {{
+        switch ("{encoded}".charCodeAt(counter++)) {{
+{cases}        }}
+    }}
+}})();"#
+        )
+    }
+
+    #[test]
+    fn dispatcher_recovers_one_ordered_24_field_template() {
+        let (candidates, diag) = extract(&dispatcher_source());
+        assert_eq!(candidates.len(), 1);
+        let fields = candidates.into_iter().next().unwrap().unwrap();
+        let names: Vec<&str> = fields.iter().map(|field| field.name.as_str()).collect();
+        let expected: Vec<String> = (0..24).map(|index| format!("f{index}")).collect();
+        assert_eq!(names, expected.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(diag.send_anchors, 1);
+        assert_eq!(diag.complete, 1);
+        assert_eq!(diag.ambiguous, 0);
+        assert_eq!(diag.unsupported, 0);
+    }
+
+    #[test]
+    fn repeated_dispatcher_source_remains_ambiguous() {
+        let source = dispatcher_source().repeat(2);
+        let (candidates, diag) = extract(&source);
+        assert!(candidates::exactly_one(candidates, "first payload template").is_err());
+        assert_eq!(diag.ambiguous, 1);
+    }
 }

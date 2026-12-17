@@ -2,6 +2,7 @@
 //! names. The encoding algorithms are implemented in `crate::challenge::codec`.
 
 mod backward;
+mod flow_order;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::RangeInclusive;
