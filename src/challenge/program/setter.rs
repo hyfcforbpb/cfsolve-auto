@@ -336,6 +336,7 @@ impl<'a> SetterTemplates<'a> {
     pub(super) fn record_variable(
         &mut self,
         script: Script<'a>,
+        functions: &HashMap<oxc::semantic::SymbolId, &'a Function<'a>>,
         declaration: &VariableDeclarator<'a>,
     ) {
         let Some(init) = &declaration.init else {
@@ -344,7 +345,7 @@ impl<'a> SetterTemplates<'a> {
         let BindingPattern::BindingIdentifier(object) = &declaration.id else {
             return;
         };
-        if let Some(factory) = Self::creation_factory(script, init) {
+        if let Some(factory) = Self::creation_factory(script, functions, init) {
             self.creations
                 .push((Binding::Symbol(object.symbol_id()), factory));
         }
@@ -353,24 +354,36 @@ impl<'a> SetterTemplates<'a> {
     pub(super) fn record_assignment(
         &mut self,
         script: Script<'a>,
+        functions: &HashMap<oxc::semantic::SymbolId, &'a Function<'a>>,
         assignment: &AssignmentExpression<'a>,
     ) {
         let AssignmentTarget::AssignmentTargetIdentifier(object) = &assignment.left else {
             return;
         };
-        if let Some(factory) = Self::creation_factory(script, &assignment.right) {
+        if let Some(factory) = Self::creation_factory(script, functions, &assignment.right) {
             self.creations.push((script.binding(object.as_ref()), factory));
         }
     }
 
-    fn creation_factory(script: Script<'a>, value: &Expression<'a>) -> Option<Binding<'a>> {
+    fn creation_factory(
+        script: Script<'a>,
+        functions: &HashMap<oxc::semantic::SymbolId, &'a Function<'a>>,
+        value: &Expression<'a>,
+    ) -> Option<Binding<'a>> {
         let Expression::CallExpression(call) = value.without_parentheses() else {
             return None;
         };
         if !call.arguments.is_empty() {
             return None;
         }
-        Self::factory_slot(script, call, 1)
+        if let Some(factory) = Self::factory_slot(script, call, 1) {
+            return Some(factory);
+        }
+        let function = Self::called_function(script, functions, call)?;
+        if !function.params.items.is_empty() {
+            return None;
+        }
+        Self::factory_slot(script, Self::only_call(function)?, 1)
     }
 
     pub(super) fn consume(&mut self, script: Script<'a>, value: &Expression<'a>) {

@@ -648,12 +648,21 @@ impl<'a> Visit<'a> for Components<'_, 'a> {
     }
 
     fn visit_variable_declarator(&mut self, declaration: &VariableDeclarator<'a>) {
-        self.setter.record_variable(self.script, declaration);
+        if let BindingPattern::BindingIdentifier(name) = &declaration.id
+            && let Some(init) = &declaration.init
+            && let Expression::FunctionExpression(function) = init.without_parentheses()
+        {
+            let ptr = self.script.lend(function, AstKind::as_function);
+            self.functions.insert(name.symbol_id(), ptr);
+        }
+        self.setter
+            .record_variable(self.script, &self.functions, declaration);
         walk::walk_variable_declarator(self, declaration);
     }
 
     fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
-        self.setter.record_assignment(self.script, assignment);
+        self.setter
+            .record_assignment(self.script, &self.functions, assignment);
         walk::walk_assignment_expression(self, assignment);
     }
 
