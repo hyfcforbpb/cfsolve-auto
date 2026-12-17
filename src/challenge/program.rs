@@ -161,7 +161,7 @@ impl<'source> PreparedSession<'source> {
             candidates::exactly_one(components.programs, "literal initial VM program")?;
         let payload_fields = candidates::exactly_one(components.templates, "first payload template")
             .with_context(|| backward_diag.shape_summary())?
-            .with_context(|| backward_diag.shape_summary())??;
+            .with_context(|| backward_diag.shape_summary())?;
 
         // The encoder assignment may be a standalone statement or part of a sequence or chain.
         // Search within IIFE statements without entering their nested functions.
