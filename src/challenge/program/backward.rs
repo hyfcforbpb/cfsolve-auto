@@ -866,13 +866,12 @@ mod tests {
     var xhr = {{ send: function(body) {{ return body; }} }};
     var namespace = {{ _encode: function(x) {{ return x; }} }};
     function encode(x) {{ return x; }}
-    function wrap(x) {{ return x; }}
     function put(o, k, v) {{ return vm.factory[6](o, k, v); }}
     function callback(url, payload, p3, p4, p5, p6, p7, p8) {{
         put(payload, 'f22', Date.now() - opts.started);
         put(payload, 'f23', opts.opaque);
         var encoded = namespace._encode(payload);
-        var local = wrap(encoded);
+        var local = envelope(encoded, true);
         xhr.send(local);
     }}
     var counter = 0;
@@ -902,6 +901,8 @@ mod tests {
     fn repeated_dispatcher_source_remains_ambiguous() {
         let source = dispatcher_source().repeat(2);
         let (candidates, diag) = extract(&source);
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(diag.complete, 2);
         assert!(candidates::exactly_one(candidates, "first payload template").is_err());
         assert_eq!(diag.ambiguous, 1);
     }
