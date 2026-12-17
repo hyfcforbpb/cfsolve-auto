@@ -10,7 +10,7 @@ use oxc::ast::ast::{
     Argument as CallArgument, ArrowFunctionBody, AssignmentExpression, AssignmentTarget,
     BindingIdentifier, BindingPattern, CallExpression, Class, ClassElement, Expression,
     FormalParameters, Function, FunctionBody, IdentifierReference, MemberExpression,
-    MethodDefinitionKind, Statement,
+    MethodDefinitionKind, NewExpression, ReturnStatement, Statement,
     SwitchStatement,
 };
 use oxc::ast_visit::{Visit, walk};
@@ -37,7 +37,16 @@ pub(super) struct Found<'a> {
 /// Finds the VM from its one program runner: the class the runner constructs, the run function
 /// it calls, and the function body declaring both.
 pub(super) fn find<'a>(script: Script<'a>) -> Result<Found<'a>> {
-    let runner = candidates::exactly_one(runners(script), "program runner")?;
+    let mut runner = candidates::exactly_one(runners(script), "program runner")?;
+    if let Some(symbol) = script.symbol(runner.run)
+        && let Some(function) = declared_function(script, symbol)
+    {
+        if let Some(delegated) = delegated_run(script, function) {
+            runner.run = delegated;
+        } else if is_delegation_attempt(function) {
+            bail!("the delegated run does not forward parameters in exact order");
+        }
+    }
     // The declaration of `reference` and its parent.
     let declaration = |reference: &IdentifierReference<'_>| {
         let symbol = script
@@ -570,11 +579,22 @@ struct Runner<'ast> {
 }
 
 impl<'ast> Runner<'ast> {
-    fn installed_by(assignment: &'ast AssignmentExpression<'ast>) -> Option<Self> {
+    fn installed_by(
+        script: Script<'ast>,
+        assignment: &'ast AssignmentExpression<'ast>,
+    ) -> Option<Self> {
         let target = assignment.left.as_member_expression()?;
         if matches!(target.object(), Expression::Super(_)) {
             return None;
         }
+        let name = ast::member_str(target)?;
+        if let Some(runner) = Self::direct(assignment, name) {
+            return Some(runner);
+        }
+        Self::factory(script, assignment, name)
+    }
+
+    fn direct(assignment: &'ast AssignmentExpression<'ast>, name: &'ast str) -> Option<Self> {
         fn returned<'body, 'ast>(
             body: &'body FunctionBody<'ast>,
         ) -> Option<&'body Expression<'ast>> {
@@ -617,13 +637,293 @@ impl<'ast> Runner<'ast> {
             return None;
         };
         Some(Self {
-            name: ast::member_str(target)?,
+            name,
             run,
             class,
             pc: pc.value,
             key: key.value,
         })
     }
+
+    fn factory(
+        script: Script<'ast>,
+        assignment: &'ast AssignmentExpression<'ast>,
+        name: &'ast str,
+    ) -> Option<Self> {
+        let Expression::CallExpression(call) = &assignment.right else {
+            return None;
+        };
+        let Expression::FunctionExpression(function) = call.callee.without_parentheses() else {
+            return None;
+        };
+        let body = function.body.as_deref()?;
+        let returns = direct_returns(script, body);
+        // Try each return statement (latest first) to find either a nested function
+        // to unwrap further, or a direct runner expression (function/arrow with
+        // `run(new Class(...), pc, key, [])`).
+        for returned in returns.iter().rev() {
+            let expression = returned.argument.as_ref()?;
+            // If the return value is itself a runner (function or arrow containing
+            // `run(new Class(...), pc, key, [])`), extract directly.
+            if let Some(runner) = Self::factory_direct(expression, name) {
+                return Some(runner);
+            }
+            // Otherwise, try to unwrap as a nested function for further traversal.
+            if let Some(inner) = factory_function(expression) {
+                return Self::factory_nested(script, inner, name);
+            }
+        }
+        None
+    }
+
+    /// Extracts runner info from an expression that is a function or arrow
+    /// containing `run(new Class(...), pc, key, [])` directly.
+    fn factory_direct(expression: &'ast Expression<'ast>, name: &'ast str) -> Option<Self> {
+        fn returned<'body, 'ast>(
+            body: &'body FunctionBody<'ast>,
+        ) -> Option<&'body Expression<'ast>> {
+            if !body.directives.is_empty() {
+                return None;
+            }
+            let [Statement::ReturnStatement(returned)] =
+                after_bare_declarations(&body.statements)
+            else {
+                return None;
+            };
+            returned.argument.as_ref()
+        }
+        let returned = match expression.without_parentheses() {
+            Expression::FunctionExpression(function) => {
+                returned(function.body.as_deref()?)?
+            }
+            Expression::ArrowFunctionExpression(function) => match &function.body {
+                ArrowFunctionBody::FunctionBody(body) => returned(body)?,
+                body => body.as_expression()?,
+            },
+            _ => return None,
+        };
+        let (run, [machine, pc, key, _]) = ast::direct_call(returned)? else {
+            return None;
+        };
+        let (
+            Expression::NewExpression(machine),
+            Expression::NumericLiteral(pc),
+            Expression::NumericLiteral(key),
+        ) = (
+            ast::argument_expression(machine),
+            ast::argument_expression(pc),
+            ast::argument_expression(key),
+        )
+        else {
+            return None;
+        };
+        let Expression::Identifier(class) = &machine.callee else {
+            return None;
+        };
+        // Factory runners require four constructor arguments.
+        if machine.arguments.len() != 4 {
+            return None;
+        }
+        Some(Self {
+            name,
+            run,
+            class,
+            pc: pc.value,
+            key: key.value,
+        })
+    }
+
+    /// Unwraps nested function returns (up to four layers) to find a helper
+    /// function, then uses `FactoryMachine` to extract run/class/pc/key.
+    fn factory_nested(
+        script: Script<'ast>,
+        inner: &'ast Function<'ast>,
+        name: &'ast str,
+    ) -> Option<Self> {
+        let mut returned = inner;
+        let mut helper = None;
+        for _ in 0..4 {
+            let returned_body = returned.body.as_deref()?;
+            let factory_return = direct_returns(script, returned_body)
+                .iter()
+                .rev()
+                .find_map(|returned| returned.argument.as_ref());
+            match factory_return {
+                Some(expression) => {
+                    // Check if this level is itself a direct runner.
+                    if let Some(runner) = Self::factory_direct(expression, name) {
+                        return Some(runner);
+                    }
+                    if let Some(next) = factory_function(expression) {
+                        returned = next;
+                    } else {
+                        helper = ast::direct_call(expression.without_parentheses());
+                        break;
+                    }
+                }
+                None => return None,
+            }
+        }
+        let (helper, _) = helper?;
+        let helper_symbol = script.symbol(helper)?;
+        let helper_function = declared_function(script, helper_symbol)?;
+        let helper_body = helper_function.body.as_deref()?;
+        let mut machine = FactoryMachine {
+            script,
+            runs: Vec::new(),
+            classes: Vec::new(),
+        };
+        machine.visit_function_body(helper_body);
+        let [(run, pc, key)] = machine.runs[..] else {
+            return None;
+        };
+        let [class] = machine.classes[..] else {
+            return None;
+        };
+        Some(Self {
+            name,
+            run,
+            class,
+            pc,
+            key,
+        })
+    }
+}
+
+/// Visitor that collects run calls and class constructions from a factory helper function body.
+struct FactoryMachine<'a> {
+    script: Script<'a>,
+    runs: Vec<(&'a IdentifierReference<'a>, f64, f64)>,
+    classes: Vec<&'a IdentifierReference<'a>>,
+}
+
+impl<'a> Visit<'a> for FactoryMachine<'a> {
+    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        let call = self.script.lend(call, AstKind::as_call_expression);
+        if let Expression::Identifier(callee) = &call.callee
+            && call.arguments.len() == 4
+            && let [_, pc, key, _] = &call.arguments[..]
+            && let (Expression::NumericLiteral(pc), Expression::NumericLiteral(key)) =
+                (ast::argument_expression(pc), ast::argument_expression(key))
+            && self.script.symbol(callee).is_some()
+        {
+            self.runs.push((callee, pc.value, key.value));
+        }
+        walk::walk_call_expression(self, call);
+    }
+
+    fn visit_new_expression(&mut self, new: &NewExpression<'a>) {
+        let new = self.script.lend(new, AstKind::as_new_expression);
+        if let Expression::Identifier(callee) = &new.callee
+            && new.arguments.len() == 4
+            && self.script.symbol(callee).is_some()
+        {
+            self.classes.push(callee);
+        }
+        walk::walk_new_expression(self, new);
+    }
+}
+
+/// Unwraps an expression to find a function expression, following call callee chains.
+fn factory_function<'a>(expression: &'a Expression<'a>) -> Option<&'a Function<'a>> {
+    match expression.without_parentheses() {
+        Expression::FunctionExpression(function) => Some(function),
+        Expression::CallExpression(call) => factory_function(&call.callee),
+        _ => None,
+    }
+}
+
+/// Collects all return statements in a function body, without descending into nested functions.
+fn direct_returns<'a>(script: Script<'a>, body: &FunctionBody<'a>) -> Vec<&'a ReturnStatement<'a>> {
+    struct Returns<'a> {
+        script: Script<'a>,
+        statements: Vec<&'a ReturnStatement<'a>>,
+    }
+
+    impl<'a> Visit<'a> for Returns<'a> {
+        fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
+
+        fn visit_return_statement(&mut self, statement: &ReturnStatement<'a>) {
+            let statement = self
+                .script
+                .lend(statement, AstKind::as_return_statement);
+            self.statements.push(statement);
+        }
+    }
+
+    let mut returns = Returns {
+        script,
+        statements: Vec::new(),
+    };
+    returns.visit_function_body(body);
+    returns.statements
+}
+
+/// Resolves a symbol to its declared function AST node.
+fn declared_function<'a>(script: Script<'a>, symbol: SymbolId) -> Option<&'a Function<'a>> {
+    let node = script.scoping.symbol_declaration(symbol);
+    match script.nodes.kind(node) {
+        AstKind::Function(function) => Some(function),
+        _ => None,
+    }
+}
+
+/// Finds a delegated run target: a call within `run`'s span that forwards all parameters
+/// in exact order to another named function.
+fn delegated_run<'a>(
+    script: Script<'a>,
+    run: &'a Function<'a>,
+) -> Option<&'a IdentifierReference<'a>> {
+    for node in script.nodes.iter() {
+        if !run.span().contains_inclusive(node.span()) {
+            continue;
+        }
+        let AstKind::CallExpression(call) = node.kind() else {
+            continue;
+        };
+        let Expression::Identifier(callee) = &call.callee else {
+            continue;
+        };
+        if call.arguments.len() != run.params.items.len() {
+            continue;
+        }
+        let same = call.arguments.iter().enumerate().all(|(index, argument)| {
+            let Expression::Identifier(name) = ast::argument_expression(argument) else {
+                return false;
+            };
+            let Some(parameter) = parameter(&run.params, index) else {
+                return false;
+            };
+            script.symbol(name) == Some(parameter.symbol_id())
+        });
+        if same && script.symbol(callee).is_some() {
+            return Some(callee);
+        }
+    }
+    None
+}
+
+/// Whether a function body looks like a delegation attempt: a single return statement
+/// whose argument is a direct call to a named function. Used to reject incorrect
+/// delegation (e.g., swapped parameters) rather than silently accepting the helper
+/// as the run function.
+fn is_delegation_attempt(function: &Function<'_>) -> bool {
+    let Some(body) = function.body.as_deref() else {
+        return false;
+    };
+    if !body.directives.is_empty() {
+        return false;
+    }
+    let [Statement::ReturnStatement(returned)] = after_bare_declarations(&body.statements) else {
+        return false;
+    };
+    let Some(argument) = &returned.argument else {
+        return false;
+    };
+    matches!(
+        argument.without_parentheses(),
+        Expression::CallExpression(call) if matches!(&call.callee, Expression::Identifier(_))
+    )
 }
 
 /// Counts function/arrow installation candidates and their structural runner features. This is
@@ -778,8 +1078,8 @@ pub(crate) fn runner_shape_summary(script: Script<'_>) -> String {
 
 /// Every program runner the script installs.
 fn runners<'a>(script: Script<'a>) -> impl Iterator<Item = Runner<'a>> {
-    script.nodes.iter().filter_map(|node| match node.kind() {
-        AstKind::AssignmentExpression(assignment) => Runner::installed_by(assignment),
+    script.nodes.iter().filter_map(move |node| match node.kind() {
+        AstKind::AssignmentExpression(assignment) => Runner::installed_by(script, assignment),
         _ => None,
     })
 }
