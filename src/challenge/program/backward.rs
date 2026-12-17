@@ -174,11 +174,13 @@ impl<'a> BackwardTemplates<'a> {
         collector.preregister(self.script.program);
         collector.visit_program(self.script.program);
 
-        let mut diagnostics = FlowDiagnostics::default();
-        diagnostics.ordered_dispatchers = self.graph.ordered_dispatchers;
-        diagnostics.unsupported_dispatchers = self.graph.unsupported_dispatchers;
-        diagnostics.writes = self.graph.writes.len();
-        diagnostics.creations = self.graph.creations.len();
+        let mut diagnostics = FlowDiagnostics {
+            ordered_dispatchers: self.graph.ordered_dispatchers,
+            unsupported_dispatchers: self.graph.unsupported_dispatchers,
+            writes: self.graph.writes.len(),
+            creations: self.graph.creations.len(),
+            ..FlowDiagnostics::default()
+        };
         let mut candidates = Vec::new();
         let anchors: Vec<_> = self
             .graph
