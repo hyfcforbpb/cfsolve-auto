@@ -63,7 +63,7 @@
 
 **Files:**
 - Create: `src/challenge/program/backward.rs` production implementation.
-- Modify: `src/challenge/program.rs` to collect call/definition/write nodes and extend `Components.templates` with backward candidates.
+- Modify: `src/challenge/program.rs` to run the backward second pass after `Components::collect`, append backward candidates to `Components.templates`, and call `candidates::exactly_one` only after both paths are combined (never replace literal candidates).
 - Modify: `src/challenge/source.rs` only to expose the existing challenge-option predicate needed by write validation.
 
 **Interfaces:**
