@@ -971,4 +971,287 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert!(calls.iter().all(|call| calls_runner(call, &name)));
     }
+
+    // ── Phase A: Factory and delegated runner tests ─────────────────────────
+    // These tests are expected to FAIL against the current direct-only
+    // recognition.  They define the contract for Phase B implementation.
+
+    /// Helper: builds a source where the runner is installed via an IIFE factory.
+    /// The factory returns a function that calls `run(new Class(p,a,b,c), pc, key, [])`.
+    fn iife_factory_source(class_args: &str, pc: &str, key: &str) -> String {
+        format!(
+            "function f(O) {{ class M {{}} function run(m, pc, key, cells) {{}} \
+             O.vlJM8 = (function() {{ \
+               return function(p) {{ return run(new M({class_args}), {pc}, {key}, []); }}; \
+             }})(); }}"
+        )
+    }
+
+    #[test]
+    fn iife_factory_runner_with_four_arg_constructor() {
+        // Factory IIFE returning a function that constructs with four args.
+        let source = iife_factory_source("p, a, b, c", "0", "238");
+        let parsed = ParsedScript::parse("t", &source).unwrap();
+        let script = parsed.script();
+        let found = find(script);
+        assert!(
+            found.is_ok(),
+            "IIFE factory runner with four-arg constructor should be recognized: {source}"
+        );
+        let found = found.unwrap();
+        assert_eq!(found.entry, Position::new(0, 238), "{source}");
+        assert_eq!(found.class.id.as_ref().unwrap().name, "M");
+        assert_eq!(found.run.id.as_ref().unwrap().name, "run");
+        assert_eq!(runner_name(script).as_deref(), Some("vlJM8"));
+    }
+
+    #[test]
+    fn nested_factory_through_four_returns() {
+        // Up to four nested function returns should be traversed.
+        // Layer 1: outer IIFE
+        // Layer 2: returned function
+        // Layer 3: another returned function
+        // Layer 4: the actual runner function
+        let source = "function f(O) { class M {} function run(m, pc, key, cells) {} \
+             O.vlJM8 = (function() { \
+               return function() { \
+                 return function() { \
+                   return function(p) { return run(new M(p, a, b, c), 0, 238, []); }; \
+                 }; \
+               }; \
+             })(); }";
+        let parsed = ParsedScript::parse("t", source).unwrap();
+        let script = parsed.script();
+        let found = find(script);
+        assert!(
+            found.is_ok(),
+            "nested factory through four returns should be recognized: {source}"
+        );
+        let found = found.unwrap();
+        assert_eq!(found.entry, Position::new(0, 238), "{source}");
+        assert_eq!(found.class.id.as_ref().unwrap().name, "M");
+        assert_eq!(found.run.id.as_ref().unwrap().name, "run");
+    }
+
+    #[test]
+    fn nested_factory_beyond_four_returns_fails() {
+        // Five nested returns should exceed the four-layer limit.
+        let source = "function f(O) { class M {} function run(m, pc, key, cells) {} \
+             O.vlJM8 = (function() { \
+               return function() { \
+                 return function() { \
+                   return function() { \
+                     return function() { \
+                       return function(p) { return run(new M(p, a, b, c), 0, 238, []); }; \
+                     }; \
+                   }; \
+                 }; \
+               }; \
+             })(); }";
+        let parsed = ParsedScript::parse("t", source).unwrap();
+        let script = parsed.script();
+        let found = find(script);
+        assert!(
+            found.is_err(),
+            "nested factory beyond four returns should fail: {source}"
+        );
+    }
+
+    #[test]
+    fn delegated_run_with_exact_parameter_forwarding() {
+        // The installed function delegates to a helper which calls run.
+        // The helper must forward parameters in exact order.
+        let source = "function f(O) { class M {} function run(m, pc, key, cells) {} \
+             function helper(m, pc, key, cells) { return run(m, pc, key, cells); } \
+             O.vlJM8 = function(p) { return helper(new M(p), 0, 238, []); }; }";
+        let parsed = ParsedScript::parse("t", source).unwrap();
+        let script = parsed.script();
+        let found = find(script);
+        assert!(
+            found.is_ok(),
+            "delegated run with exact parameter forwarding should be recognized: {source}"
+        );
+        let found = found.unwrap();
+        assert_eq!(found.entry, Position::new(0, 238), "{source}");
+        assert_eq!(found.class.id.as_ref().unwrap().name, "M");
+        // The run function should be resolved to the actual `run`, not `helper`.
+        assert_eq!(found.run.id.as_ref().unwrap().name, "run");
+    }
+
+    #[test]
+    fn delegated_run_with_swapped_parameters_fails() {
+        // The helper swaps pc and key parameters — should fail.
+        let source = "function f(O) { class M {} function run(m, pc, key, cells) {} \
+             function helper(m, pc, key, cells) { return run(m, key, pc, cells); } \
+             O.vlJM8 = function(p) { return helper(new M(p), 0, 238, []); }; }";
+        let parsed = ParsedScript::parse("t", source).unwrap();
+        let script = parsed.script();
+        let found = find(script);
+        assert!(
+            found.is_err(),
+            "delegated run with swapped parameters should fail: {source}"
+        );
+    }
+
+    #[test]
+    fn delegated_run_with_extra_parameters_fails() {
+        // The helper adds an extra parameter — should fail.
+        let source = "function f(O) { class M {} function run(m, pc, key, cells) {} \
+             function helper(m, pc, key, cells, extra) { return run(m, pc, key, cells); } \
+             O.vlJM8 = function(p) { return helper(new M(p), 0, 238, [], 42); }; }";
+        let parsed = ParsedScript::parse("t", source).unwrap();
+        let script = parsed.script();
+        let found = find(script);
+        assert!(
+            found.is_err(),
+            "delegated run with extra parameters should fail: {source}"
+        );
+    }
+
+    #[test]
+    fn class_and_run_must_be_in_same_scope() {
+        // Class and run function must be declared in the same function body.
+        // This is already tested by the existing test, but we add a factory variant.
+        let source = "function f(O) { class M {} \
+             O.vlJM8 = (function() { \
+               return function(p) { return run(new M(p, a, b, c), 0, 238, []); }; \
+             })(); } \
+             function run(m, pc, key, cells) {}";
+        let parsed = ParsedScript::parse("t", source).unwrap();
+        let script = parsed.script();
+        let found = find(script);
+        assert!(
+            found.is_err(),
+            "class and run in different scopes should fail even with factory: {source}"
+        );
+    }
+
+    #[test]
+    fn non_runner_iife_is_not_recognized() {
+        // An IIFE that returns a non-function value should not be recognized as a runner.
+        let source = "function f(O) { class M {} function run(m, pc, key, cells) {} \
+             O.vlJM8 = (function() { return 42; })(); }";
+        let parsed = ParsedScript::parse("t", source).unwrap();
+        let script = parsed.script();
+        let found = find(script);
+        assert!(
+            found.is_err(),
+            "non-runner IIFE should not be recognized: {source}"
+        );
+    }
+
+    #[test]
+    fn iife_factory_with_wrong_pc_fails() {
+        // Factory with non-numeric pc should fail.
+        let source = iife_factory_source("p, a, b, c", "x", "238");
+        let parsed = ParsedScript::parse("t", &source).unwrap();
+        let script = parsed.script();
+        let found = find(script);
+        assert!(
+            found.is_err(),
+            "factory with non-numeric pc should fail: {source}"
+        );
+    }
+
+    #[test]
+    fn iife_factory_with_wrong_key_fails() {
+        // Factory with non-numeric key should fail.
+        let source = iife_factory_source("p, a, b, c", "0", "y");
+        let parsed = ParsedScript::parse("t", &source).unwrap();
+        let script = parsed.script();
+        let found = find(script);
+        assert!(
+            found.is_err(),
+            "factory with non-numeric key should fail: {source}"
+        );
+    }
+
+    #[test]
+    fn iife_factory_with_three_arg_constructor_fails() {
+        // Factory with only three constructor args should fail (needs four).
+        let source = iife_factory_source("p, a, b", "0", "238");
+        let parsed = ParsedScript::parse("t", &source).unwrap();
+        let script = parsed.script();
+        let found = find(script);
+        assert!(
+            found.is_err(),
+            "factory with three-arg constructor should fail: {source}"
+        );
+    }
+
+    #[test]
+    fn multiple_factory_candidates_fail() {
+        // Two factory runners installed on the same object should be ambiguous.
+        let source = "function f(O) { class M {} function run(m, pc, key, cells) {} \
+             O.vlJM8 = (function() { \
+               return function(p) { return run(new M(p, a, b, c), 0, 238, []); }; \
+             })(); \
+             O.other = (function() { \
+               return function(p) { return run(new M(p, a, b, c), 1, 100, []); }; \
+             })(); }";
+        let parsed = ParsedScript::parse("t", source).unwrap();
+        let script = parsed.script();
+        let found = find(script);
+        assert!(
+            found.is_err(),
+            "multiple factory candidates should fail: {source}"
+        );
+    }
+
+    #[test]
+    fn factory_mixed_with_direct_candidate_fails() {
+        // One direct runner and one factory runner should be ambiguous.
+        let source = "function f(O) { class M {} function run(m, pc, key, cells) {} \
+             O.vlJM8 = function(p) { return run(new M(p), 0, 238, []); }; \
+             O.other = (function() { \
+               return function(p) { return run(new M(p, a, b, c), 1, 100, []); }; \
+             })(); }";
+        let parsed = ParsedScript::parse("t", source).unwrap();
+        let script = parsed.script();
+        let found = find(script);
+        assert!(
+            found.is_err(),
+            "mixed direct and factory candidates should fail: {source}"
+        );
+    }
+
+    #[test]
+    fn factory_iife_with_side_effects_before_return() {
+        // Factory IIFE with statements before the return should still work
+        // if the return is the last statement.
+        let source = "function f(O) { class M {} function run(m, pc, key, cells) {} \
+             O.vlJM8 = (function() { \
+               var x = 1; \
+               return function(p) { return run(new M(p, a, b, c), 0, 238, []); }; \
+             })(); }";
+        let parsed = ParsedScript::parse("t", source).unwrap();
+        let script = parsed.script();
+        let found = find(script);
+        assert!(
+            found.is_ok(),
+            "factory IIFE with side effects before return should be recognized: {source}"
+        );
+        let found = found.unwrap();
+        assert_eq!(found.entry, Position::new(0, 238), "{source}");
+    }
+
+    #[test]
+    fn factory_iife_arrow_inner_function() {
+        // Factory IIFE returning an arrow function should also work.
+        let source = "function f(O) { class M {} function run(m, pc, key, cells) {} \
+             O.vlJM8 = (function() { \
+               return (p) => run(new M(p, a, b, c), 0, 238, []); \
+             })(); }";
+        let parsed = ParsedScript::parse("t", source).unwrap();
+        let script = parsed.script();
+        let found = find(script);
+        assert!(
+            found.is_ok(),
+            "factory IIFE returning arrow function should be recognized: {source}"
+        );
+        let found = found.unwrap();
+        assert_eq!(found.entry, Position::new(0, 238), "{source}");
+        assert_eq!(found.class.id.as_ref().unwrap().name, "M");
+        assert_eq!(found.run.id.as_ref().unwrap().name, "run");
+    }
 }
