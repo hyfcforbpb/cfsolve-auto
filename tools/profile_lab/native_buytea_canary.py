@@ -102,6 +102,7 @@ FLOW_SHAPE_FIELDS = (
     "filtered_unconfigured",
     "complete_anchors",
     "unique_signatures",
+    "filtered_retry_origins",
 )
 
 

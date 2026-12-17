@@ -42,6 +42,7 @@ pub(super) struct FlowDiagnostics {
     pub filtered_unconfigured: usize,
     pub complete_anchors: usize,
     pub unique_signatures: usize,
+    pub filtered_retry_origins: usize,
 }
 
 impl FlowDiagnostics {
@@ -49,7 +50,7 @@ impl FlowDiagnostics {
     #[must_use]
     pub(super) fn shape_summary(self) -> String {
         format!(
-            "flow_shapes=send_anchors:{},complete:{},ambiguous:{},unsupported:{},ordered_dispatchers:{},unsupported_dispatchers:{},writes:{},creations:{},traces:{},origins:{},max_fields:{},challenge_misses:{},raw_configured:{},filtered_unconfigured:{},complete_anchors:{},unique_signatures:{}",
+            "flow_shapes=send_anchors:{},complete:{},ambiguous:{},unsupported:{},ordered_dispatchers:{},unsupported_dispatchers:{},writes:{},creations:{},traces:{},origins:{},max_fields:{},challenge_misses:{},raw_configured:{},filtered_unconfigured:{},complete_anchors:{},unique_signatures:{},filtered_retry_origins:{}",
             self.send_anchors,
             self.complete,
             self.ambiguous,
@@ -66,6 +67,7 @@ impl FlowDiagnostics {
             self.filtered_unconfigured,
             self.complete_anchors,
             self.unique_signatures,
+            self.filtered_retry_origins,
         )
     }
 }
@@ -192,6 +194,7 @@ impl<'a> BackwardTemplates<'a> {
         };
         let mut candidates = Vec::new();
         let mut raw_candidates = Vec::new();
+        let mut timer_candidates = Vec::new();
         let mut complete_anchors = HashSet::new();
         let mut unique_signatures = HashSet::new();
         let anchors: Vec<_> = self
@@ -217,7 +220,7 @@ impl<'a> BackwardTemplates<'a> {
             }
             for trace in traces {
                 match self.recover(trace, &mut diagnostics) {
-                    Some((fields, raw_configured)) => {
+                    Some((fields, raw_configured, timer_origin)) => {
                         let duplicate = fields.as_ref().ok().is_some_and(|fields| {
                             let signature: Vec<(String, String)> = fields
                                 .iter()
@@ -238,6 +241,7 @@ impl<'a> BackwardTemplates<'a> {
                             }
                             candidates.push(fields);
                             raw_candidates.push(raw_configured);
+                            timer_candidates.push(timer_origin);
                         }
                     }
                     None => diagnostics.unsupported += 1,
@@ -255,6 +259,17 @@ impl<'a> BackwardTemplates<'a> {
             candidates.push(fields);
             diagnostics.complete = 1;
         }
+        if candidates.len() > 1
+            && diagnostics.complete_anchors == 1
+            && diagnostics.raw_configured == candidates.len()
+            && timer_candidates.iter().all(|&timer| timer)
+        {
+            let fields = candidates.remove(0);
+            diagnostics.filtered_retry_origins = candidates.len();
+            candidates.clear();
+            candidates.push(fields);
+            diagnostics.complete = 1;
+        }
         if candidates.len() > 1 {
             diagnostics.ambiguous = 1;
         }
@@ -266,8 +281,9 @@ impl<'a> BackwardTemplates<'a> {
         &self,
         trace: Trace<'a>,
         diagnostics: &mut FlowDiagnostics,
-    ) -> Option<(Result<Vec<Field>>, bool)> {
+    ) -> Option<(Result<Vec<Field>>, bool, bool)> {
         let raw_configured = trace.raw_configured;
+        let timer_origin = !trace.segments.is_empty();
         let (creation, _, creation_context) = self.origin(trace.value)?;
         diagnostics.origins += 1;
         let mut fields = IndexMap::<&str, &Expression>::new();
@@ -307,7 +323,7 @@ impl<'a> BackwardTemplates<'a> {
                 )
             })
             .collect();
-        Some((fields, raw_configured))
+        Some((fields, raw_configured, timer_origin))
     }
 
     fn trace_encoded(
@@ -938,6 +954,66 @@ mod tests {
         assert_eq!(diag.filtered_unconfigured, 1);
         assert_eq!(diag.complete, 1);
         assert_eq!(diag.ambiguous, 0);
+    }
+
+    fn two_distinct_timer_templates(configured: bool) -> String {
+        let mut writes = String::new();
+        for index in 0..22 {
+            let value = match index {
+                0 => "opts.challenge_type".to_owned(),
+                1 => "999".to_owned(),
+                10 => "opts.timestamp".to_owned(),
+                17 => "''".to_owned(),
+                18 => "vm.factory[2]()".to_owned(),
+                19 => "undefined".to_owned(),
+                _ => format!("{index}"),
+            };
+            writes.push_str(&format!("put(p, 'f{index}', {value});"));
+        }
+        let source = complete_source()
+            .replace(
+                "var o = vm.factory[1]();",
+                "var o = vm.factory[1](); var p = vm.factory[1]();",
+            )
+            .replace(
+                "setTimeout(callback, 100, 'url', o);",
+                &format!(
+                    "{writes}setTimeout(callback, 100, 'url', o); setTimeout(callback, 100, 'url', p);",
+                ),
+            );
+        if configured {
+            source
+                .replace(
+                    "function wrap(x) { return x; }",
+                    "var wrap = function(x) { return x + 'encoded'; };",
+                )
+                .replace("var local = wrap(encoded);", "var local = wrap(encoded, true);")
+        } else {
+            source
+        }
+    }
+
+    #[test]
+    fn earliest_raw_timer_template_is_initial_and_later_retries_are_filtered() {
+        let (candidates, diag) = extract(&two_distinct_timer_templates(true));
+        assert_eq!(candidates.len(), 1);
+        let fields = candidates.into_iter().next().unwrap().unwrap();
+        assert_eq!(fields[1].text, "1");
+        assert_eq!(diag.complete_anchors, 1);
+        assert_eq!(diag.unique_signatures, 2);
+        assert_eq!(diag.filtered_retry_origins, 1);
+        assert_eq!(diag.complete, 1);
+        assert_eq!(diag.ambiguous, 0);
+    }
+
+    #[test]
+    fn unconfigured_distinct_timer_templates_remain_ambiguous() {
+        let (candidates, diag) = extract(&two_distinct_timer_templates(false));
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(diag.complete_anchors, 1);
+        assert_eq!(diag.unique_signatures, 2);
+        assert_eq!(diag.filtered_retry_origins, 0);
+        assert_eq!(diag.ambiguous, 1);
     }
 
     #[test]
