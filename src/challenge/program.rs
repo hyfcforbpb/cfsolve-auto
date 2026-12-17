@@ -809,6 +809,85 @@ mod tests {
         assert!(!components.programs.contains_key("unreachable-program"));
     }
 
+    fn setter_fixture() -> String {
+        let mut writes = String::new();
+        for index in 1..=22 {
+            let value = match index {
+                1 => "opts.challenge_type",
+                2 => "opts.version",
+                10 => "opts.timestamp",
+                17 => "''",
+                18 => "factory[2]()",
+                19 => "undefined",
+                22 => "(opts.nested || {}).language",
+                _ => "0",
+            };
+            let setter = if index % 2 == 0 { "factory[6]" } else { "put" };
+            writes.push_str(&format!("{setter}(p, 'k{index:02}', {value});"));
+        }
+        format!(
+            "function put(o, k, v) {{ return factory[6](o, k, v); }} \
+             function encode(value) {{ return value; }} \
+             function send_first(url, payload) {{ \
+               put(payload, 'k23', Date.now() - opts.started); \
+               put(payload, 'k24', opts.opaque); \
+               xhr.send(encode(payload)); }} \
+             function schedule_send(url, payload) {{ send_first(url, payload); }} \
+             function build_first() {{ const p = factory[1](); {writes} schedule_send(url, p); }} \
+             build_first();"
+        )
+    }
+
+    fn setter_components(source: &str) -> Vec<Result<Vec<Field>>> {
+        let parsed = ParsedScript::parse("t.js", source).unwrap();
+        let options = Options::from_iter([(
+            "challenge_type".to_owned(),
+            JsValue::String("interactive".into()),
+        )]);
+        let mut components = Components {
+            script: parsed.script(),
+            options: &options,
+            runner: "run".into(),
+            encoders: BTreeSet::new(),
+            programs: BTreeMap::new(),
+            templates: Vec::new(),
+            functions: HashMap::new(),
+            pending_functions: Vec::new(),
+            visited_functions: BTreeSet::new(),
+        };
+        components.collect(parsed.script().program);
+        components.templates
+    }
+
+    #[test]
+    fn recovers_ordered_fields_from_factory_and_setter_payload() {
+        let mut templates = setter_components(&setter_fixture());
+        assert_eq!(templates.len(), 1);
+        let fields = templates.pop().unwrap().unwrap();
+        let names: Vec<&str> = fields.iter().map(|field| field.name.as_str()).collect();
+        let expected: Vec<String> = (1..=24).map(|index| format!("k{index:02}")).collect();
+        assert_eq!(names, expected.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn rejects_counter_and_dynamic_projection_objects() {
+        let source = "function encode(value) { return value; } \
+             const counters = factory[1](); \
+             factory[6](counters, 'c1', 0); factory[6](counters, 'c2', 0); \
+             factory[6](counters, 'c3', 0); factory[6](counters, 'c4', 0); \
+             factory[6](counters, 'c5', 0); factory[6](counters, 'c6', 0); \
+             factory[6](counters, 'c7', 0); factory[6](counters, 'c8', 0); \
+             factory[6](counters, keys[i], 0); xhr.send(encode(counters));";
+        assert!(setter_components(source).is_empty());
+    }
+
+    #[test]
+    fn repeated_qualified_setter_payloads_remain_ambiguous() {
+        let source = setter_fixture().replace("build_first();", "build_first(); build_first();");
+        let templates = setter_components(&source);
+        assert!(candidates::exactly_one(templates, "first payload template").is_err());
+    }
+
     // ── install_shapes error message tests ───────────────────────────────
 
     #[test]
