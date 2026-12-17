@@ -71,7 +71,6 @@ struct Write<'a> {
 
 #[derive(Clone, Copy)]
 struct Callable<'a> {
-    binding: Binding<'a>,
     scope: Scope,
     params: &'a FormalParameters<'a>,
     body: CallableBody<'a>,
@@ -477,7 +476,6 @@ impl<'a> Collector<'_, 'a> {
                     && let Some(body) = &function.body
                 {
                     self.0.graph.callables.insert(Binding::Symbol(id.symbol_id()), Callable {
-                        binding: Binding::Symbol(id.symbol_id()),
                         scope: Scope { id: function.scope_id(), function: function.span },
                         params: &function.params,
                         body: CallableBody::Function(body),
@@ -487,7 +485,6 @@ impl<'a> Collector<'_, 'a> {
                     && let Some(body) = &function.body
                 {
                     self.0.graph.functions.push(Callable {
-                        binding: Binding::Global(""),
                         scope: Scope { id: function.scope_id(), function: function.span },
                         params: &function.params,
                         body: CallableBody::Function(body),
@@ -498,7 +495,6 @@ impl<'a> Collector<'_, 'a> {
             fn visit_arrow_function_expression(&mut self, arrow: &ArrowFunctionExpression<'a>) {
                 let arrow = self.0.script.lend(arrow, AstKind::as_arrow_function_expression);
                 self.0.graph.functions.push(Callable {
-                    binding: Binding::Global(""),
                     scope: Scope { id: arrow.scope_id(), function: arrow.span },
                     params: &arrow.params,
                     body: match &arrow.body {
