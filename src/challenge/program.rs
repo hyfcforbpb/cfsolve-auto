@@ -946,6 +946,24 @@ mod tests {
     }
 
     #[test]
+    fn recovers_payload_through_function_expression_helpers() {
+        let source = setter_fixture()
+            .replace(
+                "function put_first(o, k, v) { return factory[6](o, k, v); }",
+                "const put_first = function(o, k, v) { return factory[6](o, k, v); };",
+            )
+            .replace(
+                "function encode(value)",
+                "const make_object = function() { return factory[1](); }; \
+                 function encode(value)",
+            )
+            .replace("const p = factory[1]();", "const p = make_object();");
+        let mut templates = setter_components(&source);
+        assert_eq!(templates.len(), 1);
+        assert_eq!(templates.pop().unwrap().unwrap().len(), 24);
+    }
+
+    #[test]
     fn rejects_counter_and_dynamic_projection_objects() {
         let source = "function encode(value) { return value; } \
              const counters = factory[1](); \
