@@ -544,7 +544,7 @@ struct Components<'session, 'a> {
     /// Orchestrators may repeat a program for different startup paths.
     programs: BTreeMap<String, String>,
     templates: Vec<Result<Vec<Field>>>,
-    functions: HashMap<SymbolId, &'a Function<'a>>,
+    functions: HashMap<SymbolId, setter::Callable<'a>>,
     pending_functions: Vec<SymbolId>,
     visited_functions: BTreeSet<SymbolId>,
     setter: setter::SetterTemplates<'a>,
@@ -560,13 +560,13 @@ impl<'a> Components<'_, 'a> {
             {
                 let symbol = id.symbol_id();
                 let ptr = self.script.lend(function, AstKind::as_function);
-                self.functions.insert(symbol, ptr);
+                self.functions.insert(symbol, setter::Callable::Function(ptr));
             }
         }
         self.visit_program(program);
         while let Some(symbol) = self.pending_functions.pop() {
             if let Some(&function) = self.functions.get(&symbol)
-                && let Some(body) = &function.body
+                && let Some(body) = function.body()
             {
                 self.visit_function_body(body);
             }
@@ -588,7 +588,7 @@ impl<'a> Visit<'a> for Components<'_, 'a> {
         {
             let symbol = id.symbol_id();
             let ptr = self.script.lend(function, AstKind::as_function);
-            self.functions.insert(symbol, ptr);
+            self.functions.insert(symbol, setter::Callable::Function(ptr));
             return;
         }
         walk::walk_function(self, function, flags);
@@ -642,10 +642,20 @@ impl<'a> Visit<'a> for Components<'_, 'a> {
     fn visit_variable_declarator(&mut self, declaration: &VariableDeclarator<'a>) {
         if let BindingPattern::BindingIdentifier(name) = &declaration.id
             && let Some(init) = &declaration.init
-            && let Expression::FunctionExpression(function) = init.without_parentheses()
         {
-            let ptr = self.script.lend(function.as_ref(), AstKind::as_function);
-            self.functions.insert(name.symbol_id(), ptr);
+            let callable = match init.without_parentheses() {
+                Expression::FunctionExpression(function) => Some(setter::Callable::Function(
+                    self.script.lend(function.as_ref(), AstKind::as_function),
+                )),
+                Expression::ArrowFunctionExpression(function) => Some(setter::Callable::Arrow(
+                    self.script
+                        .lend(function.as_ref(), AstKind::as_arrow_function_expression),
+                )),
+                _ => None,
+            };
+            if let Some(callable) = callable {
+                self.functions.insert(name.symbol_id(), callable);
+            }
         }
         self.setter
             .record_variable(self.script, &self.functions, declaration);
@@ -991,6 +1001,50 @@ mod tests {
         let mut templates = setter_components(&source);
         assert_eq!(templates.len(), 1);
         assert_eq!(templates.pop().unwrap().unwrap().len(), 24);
+    }
+
+    #[test]
+    fn preserves_identity_through_builtin_set_timeout_forwarding() {
+        // The built-in setTimeout forwards its trailing arguments to the callback, so the payload
+        // object reaches send_first without any schedule wrapper. The delay argument is skipped.
+        let source = setter_fixture()
+            .replace(
+                "function schedule_first(url, payload) { send_first(url, payload); }",
+                "",
+            )
+            .replace("schedule_first(url, p);", "setTimeout(send_first, 100, url, p);");
+        let mut templates = setter_components(&source);
+        assert_eq!(templates.len(), 1);
+        assert_eq!(templates.pop().unwrap().unwrap().len(), 24);
+    }
+
+    #[test]
+    fn preserves_identity_through_set_timeout_with_arrow_callback() {
+        // An inline arrow callback also receives setTimeout's forwarded arguments.
+        let source = setter_fixture()
+            .replace(
+                "function schedule_first(url, payload) { send_first(url, payload); }",
+                "",
+            )
+            .replace(
+                "schedule_first(url, p);",
+                "setTimeout((url, payload) => { send_first(url, payload); }, 100, url, p);",
+            );
+        let mut templates = setter_components(&source);
+        assert_eq!(templates.len(), 1);
+        assert_eq!(templates.pop().unwrap().unwrap().len(), 24);
+    }
+
+    #[test]
+    fn rejects_set_timeout_forwarding_with_arity_mismatch() {
+        // A missing forwarded argument must not be guessed into an alias.
+        let source = setter_fixture()
+            .replace(
+                "function schedule_first(url, payload) { send_first(url, payload); }",
+                "",
+            )
+            .replace("schedule_first(url, p);", "setTimeout(send_first, 100, p);");
+        assert!(setter_components(&source).is_empty());
     }
 
     #[test]

@@ -58,6 +58,7 @@ EXPECTED_TEMPLATE_FIELDS = (
     "computed_slot6",
     "zero_slot1",
     "zero_factory_slot1",
+    "merged_created_objects",
 )
 
 EXPECTED_STAGE2_TEMPLATE_FIELDS = (

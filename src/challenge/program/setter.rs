@@ -7,15 +7,41 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::Result;
+use oxc::semantic::SymbolId;
 use oxc::ast::ast::{
-    AssignmentExpression, AssignmentTarget, BindingPattern, CallExpression, Expression, Function,
-    Statement, VariableDeclarator,
+    Argument, ArrowFunctionExpression, AssignmentExpression, AssignmentTarget, BindingPattern,
+    CallExpression, Expression, FormalParameters, Function, FunctionBody, Statement,
+    VariableDeclarator,
 };
 
 use crate::challenge::payload::Field;
 use crate::challenge::{expression, source};
 use crate::js::ast::{self, Binding, Script};
 use crate::js::Options;
+
+/// A resolvable callable: a declared/expressed function or an arrow function. Both carry the
+/// parameter list and body needed to follow argument identity through forwarding calls.
+#[derive(Clone, Copy)]
+pub(super) enum Callable<'a> {
+    Function(&'a Function<'a>),
+    Arrow(&'a ArrowFunctionExpression<'a>),
+}
+
+impl<'a> Callable<'a> {
+    pub(super) fn params(self) -> &'a FormalParameters<'a> {
+        match self {
+            Callable::Function(function) => &function.params,
+            Callable::Arrow(function) => &function.params,
+        }
+    }
+
+    pub(super) fn body(self) -> Option<&'a FunctionBody<'a>> {
+        match self {
+            Callable::Function(function) => function.body.as_deref(),
+            Callable::Arrow(function) => Some(&function.body),
+        }
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct FactoryId<'a> {
@@ -89,12 +115,13 @@ pub(super) struct SetterDiagnostics {
     pub computed_slot6: usize,
     pub zero_slot1: usize,
     pub zero_factory_slot1: usize,
+    pub merged_created_objects: usize,
 }
 
 impl SetterDiagnostics {
     pub(super) fn shape_text(&self) -> String {
         format!(
-            "template_shapes=writes:{},creations:{},encoder_inputs:{},aliases:{},objects:{},created_objects:{},consumed_objects:{},challenged_objects:{},eligible:{},literal:{},candidates:{},static_key_calls:{},direct_static_key_calls:{},computed_static_key_calls:{},computed_zero_arg_calls:{},string_slot_calls:{},recognized_helpers:{},direct_bound_callees:{},direct_indexed_functions:{},direct_only_call:{},direct_only_computed:{},direct_only_slot6:{},computed_slot6:{},zero_slot1:{},zero_factory_slot1:{}",
+            "template_shapes=writes:{},creations:{},encoder_inputs:{},aliases:{},objects:{},created_objects:{},consumed_objects:{},challenged_objects:{},eligible:{},literal:{},candidates:{},static_key_calls:{},direct_static_key_calls:{},computed_static_key_calls:{},computed_zero_arg_calls:{},string_slot_calls:{},recognized_helpers:{},direct_bound_callees:{},direct_indexed_functions:{},direct_only_call:{},direct_only_computed:{},direct_only_slot6:{},computed_slot6:{},zero_slot1:{},zero_factory_slot1:{},merged_created_objects:{}",
             self.writes,
             self.creations,
             self.encoder_inputs,
@@ -120,6 +147,7 @@ impl SetterDiagnostics {
             self.computed_slot6,
             self.zero_slot1,
             self.zero_factory_slot1,
+            self.merged_created_objects,
         )
     }
 }
@@ -128,7 +156,7 @@ impl<'a> SetterTemplates<'a> {
     fn observe_call(
         &mut self,
         script: Script<'a>,
-        functions: &HashMap<oxc::semantic::SymbolId, &'a Function<'a>>,
+        functions: &HashMap<SymbolId, Callable<'a>>,
         call: &CallExpression<'a>,
     ) {
         if call.arguments.is_empty()
@@ -259,10 +287,8 @@ impl<'a> SetterTemplates<'a> {
         }
     }
 
-    fn only_call<'body, 'ast>(
-        function: &'body Function<'ast>,
-    ) -> Option<&'body CallExpression<'ast>> {
-        let [statement] = function.body.as_deref()?.statements.as_slice() else {
+    fn only_call(function: Callable<'a>) -> Option<&'a CallExpression<'a>> {
+        let [statement] = function.body()?.statements.as_slice() else {
             return None;
         };
         match statement {
@@ -280,9 +306,9 @@ impl<'a> SetterTemplates<'a> {
 
     fn called_function(
         script: Script<'a>,
-        functions: &HashMap<oxc::semantic::SymbolId, &'a Function<'a>>,
+        functions: &HashMap<SymbolId, Callable<'a>>,
         call: &CallExpression<'a>,
-    ) -> Option<&'a Function<'a>> {
+    ) -> Option<Callable<'a>> {
         let Expression::Identifier(callee) = call.callee.without_parentheses() else {
             return None;
         };
@@ -295,23 +321,97 @@ impl<'a> SetterTemplates<'a> {
     fn record_parameter_aliases(
         &mut self,
         script: Script<'a>,
-        functions: &HashMap<oxc::semantic::SymbolId, &'a Function<'a>>,
+        functions: &HashMap<SymbolId, Callable<'a>>,
         call: &CallExpression<'a>,
     ) {
         let Expression::Identifier(callee) = call.callee.without_parentheses() else {
             return;
         };
-        let Some(symbol) = script.symbol(callee.as_ref()) else {
+        // The built-in setTimeout forwards its trailing arguments to the callback: the first
+        // argument is the callback, the second is the delay, and the rest bind the callback's
+        // parameters in order. Only the unresolved global setTimeout applies.
+        if callee.name == "setTimeout" && script.symbol(callee.as_ref()).is_none() {
+            self.record_timeout_aliases(script, functions, call);
             return;
-        };
-        let Some(function) = functions.get(&symbol).copied() else {
+        }
+        let Some(function) = script
+            .symbol(callee.as_ref())
+            .and_then(|symbol| functions.get(&symbol).copied())
+        else {
             return;
         };
         if Self::transparent_setter(script, functions, call).is_some() {
             return;
         }
         let callee = script.binding(callee.as_ref());
-        for (parameter, outer) in function.params.items.iter().zip(&call.arguments) {
+        self.map_parameters(script, function, callee, &call.arguments);
+    }
+
+    /// Maps `setTimeout(callback, delay, ...args)`: `args` bind `callback`'s parameters. The
+    /// argument count must match exactly so a partial or overloaded forwarder is not guessed.
+    fn record_timeout_aliases(
+        &mut self,
+        script: Script<'a>,
+        functions: &HashMap<SymbolId, Callable<'a>>,
+        call: &CallExpression<'a>,
+    ) {
+        let Some(callback) = call.arguments.first().and_then(Argument::as_expression) else {
+            return;
+        };
+        // A callback and a delay are required before any forwarded argument exists.
+        if call.arguments.len() < 2 {
+            return;
+        }
+        let function = Self::resolve_callback(script, functions, callback);
+        let Some(function) = function else {
+            return;
+        };
+        let arguments = &call.arguments[2..];
+        if arguments.len() != function.params().items.len() {
+            return;
+        }
+        // The callee binding lets finish() drop aliases that feed an encoder directly. An inline
+        // callback is never a named encoder, so a placeholder global that matches nothing is safe.
+        let callee = match callback.without_parentheses() {
+            Expression::Identifier(reference) => script.binding(reference.as_ref()),
+            _ => Binding::Global("<setTimeout callback>"),
+        };
+        self.map_parameters(script, function, callee, arguments);
+    }
+
+    /// Resolves a setTimeout callback expression to a callable: an identifier referencing a known
+    /// function, or an inline function/arrow expression.
+    fn resolve_callback(
+        script: Script<'a>,
+        functions: &HashMap<SymbolId, Callable<'a>>,
+        callback: &Expression<'a>,
+    ) -> Option<Callable<'a>> {
+        match callback.without_parentheses() {
+            Expression::Identifier(reference) => functions
+                .get(&script.symbol(reference.as_ref())?)
+                .copied(),
+            Expression::FunctionExpression(function) => Some(Callable::Function(
+                script.lend(function.as_ref(), oxc::ast::AstKind::as_function),
+            )),
+            Expression::ArrowFunctionExpression(function) => Some(Callable::Arrow(
+                script.lend(
+                    function.as_ref(),
+                    oxc::ast::AstKind::as_arrow_function_expression,
+                ),
+            )),
+            _ => None,
+        }
+    }
+
+    /// Pushes a parameter alias for each identifier argument paired with an identifier parameter.
+    fn map_parameters(
+        &mut self,
+        script: Script<'a>,
+        function: Callable<'a>,
+        callee: Binding<'a>,
+        arguments: &[Argument<'a>],
+    ) {
+        for (parameter, outer) in function.params().items.iter().zip(arguments) {
             let BindingPattern::BindingIdentifier(parameter) = &parameter.pattern else {
                 continue;
             };
@@ -329,16 +429,16 @@ impl<'a> SetterTemplates<'a> {
 
     fn transparent_setter(
         script: Script<'a>,
-        functions: &HashMap<oxc::semantic::SymbolId, &'a Function<'a>>,
+        functions: &HashMap<SymbolId, Callable<'a>>,
         call: &CallExpression<'a>,
     ) -> Option<FactoryId<'a>> {
         let function = Self::called_function(script, functions, call)?;
         let forwarded = Self::only_call(function)?;
         let factory = Self::factory_slot(script, forwarded, 6)?;
-        if forwarded.arguments.len() != function.params.items.len() {
+        if forwarded.arguments.len() != function.params().items.len() {
             return None;
         }
-        for (parameter, argument) in function.params.items.iter().zip(&forwarded.arguments) {
+        for (parameter, argument) in function.params().items.iter().zip(&forwarded.arguments) {
             let BindingPattern::BindingIdentifier(parameter) = &parameter.pattern else {
                 return None;
             };
@@ -357,7 +457,7 @@ impl<'a> SetterTemplates<'a> {
     fn record_setter(
         &mut self,
         script: Script<'a>,
-        functions: &HashMap<oxc::semantic::SymbolId, &'a Function<'a>>,
+        functions: &HashMap<SymbolId, Callable<'a>>,
         call: &CallExpression<'a>,
         options: &Options,
     ) {
@@ -400,7 +500,7 @@ impl<'a> SetterTemplates<'a> {
     pub(super) fn record_call(
         &mut self,
         script: Script<'a>,
-        functions: &HashMap<oxc::semantic::SymbolId, &'a Function<'a>>,
+        functions: &HashMap<SymbolId, Callable<'a>>,
         call: &CallExpression<'a>,
         options: &Options,
     ) {
@@ -412,7 +512,7 @@ impl<'a> SetterTemplates<'a> {
     pub(super) fn record_variable(
         &mut self,
         script: Script<'a>,
-        functions: &HashMap<oxc::semantic::SymbolId, &'a Function<'a>>,
+        functions: &HashMap<SymbolId, Callable<'a>>,
         declaration: &VariableDeclarator<'a>,
     ) {
         let Some(init) = &declaration.init else {
@@ -430,7 +530,7 @@ impl<'a> SetterTemplates<'a> {
     pub(super) fn record_assignment(
         &mut self,
         script: Script<'a>,
-        functions: &HashMap<oxc::semantic::SymbolId, &'a Function<'a>>,
+        functions: &HashMap<SymbolId, Callable<'a>>,
         assignment: &AssignmentExpression<'a>,
     ) {
         let AssignmentTarget::AssignmentTargetIdentifier(object) = &assignment.left else {
@@ -443,7 +543,7 @@ impl<'a> SetterTemplates<'a> {
 
     fn creation_factory(
         script: Script<'a>,
-        functions: &HashMap<oxc::semantic::SymbolId, &'a Function<'a>>,
+        functions: &HashMap<SymbolId, Callable<'a>>,
         value: &Expression<'a>,
     ) -> Option<FactoryId<'a>> {
         let Expression::CallExpression(call) = value.without_parentheses() else {
@@ -456,7 +556,7 @@ impl<'a> SetterTemplates<'a> {
             return Some(factory);
         }
         let function = Self::called_function(script, functions, call)?;
-        if !function.params.items.is_empty() {
+        if !function.params().items.is_empty() {
             return None;
         }
         Self::factory_slot(script, Self::only_call(function)?, 1)
@@ -506,7 +606,12 @@ impl<'a> SetterTemplates<'a> {
             created
                 .entry(object)
                 // Repeated construction may merge different runtime objects; do not guess.
-                .and_modify(|existing| *existing = None)
+                .and_modify(|existing| {
+                    if existing.is_some() {
+                        diagnostics.merged_created_objects += 1;
+                    }
+                    *existing = None;
+                })
                 .or_insert(Some(factory));
         }
         let consumed: BTreeSet<Binding<'a>> = std::mem::take(&mut self.encoder_inputs)
