@@ -102,17 +102,25 @@ FLOW_SHAPE_FIELDS = (
 
 
 def _parse_shapes(
-    text: str | None, marker: str, fields: tuple[str, ...]
+    text: str | None,
+    marker: str,
+    fields: tuple[str, ...],
+    *,
+    colon_delimited: bool = False,
 ) -> dict[str, int] | None:
     """Parse one fixed-order integer shape segment without exposing native messages."""
     if not text:
         return None
 
-    match = re.search(re.escape(marker) + r"=([^\]\s]+)\]?(?=$|\s)", text)
+    body = r"([^\]\s]+)"
+    suffix = r"\]?:?" if colon_delimited else r"\]?"
+    match = re.search(re.escape(marker) + "=" + body + suffix + r"(?=$|\s)", text)
     if not match:
         return None
 
     candidate = match.group(1)
+    if colon_delimited:
+        candidate = candidate.removesuffix(":")
     pairs = candidate.split(",")
     if len(pairs) != len(fields):
         return None
@@ -141,7 +149,7 @@ def parse_install_shapes(text: str | None) -> dict[str, int] | None:
 
 def parse_flow_shapes(text: str | None) -> dict[str, int] | None:
     """Extract source-free backward-flow counters in their required order."""
-    return _parse_shapes(text, "flow_shapes", FLOW_SHAPE_FIELDS)
+    return _parse_shapes(text, "flow_shapes", FLOW_SHAPE_FIELDS, colon_delimited=True)
 
 
 def categorize_error(exc: BaseException) -> str:

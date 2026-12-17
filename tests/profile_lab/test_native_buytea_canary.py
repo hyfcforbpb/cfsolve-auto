@@ -197,6 +197,14 @@ class TestInstallShapesParser:
 
 
 class TestFlowShapesParser:
+    def test_anyhow_colon_delimited_flow_shapes(self) -> None:
+        canary = _import_canary()
+        text = ",".join(f"{field}:0" for field in canary.FLOW_SHAPE_FIELDS)
+        parsed = canary.parse_flow_shapes(
+            f"flow_shapes={text}: first payload template: field detail"
+        )
+        assert parsed == {field: 0 for field in canary.FLOW_SHAPE_FIELDS}
+
     def test_valid_flow_shapes_and_failure_output(self) -> None:
         canary = _import_canary()
         text = ",".join(
@@ -220,6 +228,11 @@ class TestFlowShapesParser:
         negative = valid.replace("send_anchors:0", "send_anchors:-1", 1)
         assert canary.parse_flow_shapes(f"flow_shapes={negative}") is None
         assert canary.parse_flow_shapes(f"[flow_shapes={valid}]junk") is None
+
+    def test_install_shapes_still_rejects_colon_suffix(self) -> None:
+        canary = _import_canary()
+        text = _shapes_text()
+        assert canary.parse_install_shapes(f"install_shapes={text}: suffix") is None
 
 
 class TestSanitization:
