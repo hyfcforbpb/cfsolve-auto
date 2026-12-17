@@ -40,6 +40,8 @@ pub(super) struct FlowDiagnostics {
     pub challenge_misses: usize,
     pub raw_configured: usize,
     pub filtered_unconfigured: usize,
+    pub complete_anchors: usize,
+    pub unique_signatures: usize,
 }
 
 impl FlowDiagnostics {
@@ -47,7 +49,7 @@ impl FlowDiagnostics {
     #[must_use]
     pub(super) fn shape_summary(self) -> String {
         format!(
-            "flow_shapes=send_anchors:{},complete:{},ambiguous:{},unsupported:{},ordered_dispatchers:{},unsupported_dispatchers:{},writes:{},creations:{},traces:{},origins:{},max_fields:{},challenge_misses:{},raw_configured:{},filtered_unconfigured:{}",
+            "flow_shapes=send_anchors:{},complete:{},ambiguous:{},unsupported:{},ordered_dispatchers:{},unsupported_dispatchers:{},writes:{},creations:{},traces:{},origins:{},max_fields:{},challenge_misses:{},raw_configured:{},filtered_unconfigured:{},complete_anchors:{},unique_signatures:{}",
             self.send_anchors,
             self.complete,
             self.ambiguous,
@@ -62,6 +64,8 @@ impl FlowDiagnostics {
             self.challenge_misses,
             self.raw_configured,
             self.filtered_unconfigured,
+            self.complete_anchors,
+            self.unique_signatures,
         )
     }
 }
@@ -188,6 +192,8 @@ impl<'a> BackwardTemplates<'a> {
         };
         let mut candidates = Vec::new();
         let mut raw_candidates = Vec::new();
+        let mut complete_anchors = HashSet::new();
+        let mut unique_signatures = HashSet::new();
         let anchors: Vec<_> = self
             .graph
             .calls
@@ -221,6 +227,15 @@ impl<'a> BackwardTemplates<'a> {
                         });
                         if !duplicate {
                             diagnostics.complete += 1;
+                            complete_anchors.insert((anchor.scope, anchor.order));
+                            if let Ok(fields) = &fields {
+                                unique_signatures.insert(
+                                    fields
+                                        .iter()
+                                        .map(|field| (field.name.clone(), field.text.clone()))
+                                        .collect::<Vec<_>>(),
+                                );
+                            }
                             candidates.push(fields);
                             raw_candidates.push(raw_configured);
                         }
@@ -230,6 +245,8 @@ impl<'a> BackwardTemplates<'a> {
             }
         }
         diagnostics.raw_configured = raw_candidates.iter().filter(|&&raw| raw).count();
+        diagnostics.complete_anchors = complete_anchors.len();
+        diagnostics.unique_signatures = unique_signatures.len();
         if candidates.len() > 1 && diagnostics.raw_configured == 1 {
             let keep = raw_candidates.iter().position(|&raw| raw).expect("one raw candidate");
             let fields = candidates.remove(keep);
@@ -895,6 +912,8 @@ mod tests {
         assert_eq!(candidates.len(), 1);
         assert_eq!(diag.origins, 2);
         assert_eq!(diag.complete, 1);
+        assert_eq!(diag.complete_anchors, 1);
+        assert_eq!(diag.unique_signatures, 1);
         assert_eq!(diag.ambiguous, 0);
     }
 

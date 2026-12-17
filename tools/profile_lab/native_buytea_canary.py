@@ -100,6 +100,8 @@ FLOW_SHAPE_FIELDS = (
     "challenge_misses",
     "raw_configured",
     "filtered_unconfigured",
+    "complete_anchors",
+    "unique_signatures",
 )
 
 
