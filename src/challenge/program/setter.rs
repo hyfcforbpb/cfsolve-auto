@@ -31,6 +31,12 @@ struct Write<'a> {
     challenge: bool,
 }
 
+struct ParameterAlias<'a> {
+    parameter: Binding<'a>,
+    argument: Binding<'a>,
+    callee: Binding<'a>,
+}
+
 /// Setter writes and data-flow edges collected while Components visits reachable code.
 #[derive(Default)]
 pub(super) struct SetterTemplates<'a> {
@@ -38,6 +44,7 @@ pub(super) struct SetterTemplates<'a> {
     writes: Vec<Write<'a>>,
     creations: Vec<(Binding<'a>, FactoryId<'a>)>,
     encoder_inputs: Vec<Binding<'a>>,
+    parameter_aliases: Vec<ParameterAlias<'a>>,
     static_key_calls: usize,
     direct_static_key_calls: usize,
     computed_static_key_calls: usize,
@@ -283,47 +290,27 @@ impl<'a> SetterTemplates<'a> {
         functions.get(&symbol).copied()
     }
 
-    fn is_forwarder(script: Script<'_>, function: &Function<'_>) -> bool {
-        let Some(forwarded) = Self::only_call(function) else {
-            return false;
-        };
-        if !matches!(forwarded.callee.without_parentheses(), Expression::Identifier(_))
-            || forwarded.arguments.len() != function.params.items.len()
-        {
-            return false;
-        }
-        function.params.items.iter().zip(&forwarded.arguments).all(
-            |(parameter, argument)| {
-                let BindingPattern::BindingIdentifier(parameter) = &parameter.pattern else {
-                    return false;
-                };
-                let Expression::Identifier(argument) =
-                    ast::argument_expression(argument).without_parentheses()
-                else {
-                    return false;
-                };
-                script.symbol(argument.as_ref()) == Some(parameter.symbol_id())
-            },
-        )
-    }
-
-    /// Aliases only when the caller or callee is a one-call forwarder. Setters and encoders do
-    /// not merge otherwise-distinct objects merely because they share a helper.
-    fn forward_aliases(
+    /// Records argument identity for later union. Known setters are excluded here and known
+    /// encoders are excluded in finish, after all encoder bindings have been collected.
+    fn record_parameter_aliases(
         &mut self,
         script: Script<'a>,
         functions: &HashMap<oxc::semantic::SymbolId, &'a Function<'a>>,
         call: &CallExpression<'a>,
-        caller: Option<&Function<'a>>,
     ) {
-        let Some(function) = Self::called_function(script, functions, call) else {
+        let Expression::Identifier(callee) = call.callee.without_parentheses() else {
             return;
         };
-        if !Self::is_forwarder(script, function)
-            && !caller.is_some_and(|caller| Self::is_forwarder(script, caller))
-        {
+        let Some(symbol) = script.symbol(callee.as_ref()) else {
+            return;
+        };
+        let Some(function) = functions.get(&symbol).copied() else {
+            return;
+        };
+        if Self::transparent_setter(script, functions, call).is_some() {
             return;
         }
+        let callee = script.binding(callee.as_ref());
         for (parameter, outer) in function.params.items.iter().zip(&call.arguments) {
             let BindingPattern::BindingIdentifier(parameter) = &parameter.pattern else {
                 continue;
@@ -332,10 +319,11 @@ impl<'a> SetterTemplates<'a> {
             else {
                 continue;
             };
-            self.alias(
-                Binding::Symbol(parameter.symbol_id()),
-                script.binding(outer.as_ref()),
-            );
+            self.parameter_aliases.push(ParameterAlias {
+                parameter: Binding::Symbol(parameter.symbol_id()),
+                argument: script.binding(outer.as_ref()),
+                callee,
+            });
         }
     }
 
@@ -415,10 +403,9 @@ impl<'a> SetterTemplates<'a> {
         functions: &HashMap<oxc::semantic::SymbolId, &'a Function<'a>>,
         call: &CallExpression<'a>,
         options: &Options,
-        caller: Option<&Function<'a>>,
     ) {
         self.observe_call(script, functions, call);
-        self.forward_aliases(script, functions, call, caller);
+        self.record_parameter_aliases(script, functions, call);
         self.record_setter(script, functions, call, options);
     }
 
@@ -483,7 +470,15 @@ impl<'a> SetterTemplates<'a> {
 
     /// Selects only objects with a complete creation -> ordered writes -> encoder chain and a
     /// challenge-option field. Multiple qualifying objects remain ambiguous for exactly_one.
-    pub(super) fn finish(mut self) -> (Vec<Result<Vec<Field>>>, SetterDiagnostics) {
+    pub(super) fn finish(
+        mut self,
+        encoders: &BTreeSet<Binding<'a>>,
+    ) -> (Vec<Result<Vec<Field>>>, SetterDiagnostics) {
+        for alias in std::mem::take(&mut self.parameter_aliases) {
+            if !encoders.contains(&alias.callee) {
+                self.alias(alias.parameter, alias.argument);
+            }
+        }
         let mut diagnostics = SetterDiagnostics {
             writes: self.writes.len(),
             creations: self.creations.len(),

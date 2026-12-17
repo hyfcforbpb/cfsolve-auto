@@ -152,7 +152,6 @@ impl<'source> PreparedSession<'source> {
             visited_functions: BTreeSet::new(),
             setter: Default::default(),
             setter_diagnostics: Default::default(),
-            visiting: None,
         };
         components.collect(script.program);
         let encoder = candidates::exactly_one(components.encoders, "XHR body encoder")?;
@@ -550,7 +549,6 @@ struct Components<'session, 'a> {
     visited_functions: BTreeSet<SymbolId>,
     setter: setter::SetterTemplates<'a>,
     setter_diagnostics: setter::SetterDiagnostics,
-    visiting: Option<&'a Function<'a>>,
 }
 
 impl<'a> Components<'_, 'a> {
@@ -570,13 +568,12 @@ impl<'a> Components<'_, 'a> {
             if let Some(&function) = self.functions.get(&symbol)
                 && let Some(body) = &function.body
             {
-                self.visiting = Some(function);
                 self.visit_function_body(body);
-                self.visiting = None;
             }
         }
         let literal = self.templates.len();
-        let (setter_templates, mut diagnostics) = std::mem::take(&mut self.setter).finish();
+        let (setter_templates, mut diagnostics) =
+            std::mem::take(&mut self.setter).finish(&self.encoders);
         diagnostics.literal = literal;
         diagnostics.candidates = literal + setter_templates.len();
         self.templates.extend(setter_templates);
@@ -618,13 +615,8 @@ impl<'a> Visit<'a> for Components<'_, 'a> {
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        self.setter.record_call(
-            self.script,
-            &self.functions,
-            call,
-            self.options,
-            self.visiting,
-        );
+        self.setter
+            .record_call(self.script, &self.functions, call, self.options);
         if vm::calls_runner(call, &self.runner)
             && let Some(program) = call
                 .arguments
@@ -862,7 +854,6 @@ mod tests {
             visited_functions: BTreeSet::new(),
             setter: Default::default(),
             setter_diagnostics: Default::default(),
-            visiting: None,
         };
         components.collect(script.program);
         assert!(components.programs.contains_key("reachable-program"));
@@ -927,7 +918,6 @@ mod tests {
             visited_functions: BTreeSet::new(),
             setter: Default::default(),
             setter_diagnostics: Default::default(),
-            visiting: None,
         };
         components.collect(parsed.script().program);
         components.templates
