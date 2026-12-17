@@ -507,6 +507,8 @@ pub(super) mod tests {
             "function f(a,b) { var x,y; x = a.L ^ (b & 65535); y = x * 403; if (a.j === 1) { a.i ^= y; } if (1 === a.m) { a.l ^= y; } a.h = x; a.L = y; }",
             "function f(a,b) { if (typeof b === 'number' && (b | 0) === b && (b !== 0 || 1/b > 0)) { a.j=1; a.i=b^a.h; } else { a.j=0; a.A=b; } return b; }",
             "function f(a,b) { if ('number' === typeof b && b === (0 | b) && (b !== 0 || 1/b > 0)) { a.m=1; a.l=a.h^b; } else { a.m=0; a.v=b; } return b; }",
+            "function f(a,b) { if (typeof b === 'number' && (b | 0) === b && (b !== 0 || 1/b > 0)) { a.P=1; a.i=b^a.h; } else { a.P=0; a.A=b; } return b; }",
+            "function f(a,b) { if (typeof b === 'number' && (b | 0) === b && (b !== 0 || 1/b > 0)) { a.R=1; a.l=a.h^b; } else { a.R=0; a.v=b; } return b; }",
             "function f(b) { if (typeof b !== 'number') throw new TypeError; return b; }",
         ] {
             assert_native_matches_interpreted(source, |script, function| {

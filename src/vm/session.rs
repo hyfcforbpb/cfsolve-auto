@@ -523,3 +523,67 @@ fn masked(value: &Value<'_>) -> Option<(Option<String>, u8)> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::js::ast::ParsedScript;
+
+    fn constructed(source: &str) -> Constructed<'static> {
+        let parsed = Box::leak(Box::new(ParsedScript::parse("t", source).unwrap()));
+        let mut session = Session::empty(parsed.script());
+        session.state.insert("regs".into(), Value::Registers);
+        let constructor = session.declared("ctor").body.as_deref().unwrap();
+        let mut run = Run::method(&session);
+        construct(&mut run, &constructor.statements)
+    }
+
+    #[test]
+    fn legacy_direct_pc_key_indices_are_preserved() {
+        let constructed = constructed(
+            "function ctor() { var regs = this.regs; \
+             regs.D = this.pcField; regs.F = this.keyField; }",
+        );
+        assert_eq!(constructed.pc.as_deref(), Some("pcField"));
+        assert_eq!(constructed.key.as_deref(), Some("keyField"));
+    }
+
+    #[test]
+    fn helper_pc_key_indices_preserve_other_sequence_effects() {
+        let constructed = constructed(
+            "function init(file, pc, key) { file.G = pc; file.I = key; } \
+             function ctor() { var regs = this.regs; \
+             (init(regs, this.pcField, this.keyField), \
+              this.after = 9, regs.write(this.mask ^ 3, [1])); }",
+        );
+        assert_eq!(constructed.pc.as_deref(), Some("pcField"));
+        assert_eq!(constructed.key.as_deref(), Some("keyField"));
+        assert_eq!(constructed.fields.get("after").and_then(Value::number), Some(9.0));
+        assert_eq!(constructed.registers.len(), 1);
+        assert_eq!(constructed.registers[0].file, "regs");
+        assert_eq!(constructed.registers[0].mask, "mask");
+        assert_eq!(constructed.registers[0].register, 3);
+    }
+
+    #[test]
+    fn invalid_helpers_and_non_register_objects_do_not_set_pc_or_key() {
+        for source in [
+            // Definition-side PC/key assignment is crossed.
+            "function init(file, pc, key) { file.G = key; file.I = pc; } \
+             function ctor() { var regs = this.regs; init(regs, this.pcField, this.keyField); }",
+            // The object is not the register file.
+            "function init(file, pc, key) { file.G = pc; file.I = key; } \
+             function ctor() { var other = this.other; init(other, this.pcField, this.keyField); }",
+            // The key-index assignment is missing.
+            "function init(file, pc, key) { file.G = pc; } \
+             function ctor() { var regs = this.regs; init(regs, this.pcField, this.keyField); }",
+            // The helper takes too few arguments.
+            "function init(file, pc) { file.G = pc; file.I = pc; } \
+             function ctor() { var regs = this.regs; init(regs, this.pcField); }",
+        ] {
+            let constructed = constructed(source);
+            assert_eq!(constructed.pc, None, "{source}");
+            assert_eq!(constructed.key, None, "{source}");
+        }
+    }
+}
