@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use anyhow::{Context, Result, bail, ensure};
+use oxc::ast::AstKind;
 use oxc::ast::ast::{
     AssignmentExpression, AssignmentTarget, BindingPattern, Expression, Function, MemberExpression,
     ObjectExpression, Statement,
@@ -214,7 +215,7 @@ fn pc_key_initializer<'a>(script: Script<'a>, function: &'a Function<'a>) -> boo
         let Expression::Identifier(object) = member.object() else {
             continue;
         };
-        if script.symbol(object) != Some(file) {
+        if script.symbol(object.as_ref()) != Some(file) {
             continue;
         }
         let Some(member) = ast::member_str(member).and_then(Member::of) else {
@@ -223,7 +224,7 @@ fn pc_key_initializer<'a>(script: Script<'a>, function: &'a Function<'a>) -> boo
         let Expression::Identifier(value) = &assign.right else {
             continue;
         };
-        let value = script.symbol(value);
+        let value = script.symbol(value.as_ref());
         match member {
             Member::PcIndex if value == Some(pc) && !found_pc => found_pc = true,
             Member::KeyIndex if value == Some(key) && !found_key => found_key = true,
