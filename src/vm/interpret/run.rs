@@ -380,6 +380,11 @@ impl<'ast, 'session> Run<'ast, 'session> {
         self.session.script
     }
 
+    /// The session whose state this run interprets.
+    pub(in crate::vm) fn session(&self) -> &'session Session<'ast> {
+        self.session
+    }
+
     /// The path this run took, or why the handler rejected its operands.
     pub(super) fn finish(mut self, outcome: Evaluation<'ast, Value<'ast>>) -> Result<Path, String> {
         self.session.spare.replace(mem::take(&mut self.spare));

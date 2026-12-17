@@ -15,7 +15,8 @@ use oxc::ast::ast::{
     ObjectExpression, Statement,
 };
 use oxc::semantic::SymbolId;
-use oxc::syntax::operator::BinaryOperator;
+use oxc::span::GetSpan;
+use oxc::syntax::operator::{AssignmentOperator, BinaryOperator};
 
 use super::extract::{self, Accessors, RunFunction};
 use super::interpret::{self, Branching, Frozen, Intrinsics, Plans, Run, Spare, StringDecoder};
@@ -116,6 +117,7 @@ impl<'ast> Session<'ast> {
         };
         (session.bindings, session.unavailable) =
             interpret::setup(&session, prelude, &body.statements);
+        session.state.insert(run.registers.clone(), Value::Registers);
         let constructed = construct(&mut Run::method(&session), constructor);
         recover_state(&mut session, run, &constructed)?;
         session.symbol_fields = constructed.objects;
@@ -171,6 +173,65 @@ impl<'ast> Session<'ast> {
             Binding::Global(_) => None,
         }
     }
+}
+
+/// The field holding the register file, established from the run function before construction.
+fn register_file<'session, 'ast>(session: &'session Session<'ast>) -> Option<&'session str> {
+    session.state.iter().find_map(|(name, value)| {
+        matches!(value, Value::Registers).then_some(name.as_str())
+    })
+}
+
+/// Whether `function` is exactly a three-argument PC/key index initializer.
+fn pc_key_initializer<'a>(script: Script<'a>, function: &'a Function<'a>) -> bool {
+    if function.params.items.len() != 3 {
+        return false;
+    }
+    let parameter = |index: usize| {
+        let BindingPattern::BindingIdentifier(name) = &function.params.items[index].pattern else {
+            return None;
+        };
+        Some(name.symbol_id())
+    };
+    let (Some(file), Some(pc), Some(key)) = (parameter(0), parameter(1), parameter(2)) else {
+        return false;
+    };
+    let mut found_pc = false;
+    let mut found_key = false;
+    for node in script.nodes.iter() {
+        if !function.span().contains_inclusive(node.span()) {
+            continue;
+        }
+        let AstKind::AssignmentExpression(assign) = node.kind() else {
+            continue;
+        };
+        if assign.operator != AssignmentOperator::Assign {
+            continue;
+        }
+        let Some(member) = assign.left.as_member_expression() else {
+            continue;
+        };
+        let Expression::Identifier(object) = member.object() else {
+            continue;
+        };
+        if script.symbol(object) != Some(file) {
+            continue;
+        }
+        let Some(member) = ast::member_str(member).and_then(Member::of) else {
+            continue;
+        };
+        let Expression::Identifier(value) = &assign.right else {
+            continue;
+        };
+        let value = script.symbol(value);
+        match member {
+            Member::PcIndex if value == Some(pc) && !found_pc => found_pc = true,
+            Member::KeyIndex if value == Some(key) && !found_key => found_key = true,
+            Member::PcIndex | Member::KeyIndex => return false,
+            _ => {}
+        }
+    }
+    found_pc && found_key
 }
 
 #[cfg(test)]
@@ -312,6 +373,29 @@ fn construct_expression<'a>(
             construct_assignment(run, assign, constructed, copies);
         }
         Expression::CallExpression(call) => {
+            if let Expression::Identifier(callee) = &call.callee
+                && let [file, pc_value, key_value] = &call.arguments[..]
+                && copied_field(
+                    run.source(),
+                    ast::argument_expression(file),
+                    copies,
+                )
+                .as_deref()
+                    == register_file(run.session())
+                && let Some(function) = run
+                    .session()
+                    .function(run.source().binding(callee))
+                && pc_key_initializer(run.source(), function)
+                && let (Some(pc_field), Some(key_field)) = (
+                    copied_field(run.source(), ast::argument_expression(pc_value), copies),
+                    copied_field(run.source(), ast::argument_expression(key_value), copies),
+                )
+                && pc_field != key_field
+            {
+                constructed.pc = Some(pc_field);
+                constructed.key = Some(key_field);
+                return;
+            }
             let (file, index, value) = match (ast::method_call(expr, "write"), &call.arguments[..])
             {
                 (Some((file, _)), [index, value]) => (
@@ -400,6 +484,12 @@ fn construct_assignment<'a>(
         Expression::Super(_) => {}
         // `registers.<index> = <copy of a field>`.
         _ => {
+            if matches!(ast::member_str(target), Some("G" | "I"))
+                && copied_field(script, target.object(), copies).as_deref()
+                    != register_file(run.session())
+            {
+                return;
+            }
             let field = copied_field(script, &assign.right, copies);
             match ast::member_str(target).and_then(Member::of) {
                 Some(Member::PcIndex) => constructed.pc = field,
@@ -580,6 +670,13 @@ mod tests {
             // The helper takes too few arguments.
             "function init(file, pc) { file.G = pc; file.I = pc; } \
              function ctor() { var regs = this.regs; init(regs, this.pcField); }",
+            // Direct G/I writes on an ordinary object are not register evidence.
+            "function ctor() { var other = this.other; \
+             other.G = this.pcField; other.I = this.keyField; }",
+            // A shadowed nested parameter cannot satisfy the outer helper's key assignment.
+            "function init(file, pc, key) { file.G = pc; \
+             function nested(file) { file.I = key; } nested(file); } \
+             function ctor() { var regs = this.regs; init(regs, this.pcField, this.keyField); }",
         ] {
             let constructed = constructed(source);
             assert_eq!(constructed.pc, None, "{source}");
