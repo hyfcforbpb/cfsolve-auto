@@ -20,7 +20,7 @@ pub(super) enum LinearDispatcher<'a> {
 ///
 /// Task 1 no-op: always returns `NotDispatcher`.
 #[allow(dead_code)]
-pub(super) fn linear_dispatch(statement: &WhileStatement<'_>) -> LinearDispatcher<'_> {
+pub(super) fn linear_dispatch<'a>(statement: &'a WhileStatement<'a>) -> LinearDispatcher<'a> {
     let _ = statement;
     LinearDispatcher::NotDispatcher
 }
