@@ -119,12 +119,23 @@ pub(super) struct SetterDiagnostics {
     pub zero_slot1: usize,
     pub zero_factory_slot1: usize,
     pub merged_created_objects: usize,
+    pub created_challenged: usize,
+    pub consumed_challenged: usize,
+    pub created_consumed: usize,
+    pub created_consumed_challenged: usize,
+    pub factory_mismatches: usize,
+    pub fields_over_20: usize,
+    pub complete_chain: usize,
+    pub max_fields: usize,
+    pub created_max_fields: usize,
+    pub consumed_max_fields: usize,
+    pub challenged_max_fields: usize,
 }
 
 impl SetterDiagnostics {
     pub(super) fn shape_text(&self) -> String {
         format!(
-            "template_shapes=writes:{},creations:{},encoder_inputs:{},aliases:{},objects:{},created_objects:{},consumed_objects:{},challenged_objects:{},eligible:{},literal:{},candidates:{},static_key_calls:{},direct_static_key_calls:{},computed_static_key_calls:{},computed_zero_arg_calls:{},string_slot_calls:{},recognized_helpers:{},direct_bound_callees:{},direct_indexed_functions:{},direct_only_call:{},direct_only_computed:{},direct_only_slot6:{},computed_slot6:{},zero_slot1:{},zero_factory_slot1:{},merged_created_objects:{}",
+            "template_shapes=writes:{},creations:{},encoder_inputs:{},aliases:{},objects:{},created_objects:{},consumed_objects:{},challenged_objects:{},eligible:{},literal:{},candidates:{},static_key_calls:{},direct_static_key_calls:{},computed_static_key_calls:{},computed_zero_arg_calls:{},string_slot_calls:{},recognized_helpers:{},direct_bound_callees:{},direct_indexed_functions:{},direct_only_call:{},direct_only_computed:{},direct_only_slot6:{},computed_slot6:{},zero_slot1:{},zero_factory_slot1:{},merged_created_objects:{},created_challenged:{},consumed_challenged:{},created_consumed:{},created_consumed_challenged:{},factory_mismatches:{},fields_over_20:{},complete_chain:{},max_fields:{},created_max_fields:{},consumed_max_fields:{},challenged_max_fields:{}",
             self.writes,
             self.creations,
             self.encoder_inputs,
@@ -151,6 +162,17 @@ impl SetterDiagnostics {
             self.zero_slot1,
             self.zero_factory_slot1,
             self.merged_created_objects,
+            self.created_challenged,
+            self.consumed_challenged,
+            self.created_consumed,
+            self.created_consumed_challenged,
+            self.factory_mismatches,
+            self.fields_over_20,
+            self.complete_chain,
+            self.max_fields,
+            self.created_max_fields,
+            self.consumed_max_fields,
+            self.challenged_max_fields,
         )
     }
 }
@@ -636,18 +658,22 @@ impl<'a> SetterTemplates<'a> {
 
         let mut templates = Vec::new();
         for (object, writes) in grouped {
-            let Some(Some(factory)) = created.get(&object) else {
-                continue;
-            };
-            if !consumed.contains(&object) || !writes.iter().any(|write| write.challenge) {
-                continue;
-            }
-            if writes
-                .iter()
-                .any(|write| &write.factory != factory)
-            {
-                continue;
-            }
+            let factory = created.get(&object).and_then(|factory| factory.as_ref());
+            let is_created = factory.is_some();
+            let is_consumed = consumed.contains(&object);
+            let challenged = writes.iter().any(|write| write.challenge);
+            let factory_matches = factory.is_some_and(|factory| {
+                writes.iter().all(|write| &write.factory == factory)
+            });
+            diagnostics.created_challenged += usize::from(is_created && challenged);
+            diagnostics.consumed_challenged += usize::from(is_consumed && challenged);
+            diagnostics.created_consumed += usize::from(is_created && is_consumed);
+            diagnostics.created_consumed_challenged +=
+                usize::from(is_created && is_consumed && challenged);
+            diagnostics.factory_mismatches += usize::from(is_created && !factory_matches);
+            let complete = is_created && is_consumed && challenged && factory_matches;
+            diagnostics.complete_chain += usize::from(complete);
+
             // Last write wins, while the first occurrence keeps the original field position.
             let mut fields: BTreeMap<String, (usize, Result<Field>)> = BTreeMap::new();
             for (index, write) in writes.into_iter().enumerate() {
@@ -659,7 +685,20 @@ impl<'a> SetterTemplates<'a> {
             }
             let mut fields: Vec<(usize, Result<Field>)> = fields.into_values().collect();
             fields.sort_by_key(|(index, _)| *index);
-            if fields.len() > source::PAYLOAD_FIELDS {
+            let field_count = fields.len();
+            diagnostics.max_fields = diagnostics.max_fields.max(field_count);
+            if is_created {
+                diagnostics.created_max_fields = diagnostics.created_max_fields.max(field_count);
+            }
+            if is_consumed {
+                diagnostics.consumed_max_fields = diagnostics.consumed_max_fields.max(field_count);
+            }
+            if challenged {
+                diagnostics.challenged_max_fields =
+                    diagnostics.challenged_max_fields.max(field_count);
+            }
+            diagnostics.fields_over_20 += usize::from(field_count > source::PAYLOAD_FIELDS);
+            if complete && field_count > source::PAYLOAD_FIELDS {
                 diagnostics.eligible += 1;
                 templates.push(fields.into_iter().map(|(_, field)| field).collect());
             }

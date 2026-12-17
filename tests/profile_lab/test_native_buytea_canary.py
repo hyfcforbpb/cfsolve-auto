@@ -59,6 +59,17 @@ EXPECTED_TEMPLATE_FIELDS = (
     "zero_slot1",
     "zero_factory_slot1",
     "merged_created_objects",
+    "created_challenged",
+    "consumed_challenged",
+    "created_consumed",
+    "created_consumed_challenged",
+    "factory_mismatches",
+    "fields_over_20",
+    "complete_chain",
+    "max_fields",
+    "created_max_fields",
+    "consumed_max_fields",
+    "challenged_max_fields",
 )
 
 EXPECTED_STAGE2_TEMPLATE_FIELDS = (
