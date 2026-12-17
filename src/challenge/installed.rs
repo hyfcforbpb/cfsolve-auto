@@ -301,17 +301,66 @@ impl InstallationDiagnostics {
     /// Observes the full `listing` with a separate diagnostic frame, counting target-specific
     /// writes without altering the production installation frame. `initialization` is the set
     /// of PCs reachable from the entry (computed by [`initialization()`]).
-    ///
-    /// Phase A stub: returns `Default::default()` (all zeros). Phase B implements the actual
-    /// counting logic.
-    #[allow(unused_variables)]
     pub(crate) fn observe(
         listing: &Listing,
         initialization: &BTreeSet<u32>,
         target_name: &str,
     ) -> Self {
-        // TODO(Phase B): implement diagnostic frame over the full listing.
-        Self::default()
+        let mut diag = Self {
+            instructions_total: listing.instructions.len(),
+            initialization_instructions: initialization.len(),
+            ..Self::default()
+        };
+        let mut frame: Frame<Held> = Frame::default();
+        for (&pc, instruction) in &listing.instructions {
+            let in_init = initialization.contains(&pc);
+            for path in &instruction.paths {
+                frame.begin();
+                frame.follow(pc, &path.effects, evaluate, |frame, effect| {
+                    let Effect::SetProperty { object, key, value } = effect else {
+                        return;
+                    };
+                    // Resolve the key; count unresolvable keys.
+                    let key = match frame.resolve(key) {
+                        Some(Known::Literal(JsValue::String(k))) => k,
+                        _ => {
+                            diag.unresolved_keys += 1;
+                            return;
+                        }
+                    };
+                    // Only count writes to the target key.
+                    if key != target_name {
+                        return;
+                    }
+                    diag.target_paths += 1;
+                    if in_init {
+                        diag.target_initialization += 1;
+                    }
+                    // Check if the object is window.
+                    if matches!(frame.resolve(object), Some(Known::Ext(Held::Window))) {
+                        diag.target_window_writes += 1;
+                    }
+                    // Check if the value is directly a Term::Call.
+                    if matches!(&**value, Term::Call { .. }) {
+                        diag.target_direct_calls += 1;
+                    }
+                    // Resolve the value: try frame.resolve first, then evaluate for direct Call.
+                    let resolved = frame.resolve(value).or_else(|| evaluate(frame, value));
+                    match resolved {
+                        Some(Known::Ext(Held::Built(_))) => {
+                            diag.target_known_string_calls += 1;
+                        }
+                        None => {
+                            diag.target_unresolved_values += 1;
+                        }
+                        _ => {
+                            // Literals and other resolved values are not counted.
+                        }
+                    }
+                });
+            }
+        }
+        diag
     }
 }
 
@@ -642,8 +691,8 @@ mod tests {
         // `InstallationDiagnostics`, it cannot mutate the production frame.
         // This test verifies the structural invariant.
         let installed = Installed::default();
-        assert!(installed.options.as_object().map_or(true, |o| o.is_empty()));
-        assert!(installed.window.as_object().map_or(true, |o| o.is_empty()));
+        assert!(installed.options.is_empty());
+        assert!(installed.window.is_empty());
         assert!(installed.built.is_empty());
         assert!(installed.audit.is_empty());
         assert!(installed.audit_roles.is_empty());
