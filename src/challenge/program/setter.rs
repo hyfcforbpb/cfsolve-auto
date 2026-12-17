@@ -38,6 +38,14 @@ pub(super) struct SetterTemplates<'a> {
     computed_zero_arg_calls: usize,
     string_slot_calls: usize,
     recognized_helpers: usize,
+    direct_bound_callees: usize,
+    direct_indexed_functions: usize,
+    direct_only_call: usize,
+    direct_only_computed: usize,
+    direct_only_slot6: usize,
+    computed_slot6: usize,
+    zero_slot1: usize,
+    zero_identifier_slot1: usize,
 }
 
 /// Fixed-shape evidence for failed template selection. Never contains source identifiers.
@@ -60,12 +68,20 @@ pub(super) struct SetterDiagnostics {
     pub computed_zero_arg_calls: usize,
     pub string_slot_calls: usize,
     pub recognized_helpers: usize,
+    pub direct_bound_callees: usize,
+    pub direct_indexed_functions: usize,
+    pub direct_only_call: usize,
+    pub direct_only_computed: usize,
+    pub direct_only_slot6: usize,
+    pub computed_slot6: usize,
+    pub zero_slot1: usize,
+    pub zero_identifier_slot1: usize,
 }
 
 impl SetterDiagnostics {
     pub(super) fn shape_text(&self) -> String {
         format!(
-            "template_shapes=writes:{},creations:{},encoder_inputs:{},aliases:{},objects:{},created_objects:{},consumed_objects:{},challenged_objects:{},eligible:{},literal:{},candidates:{},static_key_calls:{},direct_static_key_calls:{},computed_static_key_calls:{},computed_zero_arg_calls:{},string_slot_calls:{},recognized_helpers:{}",
+            "template_shapes=writes:{},creations:{},encoder_inputs:{},aliases:{},objects:{},created_objects:{},consumed_objects:{},challenged_objects:{},eligible:{},literal:{},candidates:{},static_key_calls:{},direct_static_key_calls:{},computed_static_key_calls:{},computed_zero_arg_calls:{},string_slot_calls:{},recognized_helpers:{},direct_bound_callees:{},direct_indexed_functions:{},direct_only_call:{},direct_only_computed:{},direct_only_slot6:{},computed_slot6:{},zero_slot1:{},zero_identifier_slot1:{}",
             self.writes,
             self.creations,
             self.encoder_inputs,
@@ -83,12 +99,25 @@ impl SetterDiagnostics {
             self.computed_zero_arg_calls,
             self.string_slot_calls,
             self.recognized_helpers,
+            self.direct_bound_callees,
+            self.direct_indexed_functions,
+            self.direct_only_call,
+            self.direct_only_computed,
+            self.direct_only_slot6,
+            self.computed_slot6,
+            self.zero_slot1,
+            self.zero_identifier_slot1,
         )
     }
 }
 
-impl SetterTemplates<'_> {
-    fn observe_call(&mut self, call: &CallExpression<'_>) {
+impl<'a> SetterTemplates<'a> {
+    fn observe_call(
+        &mut self,
+        script: Script<'a>,
+        functions: &HashMap<oxc::semantic::SymbolId, &'a Function<'a>>,
+        call: &CallExpression<'a>,
+    ) {
         if call.arguments.is_empty()
             && matches!(
                 call.callee.without_parentheses(),
@@ -96,6 +125,12 @@ impl SetterTemplates<'_> {
             )
         {
             self.computed_zero_arg_calls += 1;
+            if SetterTemplates::computed_index(call) == Some(1) {
+                self.zero_slot1 += 1;
+            }
+            if SetterTemplates::factory_slot(script, call, 1).is_some() {
+                self.zero_identifier_slot1 += 1;
+            }
         }
         let [object, key, _] = &call.arguments[..] else {
             return;
@@ -109,11 +144,34 @@ impl SetterTemplates<'_> {
         }
         self.static_key_calls += 1;
         match call.callee.without_parentheses() {
-            Expression::Identifier(_) => self.direct_static_key_calls += 1,
+            Expression::Identifier(callee) => {
+                self.direct_static_key_calls += 1;
+                if script.symbol(callee.as_ref()).is_some() {
+                    self.direct_bound_callees += 1;
+                }
+                if let Some(function) = SetterTemplates::called_function(script, functions, call) {
+                    self.direct_indexed_functions += 1;
+                    if let Some(forwarded) = SetterTemplates::only_call(function) {
+                        self.direct_only_call += 1;
+                        if matches!(
+                            forwarded.callee.without_parentheses(),
+                            Expression::ComputedMemberExpression(_)
+                        ) {
+                            self.direct_only_computed += 1;
+                        }
+                        if SetterTemplates::factory_slot(script, forwarded, 6).is_some() {
+                            self.direct_only_slot6 += 1;
+                        }
+                    }
+                }
+            }
             Expression::ComputedMemberExpression(member) => {
                 self.computed_static_key_calls += 1;
                 if matches!(member.expression.without_parentheses(), Expression::StringLiteral(_)) {
                     self.string_slot_calls += 1;
+                }
+                if SetterTemplates::computed_index(call) == Some(6) {
+                    self.computed_slot6 += 1;
                 }
             }
             _ => {}
@@ -144,19 +202,26 @@ impl<'a> SetterTemplates<'a> {
         }
     }
 
+    fn computed_index(call: &CallExpression<'_>) -> Option<usize> {
+        let Expression::ComputedMemberExpression(member) = call.callee.without_parentheses()
+        else {
+            return None;
+        };
+        ast::array_index(ast::fold_number(&member.expression, &|_| None)?)
+    }
+
     fn factory_slot(
         script: Script<'a>,
         call: &CallExpression<'a>,
         slot: usize,
     ) -> Option<Binding<'a>> {
+        if Self::computed_index(call) != Some(slot) {
+            return None;
+        }
         let Expression::ComputedMemberExpression(member) = call.callee.without_parentheses()
         else {
             return None;
         };
-        let index = ast::array_index(ast::fold_number(&member.expression, &|_| None)?)?;
-        if index != slot {
-            return None;
-        }
         let Expression::Identifier(factory) = &member.object else {
             return None;
         };
@@ -328,7 +393,7 @@ impl<'a> SetterTemplates<'a> {
         options: &Options,
         caller: Option<&Function<'a>>,
     ) {
-        self.observe_call(call);
+        self.observe_call(script, functions, call);
         self.forward_aliases(script, functions, call, caller);
         self.record_setter(script, functions, call, options);
     }
@@ -406,6 +471,14 @@ impl<'a> SetterTemplates<'a> {
             computed_zero_arg_calls: self.computed_zero_arg_calls,
             string_slot_calls: self.string_slot_calls,
             recognized_helpers: self.recognized_helpers,
+            direct_bound_callees: self.direct_bound_callees,
+            direct_indexed_functions: self.direct_indexed_functions,
+            direct_only_call: self.direct_only_call,
+            direct_only_computed: self.direct_only_computed,
+            direct_only_slot6: self.direct_only_slot6,
+            computed_slot6: self.computed_slot6,
+            zero_slot1: self.zero_slot1,
+            zero_identifier_slot1: self.zero_identifier_slot1,
             ..Default::default()
         };
         let mut created: BTreeMap<Binding<'a>, Option<Binding<'a>>> = BTreeMap::new();

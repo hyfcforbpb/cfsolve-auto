@@ -59,6 +59,14 @@ TEMPLATE_FIELDS = (
     "computed_zero_arg_calls",
     "string_slot_calls",
     "recognized_helpers",
+    "direct_bound_callees",
+    "direct_indexed_functions",
+    "direct_only_call",
+    "direct_only_computed",
+    "direct_only_slot6",
+    "computed_slot6",
+    "zero_slot1",
+    "zero_identifier_slot1",
 )
 
 STAGE2_TEMPLATE_FIELDS = (
