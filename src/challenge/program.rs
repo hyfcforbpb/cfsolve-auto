@@ -983,6 +983,17 @@ mod tests {
     }
 
     #[test]
+    fn preserves_identity_through_arrow_sender_wrapper() {
+        let source = setter_fixture().replace(
+            "function schedule_first(url, payload) { send_first(url, payload); }",
+            "const schedule_first = (url, payload) => { send_first(url, payload); };",
+        );
+        let mut templates = setter_components(&source);
+        assert_eq!(templates.len(), 1);
+        assert_eq!(templates.pop().unwrap().unwrap().len(), 24);
+    }
+
+    #[test]
     fn rejects_counter_and_dynamic_projection_objects() {
         let source = "function encode(value) { return value; } \
              const counters = factory[1](); \
