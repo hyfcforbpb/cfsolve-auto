@@ -652,7 +652,7 @@ impl<'a> Visit<'a> for Components<'_, 'a> {
             && let Some(init) = &declaration.init
             && let Expression::FunctionExpression(function) = init.without_parentheses()
         {
-            let ptr = self.script.lend(function, AstKind::as_function);
+            let ptr = self.script.lend(function.as_ref(), AstKind::as_function);
             self.functions.insert(name.symbol_id(), ptr);
         }
         self.setter
