@@ -17,9 +17,15 @@ use crate::challenge::{expression, source};
 use crate::js::ast::{self, Binding, Script};
 use crate::js::Options;
 
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct FactoryId<'a> {
+    root: Binding<'a>,
+    path: Vec<String>,
+}
+
 struct Write<'a> {
     object: Binding<'a>,
-    factory: Binding<'a>,
+    factory: FactoryId<'a>,
     name: String,
     field: Result<Field>,
     challenge: bool,
@@ -30,7 +36,7 @@ struct Write<'a> {
 pub(super) struct SetterTemplates<'a> {
     aliases: HashMap<Binding<'a>, Binding<'a>>,
     writes: Vec<Write<'a>>,
-    creations: Vec<(Binding<'a>, Binding<'a>)>,
+    creations: Vec<(Binding<'a>, FactoryId<'a>)>,
     encoder_inputs: Vec<Binding<'a>>,
     static_key_calls: usize,
     direct_static_key_calls: usize,
@@ -45,7 +51,7 @@ pub(super) struct SetterTemplates<'a> {
     direct_only_slot6: usize,
     computed_slot6: usize,
     zero_slot1: usize,
-    zero_identifier_slot1: usize,
+    zero_factory_slot1: usize,
 }
 
 /// Fixed-shape evidence for failed template selection. Never contains source identifiers.
@@ -75,13 +81,13 @@ pub(super) struct SetterDiagnostics {
     pub direct_only_slot6: usize,
     pub computed_slot6: usize,
     pub zero_slot1: usize,
-    pub zero_identifier_slot1: usize,
+    pub zero_factory_slot1: usize,
 }
 
 impl SetterDiagnostics {
     pub(super) fn shape_text(&self) -> String {
         format!(
-            "template_shapes=writes:{},creations:{},encoder_inputs:{},aliases:{},objects:{},created_objects:{},consumed_objects:{},challenged_objects:{},eligible:{},literal:{},candidates:{},static_key_calls:{},direct_static_key_calls:{},computed_static_key_calls:{},computed_zero_arg_calls:{},string_slot_calls:{},recognized_helpers:{},direct_bound_callees:{},direct_indexed_functions:{},direct_only_call:{},direct_only_computed:{},direct_only_slot6:{},computed_slot6:{},zero_slot1:{},zero_identifier_slot1:{}",
+            "template_shapes=writes:{},creations:{},encoder_inputs:{},aliases:{},objects:{},created_objects:{},consumed_objects:{},challenged_objects:{},eligible:{},literal:{},candidates:{},static_key_calls:{},direct_static_key_calls:{},computed_static_key_calls:{},computed_zero_arg_calls:{},string_slot_calls:{},recognized_helpers:{},direct_bound_callees:{},direct_indexed_functions:{},direct_only_call:{},direct_only_computed:{},direct_only_slot6:{},computed_slot6:{},zero_slot1:{},zero_factory_slot1:{}",
             self.writes,
             self.creations,
             self.encoder_inputs,
@@ -106,7 +112,7 @@ impl SetterDiagnostics {
             self.direct_only_slot6,
             self.computed_slot6,
             self.zero_slot1,
-            self.zero_identifier_slot1,
+            self.zero_factory_slot1,
         )
     }
 }
@@ -129,7 +135,7 @@ impl<'a> SetterTemplates<'a> {
                 self.zero_slot1 += 1;
             }
             if SetterTemplates::factory_slot(script, call, 1).is_some() {
-                self.zero_identifier_slot1 += 1;
+                self.zero_factory_slot1 += 1;
             }
         }
         let [object, key, _] = &call.arguments[..] else {
@@ -214,7 +220,7 @@ impl<'a> SetterTemplates<'a> {
         script: Script<'a>,
         call: &CallExpression<'a>,
         slot: usize,
-    ) -> Option<Binding<'a>> {
+    ) -> Option<FactoryId<'a>> {
         if Self::computed_index(call) != Some(slot) {
             return None;
         }
@@ -222,10 +228,28 @@ impl<'a> SetterTemplates<'a> {
         else {
             return None;
         };
-        let Expression::Identifier(factory) = &member.object else {
-            return None;
-        };
-        Some(script.binding(factory.as_ref()))
+        Self::factory_identity(script, &member.object)
+    }
+
+    fn factory_identity(script: Script<'a>, value: &Expression<'a>) -> Option<FactoryId<'a>> {
+        match value.without_parentheses() {
+            Expression::Identifier(name) => Some(FactoryId {
+                root: script.binding(name.as_ref()),
+                path: Vec::new(),
+            }),
+            Expression::StaticMemberExpression(member) => {
+                let mut factory = Self::factory_identity(script, &member.object)?;
+                factory.path.push(member.property.name.to_string());
+                Some(factory)
+            }
+            Expression::ComputedMemberExpression(member) => {
+                let property = ast::static_str(&member.expression)?;
+                let mut factory = Self::factory_identity(script, &member.object)?;
+                factory.path.push(property.to_owned());
+                Some(factory)
+            }
+            _ => None,
+        }
     }
 
     fn only_call<'body, 'ast>(
@@ -319,7 +343,7 @@ impl<'a> SetterTemplates<'a> {
         script: Script<'a>,
         functions: &HashMap<oxc::semantic::SymbolId, &'a Function<'a>>,
         call: &CallExpression<'a>,
-    ) -> Option<Binding<'a>> {
+    ) -> Option<FactoryId<'a>> {
         let function = Self::called_function(script, functions, call)?;
         let forwarded = Self::only_call(function)?;
         let factory = Self::factory_slot(script, forwarded, 6)?;
@@ -434,7 +458,7 @@ impl<'a> SetterTemplates<'a> {
         script: Script<'a>,
         functions: &HashMap<oxc::semantic::SymbolId, &'a Function<'a>>,
         value: &Expression<'a>,
-    ) -> Option<Binding<'a>> {
+    ) -> Option<FactoryId<'a>> {
         let Expression::CallExpression(call) = value.without_parentheses() else {
             return None;
         };
@@ -478,13 +502,12 @@ impl<'a> SetterTemplates<'a> {
             direct_only_slot6: self.direct_only_slot6,
             computed_slot6: self.computed_slot6,
             zero_slot1: self.zero_slot1,
-            zero_identifier_slot1: self.zero_identifier_slot1,
+            zero_factory_slot1: self.zero_factory_slot1,
             ..Default::default()
         };
-        let mut created: BTreeMap<Binding<'a>, Option<Binding<'a>>> = BTreeMap::new();
+        let mut created: BTreeMap<Binding<'a>, Option<FactoryId<'a>>> = BTreeMap::new();
         for (object, factory) in std::mem::take(&mut self.creations) {
             let object = self.find(object);
-            let factory = self.find(factory);
             created
                 .entry(object)
                 // Repeated construction may merge different runtime objects; do not guess.
@@ -518,7 +541,7 @@ impl<'a> SetterTemplates<'a> {
             }
             if writes
                 .iter()
-                .any(|write| self.find(write.factory) != *factory)
+                .any(|write| &write.factory != factory)
             {
                 continue;
             }

@@ -66,7 +66,7 @@ TEMPLATE_FIELDS = (
     "direct_only_slot6",
     "computed_slot6",
     "zero_slot1",
-    "zero_identifier_slot1",
+    "zero_factory_slot1",
 )
 
 STAGE2_TEMPLATE_FIELDS = (
