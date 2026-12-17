@@ -818,6 +818,31 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_timer_callsites_deduplicate_only_the_same_complete_origin() {
+        let source = complete_source().replace(
+            "setTimeout(callback, 100, 'url', o);",
+            "setTimeout(callback, 100, 'url', o); setTimeout(callback, 100, 'url', o);",
+        );
+        let (candidates, diag) = extract(&source);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(diag.origins, 2);
+        assert_eq!(diag.complete, 1);
+        assert_eq!(diag.ambiguous, 0);
+    }
+
+    #[test]
+    fn same_origin_reaching_two_send_anchors_remains_ambiguous() {
+        let source = complete_source().replace(
+            "xhr.send(local);",
+            "xhr.send(local); xhr.send(local);",
+        );
+        let (candidates, diag) = extract(&source);
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(diag.complete, 2);
+        assert_eq!(diag.ambiguous, 1);
+    }
+
+    #[test]
     fn two_complete_origins_remain_ambiguous() {
         let source = complete_source().repeat(2);
         let (candidates, diag) = extract(&source);
