@@ -16,6 +16,7 @@ Use the other agent's AO3 handoff to add the g-generation VM path without discar
 - The real canary uses switch dispatch (`array false switch true`). Array dispatch and arrow handler conversion were not proven by this canary.
 - The handoff still ends with `installed built {}` and a missing key transform. It must not be described as a cleared canary.
 - All builds/tests/live runs occur on GitHub Actions. Production remains native and browser-free.
+- Online validation uses only `https://challenge.buytea.xyz/resources/turnstile`, `https://challenge.buytea.xyz/resources/js-protected` and `https://challenge.buytea.xyz/resources/interstitial`. AO3 is offline handoff/provenance evidence only; no AO3 live canary is scheduled.
 
 ## Approaches
 
@@ -71,6 +72,6 @@ Full GitHub Cargo tests, Clippy and Python 3.10–3.13 are mandatory before live
 
 ## Acceptance and Truthful Status
 
-1. One GitHub native AO3 canary using only public source changes must progress beyond key transform and produce clearance plus a normal `get_cleared` response, or report the next exact structural boundary.
+1. One GitHub native canary against `https://challenge.buytea.xyz/resources/js-protected`, using only public source changes, must progress beyond key transform and produce clearance plus a normal `get_cleared` response, or report the next exact structural boundary.
 2. The integrated Ubuntu wheel must then run the authorized normal-Chrome ChallengePage candidate pipeline: complete payload, clean donor, native clearance/get_cleared, 2xx nonempty ordinary page and failing fresh negative control.
 3. No success is claimed from overlay provenance, synthetic tests, runner progression or key-transform recovery alone. No stable promotion or Release occurs without real acceptance and explicit authorization.

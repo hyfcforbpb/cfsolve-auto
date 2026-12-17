@@ -17,6 +17,8 @@
 - Exclude array dispatch, arrow handlers, `Traces`, setup skips, all-PC initialization, `/tmp` writes, debug source/name logging and payload-template heuristics.
 - Arrow handler input fails explicitly. Constructor helper parameter swapping fails explicitly.
 - Production remains native/browser-free; no answers, stable Profile or Release changes.
+- Online targets are only `https://challenge.buytea.xyz/resources/turnstile`, `https://challenge.buytea.xyz/resources/js-protected` and `https://challenge.buytea.xyz/resources/interstitial`; AO3 is offline reference only.
+- Independent Tasks 1, 4A (Rust diagnostics) and 4B (Python/workflow) may run in parallel with disjoint write scopes; Tasks 2–3 remain sequential. A combined RED may defer Task 1 runtime RED until any Task 4A compile-time RED is resolved.
 
 ## Review Focus
 
@@ -24,7 +26,7 @@
 - Old single-argument switch handlers and new numeric arguments/fall-through must coexist with identical slot/fallback order; Task 2 tests both interpreter paths and malformed arguments.
 - Constructor helpers must write the actual PC/key parameters without swallowing other constructor effects; Task 3 tests direct/helper writes, swapped/wrong helpers and field roles.
 - Installation diagnostics must not change the existing frame/install semantics or leak target names/secrets; Task 4 compares legacy results and validates fixed fields.
-- The native canary must fail closed, use only the fixed authorized AO3 target and emit only safe categories/counts; Task 4 tests CLI, success/failure and message sanitization.
+- The native canary must fail closed, use only the fixed authorized BuyTea target `https://challenge.buytea.xyz/resources/js-protected` and emit only safe categories/counts; Task 4 tests CLI, success/failure and message sanitization.
 
 ---
 
@@ -70,24 +72,24 @@
 - [ ] Port the required constructor helper and aliases without unused `(usize, usize)` returns, debug output or setup bypass. Do not drop subsequent constructor effects.
 - [ ] Run full GitHub CI at this integration point, then commit the scoped files.
 
-### Task 4: Target-specific installation evidence and native AO3 canary
+### Task 4: Target-specific installation evidence and native BuyTea canary
 
 **Files:**
 - Modify: `src/challenge/installed.rs`, `src/challenge/program.rs` without changing `EncodedBody`.
-- Create: `tools/profile_lab/native_g_canary.py`, `tests/profile_lab/test_native_g_canary.py`, `.github/workflows/native-g-canary.yml`.
+- Create: `tools/profile_lab/native_buytea_canary.py`, `tests/profile_lab/test_native_buytea_canary.py`, `.github/workflows/buytea-native-canary.yml`.
 
 **Interfaces:**
 - `installed::read(source, program, target_name)` retains the existing installation algorithm and additionally returns fixed target diagnostics. Keep a compatibility wrapper only if existing callers require it.
 - Fixed counts: `instructions_total`, `initialization_instructions`, `target_paths`, `target_initialization`, `target_window_writes`, `target_direct_calls`, `target_known_string_calls`, `target_unresolved_values`, `unresolved_keys`.
 - On missing key, `program.rs` appends only `install_shapes=<allowlisted integer fields>`; it does not print the target or secret.
-- `python -m tools.profile_lab.native_g_canary --execute` uses the fixed AO3 HTTPS target and existing Safari profile/answers, validates clearance/get_cleared only if solving succeeds, and otherwise emits a safe native category plus parsed `install_shapes`. It never emits raw exception text, URL, names, cookies, tokens, response bodies or artifacts.
+- `python -m tools.profile_lab.native_buytea_canary --execute` uses the fixed BuyTea HTTPS target `https://challenge.buytea.xyz/resources/js-protected` and existing Safari profile/answers, validates clearance/get_cleared only if solving succeeds, and otherwise emits a safe native category plus parsed `install_shapes`. It never emits raw exception text, URL, names, cookies, tokens, response bodies or artifacts.
 
 - [ ] Write failing tests proving diagnostics do not alter legacy `Installed` results, count direct/stored/unknown target writes correctly, exclude non-initialization installs and contain no names/secrets; write fail-closed CLI/workflow/sanitizer tests.
 - [ ] Push and observe focused RED on GitHub before implementation.
 - [ ] Implement diagnostics using a separate diagnostic frame so the production installation frame and `initialization(&listing)` behavior remain unchanged. Implement the fixed-target CLI/workflow with an explicit execution gate and no raw artifact upload.
-- [ ] Run full integrated GitHub CI and build a new Ubuntu wheel. Run one authorized AO3 native canary; success requires either real clearance/get_cleared or the known missing-key failure with complete fixed-shape evidence. A wheel build or runner progression alone is not acceptance.
+- [ ] Run full integrated GitHub CI and build a new Ubuntu wheel. Run one authorized BuyTea native canary against `https://challenge.buytea.xyz/resources/js-protected`; success requires either real clearance/get_cleared or the known missing-key failure with complete fixed-shape evidence. A wheel build or runner progression alone is not acceptance.
 - [ ] Record only the fixed-shape result and commit the scoped source/tests/workflow.
 
 ## Follow-up Gate
 
-Do not implement key-transform or payload-template guesses in this plan. Use Task 4's actual counts to write a short follow-up spec with exactly one key-transform branch, its failing synthetic fixture and negative controls. After that fix, repeat AO3 and the normal-Chrome ChallengePage native acceptance before any stable/release decision.
+Do not implement key-transform or payload-template guesses in this plan. Use Task 4's actual counts to write a short follow-up spec with exactly one key-transform branch, its failing synthetic fixture and negative controls. After that fix, repeat the BuyTea native canary and the normal-Chrome ChallengePage native acceptance before any stable/release decision.
