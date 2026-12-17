@@ -170,10 +170,18 @@ impl<'a> BackwardTemplates<'a> {
             let argument = anchor.call.arguments[0].as_expression().expect("filtered above");
             let context = Context { scope: anchor.scope, before: anchor.order, bindings: &[] };
             let traces = self.trace_encoded(argument, context, &mut HashSet::new());
+            #[cfg(debug_assertions)]
+            eprintln!("backward traces={}", traces.len());
             if traces.is_empty() {
                 diagnostics.unsupported += 1;
             }
             for trace in traces {
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "backward trace segments={} targets={}",
+                    trace.segments.len(),
+                    trace.targets.len(),
+                );
                 match self.recover(trace) {
                     Some(fields) => {
                         diagnostics.complete += 1;
@@ -213,8 +221,12 @@ impl<'a> BackwardTemplates<'a> {
         if fields.len() <= 20
             || !source::reads_challenge_option(fields.values().copied(), self.options)
         {
+            #[cfg(debug_assertions)]
+            eprintln!("backward rejected fields={}", fields.len());
             return None;
         }
+        #[cfg(debug_assertions)]
+        eprintln!("backward recovered fields={}", fields.len());
         Some(
             fields
                 .into_iter()
