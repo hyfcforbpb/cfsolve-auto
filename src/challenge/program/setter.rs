@@ -40,7 +40,7 @@ impl<'a> Callable<'a> {
             Callable::Function(function) => function.body.as_deref(),
             Callable::Arrow(function) => match &function.body {
                 ArrowFunctionBody::FunctionBody(body) => Some(body.as_ref()),
-                ArrowFunctionBody::Expression(_) => None,
+                _ => None,
             },
         }
     }
