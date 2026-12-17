@@ -89,6 +89,9 @@ pub(super) struct SetterTemplates<'a> {
     computed_slot6: usize,
     zero_slot1: usize,
     zero_factory_slot1: usize,
+    encoded_starts: usize,
+    encoded_copies: usize,
+    encoded_sends: usize,
 }
 
 /// Fixed-shape evidence for failed template selection. Never contains source identifiers.
@@ -131,12 +134,17 @@ pub(super) struct SetterDiagnostics {
     pub created_max_fields: usize,
     pub consumed_max_fields: usize,
     pub challenged_max_fields: usize,
+    pub encoded_starts: usize,
+    pub encoded_copies: usize,
+    pub encoded_sends: usize,
+    pub encoded_values_size: usize,
+    pub consumed_unmatched: usize,
 }
 
 impl SetterDiagnostics {
     pub(super) fn shape_text(&self) -> String {
         format!(
-            "template_shapes=writes:{},creations:{},encoder_inputs:{},aliases:{},objects:{},created_objects:{},consumed_objects:{},challenged_objects:{},eligible:{},literal:{},candidates:{},static_key_calls:{},direct_static_key_calls:{},computed_static_key_calls:{},computed_zero_arg_calls:{},string_slot_calls:{},recognized_helpers:{},direct_bound_callees:{},direct_indexed_functions:{},direct_only_call:{},direct_only_computed:{},direct_only_slot6:{},computed_slot6:{},zero_slot1:{},zero_factory_slot1:{},merged_created_objects:{},created_challenged:{},consumed_challenged:{},created_consumed:{},created_consumed_challenged:{},factory_mismatches:{},fields_over_20:{},complete_chain:{},max_fields:{},created_max_fields:{},consumed_max_fields:{},challenged_max_fields:{}",
+            "template_shapes=writes:{},creations:{},encoder_inputs:{},aliases:{},objects:{},created_objects:{},consumed_objects:{},challenged_objects:{},eligible:{},literal:{},candidates:{},static_key_calls:{},direct_static_key_calls:{},computed_static_key_calls:{},computed_zero_arg_calls:{},string_slot_calls:{},recognized_helpers:{},direct_bound_callees:{},direct_indexed_functions:{},direct_only_call:{},direct_only_computed:{},direct_only_slot6:{},computed_slot6:{},zero_slot1:{},zero_factory_slot1:{},merged_created_objects:{},created_challenged:{},consumed_challenged:{},created_consumed:{},created_consumed_challenged:{},factory_mismatches:{},fields_over_20:{},complete_chain:{},max_fields:{},created_max_fields:{},consumed_max_fields:{},challenged_max_fields:{},encoded_starts:{},encoded_copies:{},encoded_sends:{},encoded_values_size:{},consumed_unmatched:{}",
             self.writes,
             self.creations,
             self.encoder_inputs,
@@ -174,6 +182,11 @@ impl SetterDiagnostics {
             self.created_max_fields,
             self.consumed_max_fields,
             self.challenged_max_fields,
+            self.encoded_starts,
+            self.encoded_copies,
+            self.encoded_sends,
+            self.encoded_values_size,
+            self.consumed_unmatched,
         )
     }
 }
@@ -586,6 +599,7 @@ impl<'a> SetterTemplates<'a> {
                 .copied()
             {
                 self.encoded_values.insert(target, payload);
+                self.encoded_copies += 1;
             }
             return;
         }
@@ -601,12 +615,14 @@ impl<'a> SetterTemplates<'a> {
         let source = script.binding(source.as_ref());
         if let Some(payload) = self.encoded_values.get(&source).copied() {
             self.encoded_values.insert(target, payload);
+            self.encoded_copies += 1;
             return;
         }
         if call.callee.without_parentheses().as_member_expression().is_some()
             && !matches!(Self::computed_index(call), Some(1 | 6))
         {
             self.encoded_values.insert(target, source);
+            self.encoded_starts += 1;
         }
     }
 
@@ -620,6 +636,7 @@ impl<'a> SetterTemplates<'a> {
             .copied()
         {
             self.encoder_inputs.push(payload);
+            self.encoded_sends += 1;
         }
     }
 
@@ -680,6 +697,10 @@ impl<'a> SetterTemplates<'a> {
             computed_slot6: self.computed_slot6,
             zero_slot1: self.zero_slot1,
             zero_factory_slot1: self.zero_factory_slot1,
+            encoded_starts: self.encoded_starts,
+            encoded_copies: self.encoded_copies,
+            encoded_sends: self.encoded_sends,
+            encoded_values_size: self.encoded_values.len(),
             ..Default::default()
         };
         let mut created: BTreeMap<Binding<'a>, Option<FactoryId<'a>>> = BTreeMap::new();
@@ -711,6 +732,10 @@ impl<'a> SetterTemplates<'a> {
         diagnostics.challenged_objects = grouped
             .values()
             .filter(|writes| writes.iter().any(|write| write.challenge))
+            .count();
+        diagnostics.consumed_unmatched = consumed
+            .iter()
+            .filter(|object| !grouped.contains_key(*object))
             .count();
 
         let mut templates = Vec::new();

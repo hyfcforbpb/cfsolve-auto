@@ -79,6 +79,11 @@ TEMPLATE_FIELDS = (
     "created_max_fields",
     "consumed_max_fields",
     "challenged_max_fields",
+    "encoded_starts",
+    "encoded_copies",
+    "encoded_sends",
+    "encoded_values_size",
+    "consumed_unmatched",
 )
 
 STAGE2_TEMPLATE_FIELDS = (
