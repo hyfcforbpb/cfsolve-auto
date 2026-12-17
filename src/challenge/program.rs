@@ -629,12 +629,14 @@ impl<'a> Visit<'a> for Components<'_, 'a> {
         if let Some(member) = call.callee.without_parentheses().as_member_expression()
             && ast::member_str(member) == Some("send")
             && let Some(argument) = call.arguments.first().and_then(Argument::as_expression)
-            && let Some((encoder, arguments)) = ast::direct_call(argument)
         {
-            self.encoders.insert(self.script.binding(encoder));
-            if let Some(value) = arguments.first().and_then(Argument::as_expression) {
-                self.setter.consume(self.script, value);
+            if let Some((encoder, arguments)) = ast::direct_call(argument) {
+                self.encoders.insert(self.script.binding(encoder));
+                if let Some(value) = arguments.first().and_then(Argument::as_expression) {
+                    self.setter.consume(self.script, value);
+                }
             }
+            self.setter.consume_encoded(self.script, argument);
         }
         walk::walk_call_expression(self, call);
     }

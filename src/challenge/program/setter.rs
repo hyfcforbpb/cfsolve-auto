@@ -73,6 +73,7 @@ pub(super) struct SetterTemplates<'a> {
     writes: Vec<Write<'a>>,
     creations: Vec<(Binding<'a>, FactoryId<'a>)>,
     encoder_inputs: Vec<Binding<'a>>,
+    encoded_values: HashMap<Binding<'a>, Binding<'a>>,
     parameter_aliases: Vec<ParameterAlias<'a>>,
     static_key_calls: usize,
     direct_static_key_calls: usize,
@@ -547,6 +548,11 @@ impl<'a> SetterTemplates<'a> {
             self.creations
                 .push((Binding::Symbol(object.symbol_id()), factory));
         }
+        self.record_encoded(
+            script,
+            Binding::Symbol(object.symbol_id()),
+            init,
+        );
     }
 
     pub(super) fn record_assignment(
@@ -558,8 +564,62 @@ impl<'a> SetterTemplates<'a> {
         let AssignmentTarget::AssignmentTargetIdentifier(object) = &assignment.left else {
             return;
         };
+        let target = script.binding(object.as_ref());
         if let Some(factory) = Self::creation_factory(script, functions, &assignment.right) {
-            self.creations.push((script.binding(object.as_ref()), factory));
+            self.creations.push((target, factory));
+        }
+        self.record_encoded(script, target, &assignment.right);
+    }
+
+    /// Tracks the payload whose encoded result reaches a local send. Member encoder calls start
+    /// the chain; identifier copies and wrappers propagate it without changing the payload identity.
+    fn record_encoded(
+        &mut self,
+        script: Script<'a>,
+        target: Binding<'a>,
+        value: &Expression<'a>,
+    ) {
+        if let Expression::Identifier(source) = value.without_parentheses() {
+            if let Some(payload) = self
+                .encoded_values
+                .get(&script.binding(source.as_ref()))
+                .copied()
+            {
+                self.encoded_values.insert(target, payload);
+            }
+            return;
+        }
+        let Expression::CallExpression(call) = value.without_parentheses() else {
+            return;
+        };
+        let Some(first) = call.arguments.first().and_then(Argument::as_expression) else {
+            return;
+        };
+        let Expression::Identifier(source) = first.without_parentheses() else {
+            return;
+        };
+        let source = script.binding(source.as_ref());
+        if let Some(payload) = self.encoded_values.get(&source).copied() {
+            self.encoded_values.insert(target, payload);
+            return;
+        }
+        if call.callee.without_parentheses().as_member_expression().is_some()
+            && !matches!(Self::computed_index(call), Some(1 | 6))
+        {
+            self.encoded_values.insert(target, source);
+        }
+    }
+
+    pub(super) fn consume_encoded(&mut self, script: Script<'a>, value: &Expression<'a>) {
+        let Expression::Identifier(encoded) = value.without_parentheses() else {
+            return;
+        };
+        if let Some(payload) = self
+            .encoded_values
+            .get(&script.binding(encoded.as_ref()))
+            .copied()
+        {
+            self.encoder_inputs.push(payload);
         }
     }
 
