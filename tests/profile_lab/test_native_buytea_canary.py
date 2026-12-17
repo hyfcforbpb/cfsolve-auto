@@ -234,6 +234,20 @@ class TestFlowShapesParser:
         text = _shapes_text()
         assert canary.parse_install_shapes(f"install_shapes={text}: suffix") is None
 
+    @pytest.mark.parametrize(
+        ("message", "stage"),
+        [
+            ("the dispatch switch is not on a local", "dispatch_discriminant"),
+            ("a dispatch case is not a number", "dispatch_case_label"),
+            ("dispatch case 4 calls no handler", "dispatch_case"),
+            ("no handler function arbitrary", "dispatch_handler"),
+            ("the dispatch loop has no switch", "dispatch_loop"),
+        ],
+    )
+    def test_dispatch_substages(self, message: str, stage: str) -> None:
+        canary = _import_canary()
+        assert canary.error_stage(ValueError(message)) == stage
+
 
 class TestSanitization:
     def test_error_category_never_contains_raw_text(self) -> None:
