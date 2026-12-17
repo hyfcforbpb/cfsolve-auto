@@ -26,6 +26,8 @@ pub(crate) struct Invocation<'session, 'ast> {
     /// The dispatch key the opcode byte leaves.
     pub key: u8,
     pub handler: &'ast Function<'ast>,
+    /// The machine followed by the constants the dispatch case passes.
+    pub handler_arguments: &'session [Value<'ast>],
     /// The instance fields the constructor derives from the program.
     pub fields: &'session HashMap<String, Value<'ast>>,
     /// Strings decrypted from the program so far.
@@ -111,7 +113,7 @@ pub(crate) fn explore<'ast>(invocation: &Invocation<'_, 'ast>) -> Option<Ways<'a
                     let outcome = run.call_handler(
                         plan,
                         Value::Undefined,
-                        vec![Value::Machine],
+                        invocation.handler_arguments.to_vec(),
                         &mut |run, statement, locals| {
                             if run.branches.decided == 0 {
                                 undecided = Some(statement);
@@ -143,7 +145,11 @@ pub(crate) fn explore<'ast>(invocation: &Invocation<'_, 'ast>) -> Option<Ways<'a
                         function: handler,
                         scope: None,
                     };
-                    let outcome = run.invoke(&handler, Value::Undefined, vec![Value::Machine]);
+                    let outcome = run.invoke(
+                        &handler,
+                        Value::Undefined,
+                        invocation.handler_arguments.to_vec(),
+                    );
                     (run, outcome, Vec::new())
                 }
             };
@@ -191,6 +197,50 @@ pub(crate) struct Branching {
     instructions: usize,
     /// Runs the explored instructions took.
     runs: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::js::ast::ParsedScript;
+
+    #[test]
+    fn slot_and_scoped_handlers_receive_the_same_numeric_arguments() {
+        let parsed = ParsedScript::parse(
+            "t",
+            "function handler(machine, a, b) { machine.answer = a * 10 + b; }",
+        )
+        .unwrap();
+        let session = Session::empty(parsed.script());
+        let program = [];
+        let fields = HashMap::default();
+        let decrypted = Decrypted::default();
+        let known = [];
+        let arguments = [Value::Machine, Value::Number(2.0), Value::Number(3.0)];
+        for disabled in [false, true] {
+            session.compiled.disabled.set(disabled);
+            let invocation = Invocation {
+                session: &session,
+                program: &program,
+                pc: 1,
+                key: 0,
+                handler: session.declared("handler"),
+                handler_arguments: &arguments,
+                fields: &fields,
+                decrypted: &decrypted,
+                known: &known,
+            };
+            let ways = explore(&invocation).expect("the handler has one feasible path");
+            assert!(ways.faults.is_empty(), "{:?}", ways.faults);
+            assert_eq!(ways.taken.len(), 1);
+            let answer = ways.taken[0].fields.get("answer").unwrap();
+            assert_eq!(
+                answer.number(),
+                Some(23.0),
+                "slot plans disabled: {disabled}"
+            );
+        }
+    }
 }
 
 /// Runs `decoder` after setting the program counter and dispatch key registers. Returns the decoded

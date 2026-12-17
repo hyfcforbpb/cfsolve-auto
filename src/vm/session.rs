@@ -67,9 +67,16 @@ pub(crate) struct Session<'ast> {
     pub fields: HashMap<String, Value<'ast>>,
     /// The constructor's statements.
     constructor: &'ast [Statement<'ast>],
-    pub handlers: HashMap<u8, &'ast Function<'ast>>,
+    pub handlers: HashMap<u8, Handler<'ast>>,
     /// Where the program runner starts a program.
     pub entry: Position,
+}
+
+/// One opcode's handler and the constants its dispatch case passes after the machine.
+#[derive(Clone)]
+pub(crate) struct Handler<'ast> {
+    pub function: &'ast Function<'ast>,
+    pub arguments: Vec<Value<'ast>>,
 }
 
 /// Instance state register indices, with zero as the per-run register mask.

@@ -150,7 +150,6 @@ impl<'definition> Machine<'definition> {
             .session
             .handlers
             .get(&opcode)
-            .copied()
             .ok_or_else(|| fail(Cause::NoHandler { opcode }))?;
         let invocation = Invocation {
             session: &self.session,
@@ -159,7 +158,8 @@ impl<'definition> Machine<'definition> {
             decrypted: &loaded.decrypted,
             pc: pc + 1,
             key: next,
-            handler,
+            handler: handler.function,
+            handler_arguments: &handler.arguments,
             known,
         };
         let ways = interpret::explore(&invocation).ok_or_else(|| {

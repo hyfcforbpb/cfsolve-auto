@@ -10,8 +10,7 @@ use oxc::ast::ast::{
     Argument as CallArgument, ArrowFunctionBody, AssignmentExpression, AssignmentTarget,
     BindingIdentifier, BindingPattern, CallExpression, Class, ClassElement, Expression,
     FormalParameters, Function, FunctionBody, IdentifierReference, MemberExpression,
-    MethodDefinitionKind, NewExpression, ReturnStatement, Statement,
-    SwitchStatement,
+    MethodDefinitionKind, NewExpression, ReturnStatement, Statement, SwitchStatement,
 };
 use oxc::ast_visit::{Visit, walk};
 use oxc::semantic::{ScopeFlags, SymbolId};
@@ -19,6 +18,8 @@ use oxc::span::GetSpan;
 use oxc::syntax::operator::AssignmentOperator;
 
 use super::output::Position;
+use super::session::Handler;
+use super::value::Value;
 use super::{HashMap, convert};
 use crate::candidates;
 use crate::js::ast::{self, Binding, Script};
@@ -494,7 +495,7 @@ pub(super) fn handlers<'a>(
     script: Script<'a>,
     functions: &HashMap<SymbolId, &'a Function<'a>>,
     dispatch: &DispatchLoop<'a>,
-) -> Result<HashMap<u8, &'a Function<'a>>> {
+) -> Result<HashMap<u8, Handler<'a>>> {
     let switch = first_switch_in(dispatch.function).context("the dispatch loop has no switch")?;
     let machine = dispatch.machine();
     let is_machine = |argument: &CallArgument<'_>| {
@@ -503,6 +504,7 @@ pub(super) fn handlers<'a>(
         })
     };
     let mut handlers = HashMap::default();
+    let mut pending = Vec::new();
     for case in &switch.cases {
         let Some(test) = &case.test else { continue };
         let Expression::NumericLiteral(opcode) = test else {
@@ -518,8 +520,18 @@ pub(super) fn handlers<'a>(
                     _ => None,
                 },
                 _ => None,
-            })
-            .with_context(|| format!("dispatch case {opcode} calls no handler"))?;
+            });
+        let Some(call) = call else {
+            ensure!(
+                !case
+                    .consequent
+                    .iter()
+                    .any(|statement| { matches!(statement, Statement::BreakStatement(_)) }),
+                "dispatch case {opcode} calls no handler"
+            );
+            pending.push(opcode);
+            continue;
+        };
         let Expression::Identifier(name) = &call.callee else {
             bail!("dispatch case {opcode} calls no named handler");
         };
@@ -528,13 +540,30 @@ pub(super) fn handlers<'a>(
             .and_then(|symbol| functions.get(&symbol))
             .with_context(|| format!("no handler function {}", name.name))?;
         ensure!(
-            matches!(&call.arguments[..], [argument] if is_machine(argument)),
-            "dispatch case {opcode} does not pass {} only the machine",
+            call.arguments.first().is_some_and(is_machine),
+            "dispatch case {opcode} does not pass the machine to {}",
             name.name
         );
-        let previous = handlers.insert(opcode, *function);
-        ensure!(previous.is_none(), "opcode {opcode} has two dispatch cases");
+        let mut arguments = vec![Value::Machine];
+        for argument in &call.arguments[1..] {
+            let Expression::NumericLiteral(number) = ast::argument_expression(argument) else {
+                bail!(
+                    "dispatch case {opcode} passes a non-numeric constant to {}",
+                    name.name
+                );
+            };
+            arguments.push(Value::Number(number.value));
+        }
+        let handler = Handler {
+            function: *function,
+            arguments,
+        };
+        for opcode in pending.drain(..).chain([opcode]) {
+            let previous = handlers.insert(opcode, handler.clone());
+            ensure!(previous.is_none(), "opcode {opcode} has two dispatch cases");
+        }
     }
+    ensure!(pending.is_empty(), "dispatch cases call no handler");
     Ok(handlers)
 }
 
@@ -601,17 +630,14 @@ impl<'ast> Runner<'ast> {
             if !body.directives.is_empty() {
                 return None;
             }
-            let [Statement::ReturnStatement(returned)] =
-                after_bare_declarations(&body.statements)
+            let [Statement::ReturnStatement(returned)] = after_bare_declarations(&body.statements)
             else {
                 return None;
             };
             returned.argument.as_ref()
         }
         let returned = match &assignment.right {
-            Expression::FunctionExpression(function) => {
-                returned(function.body.as_deref()?)?
-            }
+            Expression::FunctionExpression(function) => returned(function.body.as_deref()?)?,
             Expression::ArrowFunctionExpression(function) => match &function.body {
                 ArrowFunctionBody::FunctionBody(body) => returned(body)?,
                 body => body.as_expression()?,
@@ -662,7 +688,9 @@ impl<'ast> Runner<'ast> {
         // to unwrap further, or a direct runner expression (function/arrow with
         // `run(new Class(...), pc, key, [])`).
         for returned in returns.iter().rev() {
-            let expression = returned.argument.as_ref()?;
+            let Some(expression) = returned.argument.as_ref() else {
+                continue;
+            };
             // If the return value is itself a runner (function or arrow containing
             // `run(new Class(...), pc, key, [])`), extract directly.
             if let Some(runner) = Self::factory_direct(expression, name) {
@@ -685,17 +713,14 @@ impl<'ast> Runner<'ast> {
             if !body.directives.is_empty() {
                 return None;
             }
-            let [Statement::ReturnStatement(returned)] =
-                after_bare_declarations(&body.statements)
+            let [Statement::ReturnStatement(returned)] = after_bare_declarations(&body.statements)
             else {
                 return None;
             };
             returned.argument.as_ref()
         }
         let returned = match expression.without_parentheses() {
-            Expression::FunctionExpression(function) => {
-                returned(function.body.as_deref()?)?
-            }
+            Expression::FunctionExpression(function) => returned(function.body.as_deref()?)?,
             Expression::ArrowFunctionExpression(function) => match &function.body {
                 ArrowFunctionBody::FunctionBody(body) => returned(body)?,
                 body => body.as_expression()?,
@@ -742,26 +767,23 @@ impl<'ast> Runner<'ast> {
     ) -> Option<Self> {
         let mut returned = inner;
         let mut helper = None;
-        for _ in 0..4 {
+        // The outer factory already accounts for one of the four permitted layers.
+        for _ in 0..3 {
             let returned_body = returned.body.as_deref()?;
             let factory_return = direct_returns(script, returned_body)
                 .iter()
                 .rev()
                 .find_map(|returned| returned.argument.as_ref());
-            match factory_return {
-                Some(expression) => {
-                    // Check if this level is itself a direct runner.
-                    if let Some(runner) = Self::factory_direct(expression, name) {
-                        return Some(runner);
-                    }
-                    if let Some(next) = factory_function(expression) {
-                        returned = next;
-                    } else {
-                        helper = ast::direct_call(expression.without_parentheses());
-                        break;
-                    }
-                }
-                None => return None,
+            let expression = factory_return?;
+            // Check if this level is itself a direct runner.
+            if let Some(runner) = Self::factory_direct(expression, name) {
+                return Some(runner);
+            }
+            if let Some(next) = factory_function(expression) {
+                returned = next;
+            } else {
+                helper = ast::direct_call(expression.without_parentheses());
+                break;
             }
         }
         let (helper, _) = helper?;
@@ -844,9 +866,7 @@ fn direct_returns<'a>(script: Script<'a>, body: &FunctionBody<'a>) -> Vec<&'a Re
         fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
 
         fn visit_return_statement(&mut self, statement: &ReturnStatement<'a>) {
-            let statement = self
-                .script
-                .lend(statement, AstKind::as_return_statement);
+            let statement = self.script.lend(statement, AstKind::as_return_statement);
             self.statements.push(statement);
         }
     }
@@ -976,8 +996,7 @@ impl RunnerShapeSummary {
             if !body.directives.is_empty() {
                 return None;
             }
-            let [Statement::ReturnStatement(returned)] =
-                after_bare_declarations(&body.statements)
+            let [Statement::ReturnStatement(returned)] = after_bare_declarations(&body.statements)
             else {
                 return None;
             };
@@ -985,9 +1004,7 @@ impl RunnerShapeSummary {
         }
         let returned = match body {
             InstalledBody::Function(body) => returned(body),
-            InstalledBody::Arrow(ArrowFunctionBody::FunctionBody(body)) => {
-                returned(body.as_ref())
-            }
+            InstalledBody::Arrow(ArrowFunctionBody::FunctionBody(body)) => returned(body.as_ref()),
             InstalledBody::Arrow(body) => body.as_expression(),
         };
         let Some((_, arguments)) = returned.and_then(ast::direct_call) else {
@@ -1078,10 +1095,13 @@ pub(crate) fn runner_shape_summary(script: Script<'_>) -> String {
 
 /// Every program runner the script installs.
 fn runners<'a>(script: Script<'a>) -> impl Iterator<Item = Runner<'a>> {
-    script.nodes.iter().filter_map(move |node| match node.kind() {
-        AstKind::AssignmentExpression(assignment) => Runner::installed_by(script, assignment),
-        _ => None,
-    })
+    script
+        .nodes
+        .iter()
+        .filter_map(move |node| match node.kind() {
+            AstKind::AssignmentExpression(assignment) => Runner::installed_by(script, assignment),
+            _ => None,
+        })
 }
 
 /// Returns the installed program runner's name if exactly one exists (see [`Runner`]).
@@ -1162,7 +1182,10 @@ mod tests {
             ("(p) => run(new M(p), 0, 238, [])", true),
             ("(p) => { return run(new M(p), 0, 238, []); }", true),
             ("(p) => { var a; return run(new M(p), 0, 238, []); }", true),
-            ("(p) => { var a = g(); return run(new M(p), 0, 238, []); }", false),
+            (
+                "(p) => { var a = g(); return run(new M(p), 0, 238, []); }",
+                false,
+            ),
             ("(p) => run(M(p), 0, 238, [])", false),
             ("(p) => run(new M(p), 0, 238)", false),
         ] {
@@ -1272,9 +1295,7 @@ mod tests {
         assert!(calls.iter().all(|call| calls_runner(call, &name)));
     }
 
-    // ── Phase A: Factory and delegated runner tests ─────────────────────────
-    // These tests are expected to FAIL against the current direct-only
-    // recognition.  They define the contract for Phase B implementation.
+    // Factory and delegated runner contracts, including negative shapes.
 
     /// Helper: builds a source where the runner is installed via an IIFE factory.
     /// The factory returns a function that calls `run(new Class(p,a,b,c), pc, key, [])`.
@@ -1576,13 +1597,46 @@ mod tests {
     }
 
     /// Helper: parses a dispatch source and calls `extract::handlers`.
-    fn extract_handlers_from(source: &str) -> Result<HashMap<u8, &Function<'_>>> {
+    fn extract_handlers_from(source: &str) -> Result<Vec<u8>> {
         let parsed = ParsedScript::parse("t", source).unwrap();
         let script = parsed.script();
         let found = find(script).unwrap();
         let functions = functions(&found.body.statements);
-        let run = run_function(script, &functions, found.run).unwrap();
-        handlers(script, &functions, &run.dispatch)
+        let dispatch = functions
+            .values()
+            .find(|function| function.id.as_ref().is_some_and(|id| id.name == "dispatch"))
+            .copied()
+            .unwrap();
+        let dispatch = DispatchLoop {
+            function: dispatch,
+            arguments: Vec::new(),
+        };
+        let mut opcodes = handlers(script, &functions, &dispatch)?
+            .into_keys()
+            .collect::<Vec<_>>();
+        opcodes.sort_unstable();
+        Ok(opcodes)
+    }
+
+    fn with_handlers_from<R>(
+        source: &str,
+        inspect: impl for<'a> FnOnce(&HashMap<u8, Handler<'a>>) -> R,
+    ) -> R {
+        let parsed = ParsedScript::parse("t", source).unwrap();
+        let script = parsed.script();
+        let found = find(script).unwrap();
+        let functions = functions(&found.body.statements);
+        let dispatch = functions
+            .values()
+            .find(|function| function.id.as_ref().is_some_and(|id| id.name == "dispatch"))
+            .copied()
+            .unwrap();
+        let dispatch = DispatchLoop {
+            function: dispatch,
+            arguments: Vec::new(),
+        };
+        let handlers = handlers(script, &functions, &dispatch).unwrap();
+        inspect(&handlers)
     }
 
     #[test]
@@ -1600,9 +1654,9 @@ mod tests {
         );
         let map = result.unwrap();
         assert_eq!(map.len(), 3);
-        assert!(map.contains_key(&0));
-        assert!(map.contains_key(&1));
-        assert!(map.contains_key(&2));
+        assert!(map.contains(&0));
+        assert!(map.contains(&1));
+        assert!(map.contains(&2));
     }
 
     #[test]
@@ -1613,15 +1667,14 @@ mod tests {
             "case 0: handlerA(m, 5, 10); break; \
              case 1: handlerB(m, 42); break;",
         );
-        let result = extract_handlers_from(&source);
-        assert!(
-            result.is_ok(),
-            "handlers with extra numeric arguments should be recognized: {source}"
-        );
-        let map = result.unwrap();
-        assert_eq!(map.len(), 2);
-        assert!(map.contains_key(&0));
-        assert!(map.contains_key(&1));
+        with_handlers_from(&source, |map| {
+            assert_eq!(map.len(), 2);
+            assert!(matches!(map[&0].arguments[0], Value::Machine));
+            assert_eq!(map[&0].arguments[1].number(), Some(5.0));
+            assert_eq!(map[&0].arguments[2].number(), Some(10.0));
+            assert!(matches!(map[&1].arguments[0], Value::Machine));
+            assert_eq!(map[&1].arguments[1].number(), Some(42.0));
+        });
     }
 
     #[test]
@@ -1643,24 +1696,17 @@ mod tests {
             "case 0: case 1: handlerA(m); break; \
              case 2: handlerB(m); break;",
         );
-        let result = extract_handlers_from(&source);
-        assert!(
-            result.is_ok(),
-            "fall-through cases should share the next handler: {source}"
-        );
-        let map = result.unwrap();
-        assert_eq!(map.len(), 3, "opcodes 0, 1, and 2 should all be present");
-        assert!(map.contains_key(&0));
-        assert!(map.contains_key(&1));
-        assert!(map.contains_key(&2));
+        with_handlers_from(&source, |map| {
+            assert_eq!(map.len(), 3, "opcodes 0, 1, and 2 should all be present");
+            assert!(std::ptr::eq(map[&0].function, map[&1].function));
+            assert!(!std::ptr::eq(map[&0].function, map[&2].function));
+        });
     }
 
     #[test]
     fn fall_through_with_extra_args() {
         // Fall-through cases where the shared handler has extra numeric args.
-        let source = dispatch_source(
-            "case 0: case 1: case 2: handlerA(m, 7, 8); break;",
-        );
+        let source = dispatch_source("case 0: case 1: case 2: handlerA(m, 7, 8); break;");
         let result = extract_handlers_from(&source);
         assert!(
             result.is_ok(),
@@ -1678,13 +1724,10 @@ mod tests {
              default: handlerB(m); break;",
         );
         let result = extract_handlers_from(&source);
-        assert!(
-            result.is_ok(),
-            "default case should be skipped: {source}"
-        );
+        assert!(result.is_ok(), "default case should be skipped: {source}");
         let map = result.unwrap();
         assert_eq!(map.len(), 1, "only opcode 0 should be present");
-        assert!(map.contains_key(&0));
+        assert!(map.contains(&0));
     }
 
     #[test]
@@ -1695,18 +1738,13 @@ mod tests {
              case 0: handlerB(m); break;",
         );
         let result = extract_handlers_from(&source);
-        assert!(
-            result.is_err(),
-            "duplicate opcode should fail: {source}"
-        );
+        assert!(result.is_err(), "duplicate opcode should fail: {source}");
     }
 
     #[test]
     fn missing_handler_call_fails() {
         // A case with no handler call should fail.
-        let source = dispatch_source(
-            "case 0: break;",
-        );
+        let source = dispatch_source("case 0: break;");
         let result = extract_handlers_from(&source);
         assert!(
             result.is_err(),
@@ -1717,9 +1755,7 @@ mod tests {
     #[test]
     fn non_numeric_case_test_fails() {
         // A case with a non-numeric test should fail.
-        let source = dispatch_source(
-            "case x: handlerA(m); break;",
-        );
+        let source = dispatch_source("case x: handlerA(m); break;");
         let result = extract_handlers_from(&source);
         assert!(
             result.is_err(),
@@ -1730,9 +1766,7 @@ mod tests {
     #[test]
     fn non_numeric_extra_argument_fails() {
         // A handler call with a non-numeric extra argument should fail.
-        let source = dispatch_source(
-            "case 0: handlerA(m, x); break;",
-        );
+        let source = dispatch_source("case 0: handlerA(m, x); break;");
         let result = extract_handlers_from(&source);
         assert!(
             result.is_err(),
@@ -1743,9 +1777,7 @@ mod tests {
     #[test]
     fn handler_not_passing_machine_fails() {
         // A handler call that doesn't pass the machine as first arg should fail.
-        let source = dispatch_source(
-            "case 0: handlerA(42); break;",
-        );
+        let source = dispatch_source("case 0: handlerA(42); break;");
         let result = extract_handlers_from(&source);
         assert!(
             result.is_err(),
