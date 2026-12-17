@@ -1048,6 +1048,30 @@ mod tests {
     }
 
     #[test]
+    fn preserves_identity_through_deep_sender_chain() {
+        let mut chain = String::new();
+        for index in 0..80 {
+            let next = if index == 79 {
+                "send_first".to_owned()
+            } else {
+                format!("forward_{}", index + 1)
+            };
+            chain.push_str(&format!(
+                "function forward_{index}(url, payload) {{ {next}(url, payload); }}"
+            ));
+        }
+        let source = setter_fixture()
+            .replace(
+                "function schedule_first(url, payload) { send_first(url, payload); }",
+                &chain,
+            )
+            .replace("schedule_first(url, p);", "forward_0(url, p);");
+        let mut templates = setter_components(&source);
+        assert_eq!(templates.len(), 1);
+        assert_eq!(templates.pop().unwrap().unwrap().len(), 24);
+    }
+
+    #[test]
     fn rejects_counter_and_dynamic_projection_objects() {
         let source = "function encode(value) { return value; } \
              const counters = factory[1](); \
