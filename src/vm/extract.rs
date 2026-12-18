@@ -1690,19 +1690,23 @@ mod tests {
     #[test]
     fn handler_switch_can_follow_decoder_switch() {
         let source = r#"
-            function run(m) { dispatch(m); }
-            function dispatch(m) {
-                switch (x) {
-                    case 0: return m;
-                    case 1: return m;
+            function f(O) {
+                class M {}
+                function run(m, pc, key, cells) { dispatch(m); }
+                function dispatch(m) {
+                    switch (x) {
+                        case 0: return m;
+                        case 1: return m;
+                    }
+                    switch (x) {
+                        case 0: handlerA(m); break;
+                        case 1: handlerB(m); break;
+                    }
                 }
-                switch (x) {
-                    case 0: handlerA(m); break;
-                    case 1: handlerB(m); break;
-                }
+                function handlerA(m) {}
+                function handlerB(m) {}
+                O.vlJM8 = function(p) { return run(new M(p), 0, 238, []); };
             }
-            function handlerA(m) {}
-            function handlerB(m) {}
         "#;
         with_handlers_from(source, |map| {
             assert_eq!(map.len(), 2, "the second switch contains the opcode handlers");
