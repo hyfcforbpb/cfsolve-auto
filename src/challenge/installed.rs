@@ -419,7 +419,7 @@ impl InstallationDiagnostics {
                         if diag.unfollowed_kind == 0 {
                             diag.unfollowed_pc = pc;
                             diag.unfollowed_key = key;
-                            diag.unfollowed_kind = unfollowed_kind(reason);
+                            diag.unfollowed_kind = unfollowed_kind(&reason);
                         }
                         diag.depth_limited += usize::from(reason == "maximum script call depth");
                     }
