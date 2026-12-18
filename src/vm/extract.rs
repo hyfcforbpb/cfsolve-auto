@@ -432,13 +432,14 @@ impl<'a> Visit<'a> for DispatchCall<'_, 'a> {
         } else {
             None
         };
-        let switched = target.and_then(first_switch_in);
+        let switched = target
+            .filter(|function| first_switch_in(function).is_some())
+            .or_else(|| target.and_then(|wrapper| forwarded_dispatch(script, functions, wrapper)));
         self.shapes.plain_targets +=
             usize::from(machine_arg && target.is_some() && switched.is_none());
         if self.found.is_none()
             && machine_arg
-            && let Some(function) = target
-            && switched.is_some()
+            && let Some(function) = switched
         {
             self.found = Some((function, self.script.lend(call, AstKind::as_call_expression)));
         }
@@ -454,6 +455,41 @@ impl<'a> Visit<'a> for DispatchCall<'_, 'a> {
         self.shapes.nested_functions += 1;
         walk::walk_arrow_function_expression(self, arrow);
     }
+}
+
+/// Resolves a wrapper whose only effective statement returns the dispatch function with every
+/// parameter forwarded in its original position. No other wrapper is transparent to extraction.
+fn forwarded_dispatch<'a>(
+    script: Script<'a>,
+    functions: &HashMap<SymbolId, &'a Function<'a>>,
+    wrapper: &Function<'a>,
+) -> Option<&'a Function<'a>> {
+    if wrapper.params.rest.is_some() {
+        return None;
+    }
+    let body = wrapper.body.as_deref()?;
+    let [Statement::ReturnStatement(returned)] = after_bare_declarations(&body.statements) else {
+        return None;
+    };
+    let Expression::CallExpression(call) = returned.argument.as_ref()?.without_parentheses() else {
+        return None;
+    };
+    let callee = ast::direct_callee(call)?;
+    let target = functions.get(&script.symbol(callee)?)?;
+    if first_switch_in(target).is_none() || call.arguments.len() != wrapper.params.items.len() {
+        return None;
+    }
+    let exact = call.arguments.iter().enumerate().all(|(index, argument)| {
+        if matches!(argument, CallArgument::SpreadElement(_)) {
+            return false;
+        }
+        let Expression::Identifier(name) = ast::argument_expression(argument) else {
+            return false;
+        };
+        parameter(&wrapper.params, index)
+            .is_some_and(|parameter| script.symbol(name) == Some(parameter.symbol_id()))
+    });
+    exact.then_some(*target)
 }
 
 impl<'a> Locals<'a> {
