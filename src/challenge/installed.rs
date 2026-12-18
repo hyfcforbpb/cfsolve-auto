@@ -678,6 +678,9 @@ mod tests {
             ("member of a primitive", 19),
             ("object key x", 20),
             ("cell member x", 21),
+            ("string member x", 22),
+            ("cells member x", 23),
+            ("setting a member x", 24),
             ("array other", 6),
             ("unrelated", 9),
         ] {
