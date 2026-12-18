@@ -658,6 +658,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn long_global_paths_stay_structural_instead_of_growing_flat_strings() {
+        let object = "x".repeat(1024);
+        let Value::Symbolic(term) = member(&object, "next") else {
+            panic!("an unknown long global path must stay symbolic");
+        };
+        let Term::Get(base, key) = &*term else {
+            panic!("a long global path must not be flattened into a larger string");
+        };
+        assert!(matches!(&**base, Term::Global(path) if path == &object));
+        assert!(matches!(&**key, Term::Const(Constant::String(name)) if name == "next"));
+    }
+
     /// Surrogate halves survive until `join` or `+` puts them together. Length, indexing, and
     /// `charCodeAt` operate on code units, and a string with a lone surrogate prints as units.
     #[test]
