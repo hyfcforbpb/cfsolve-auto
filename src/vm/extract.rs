@@ -386,7 +386,7 @@ impl<'a> Visit<'a> for DispatchCall<'_, 'a> {
                 self.script
                     .refers_to(ast::argument_expression(first), self.machine)
             })
-            && let Expression::Identifier(callee) = &call.callee
+            && let Some(callee) = ast::direct_callee(call)
             && let Some(symbol) = self.script.symbol(callee)
             && let Some(&function) = self.functions.get(&symbol)
             && first_switch_in(function).is_some()
@@ -1733,6 +1733,29 @@ mod tests {
                 .collect();
             names.sort_unstable();
             assert_eq!(names, ["handlerA", "handlerB"], "decoder functions must not be selected");
+        });
+    }
+
+    #[test]
+    fn sequence_dispatch_call_is_resolved() {
+        let source = r#"
+            function f(O) {
+                class M {}
+                function run(m, pc, key, cells) { (0, dispatch)(m); }
+                function dispatch(m) {
+                    switch (x) {
+                        case 0: handlerA(m); break;
+                    }
+                }
+                function handlerA(m) {}
+                O.vlJM8 = function(p) { return run(new M(p), 0, 238, []); };
+            }
+        "#;
+        with_handlers_from(source, |map| {
+            assert_eq!(map.len(), 1);
+            assert!(map.values().all(|handler| {
+                handler.function.id.as_ref().unwrap().name == "handlerA"
+            }));
         });
     }
 

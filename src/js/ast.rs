@@ -11,7 +11,7 @@ use anyhow::{Result, ensure};
 use oxc::allocator::Allocator;
 use oxc::ast::AstKind;
 use oxc::ast::ast::{
-    AccessorProperty, Argument, AssignmentTarget, BindingPattern, BindingProperty, Directive,
+    AccessorProperty, Argument, AssignmentTarget, BindingPattern, BindingProperty, CallExpression, Directive,
     Expression, Function, IdentifierReference, MemberExpression, MethodDefinition,
     ObjectExpression, ObjectProperty, ObjectPropertyKind, Program, PropertyDefinition, PropertyKey,
     PropertyKind,
@@ -472,8 +472,23 @@ pub(crate) fn direct_call<'b, 'a>(
     expression: &'b Expression<'a>,
 ) -> Option<(&'b IdentifierReference<'a>, &'b [Argument<'a>])> {
     match expression {
-        Expression::CallExpression(call) if let Expression::Identifier(callee) = &call.callee => {
-            Some((callee, &call.arguments))
+        Expression::CallExpression(call) => direct_callee(call).map(|callee| (callee, &call.arguments)),
+        _ => None,
+    }
+}
+
+/// Matches the identifier callee of a direct call, including parentheses and a comma sequence.
+#[must_use]
+pub(crate) fn direct_callee<'b, 'a>(
+    call: &'b CallExpression<'a>,
+) -> Option<&'b IdentifierReference<'a>> {
+    match call.callee.without_parentheses() {
+        Expression::Identifier(callee) => Some(callee),
+        Expression::SequenceExpression(sequence) => {
+            match sequence.expressions.last()?.without_parentheses() {
+                Expression::Identifier(callee) => Some(callee),
+                _ => None,
+            }
         }
         _ => None,
     }
