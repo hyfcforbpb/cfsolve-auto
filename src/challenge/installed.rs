@@ -636,7 +636,29 @@ mod tests {
         assert_eq!(diag.entry_opcode, 3);
         assert_eq!(diag.unfollowed_pc, 11);
         assert_eq!(diag.unfollowed_key, 8);
-        assert_eq!(diag.unfollowed_kind, 6);
+        assert_eq!(diag.unfollowed_kind, 11);
+    }
+
+    #[test]
+    fn unfollowed_reason_classes_cover_member_primitives() {
+        for (reason, kind) in [
+            ("array member 0", 10),
+            ("array method private", 11),
+            ("global member x", 12),
+            ("machine member x", 13),
+            ("function member x", 14),
+            ("register file member x", 15),
+            ("program member x", 16),
+            ("map member x", 17),
+            ("set member x", 18),
+            ("member of a primitive", 19),
+            ("object key x", 20),
+            ("cell member x", 21),
+            ("array other", 6),
+            ("unrelated", 9),
+        ] {
+            assert_eq!(unfollowed_kind(reason), kind, "{reason}");
+        }
     }
 
     #[test]
