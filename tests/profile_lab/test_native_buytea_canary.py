@@ -245,7 +245,7 @@ class TestFlowShapesParser:
             ("dispatch case 4 calls no named handler", "dispatch_callee"),
             ("dispatch case 4 does not pass the machine to f", "dispatch_machine_argument"),
             ("dispatch case 4 passes a non-numeric constant to f", "dispatch_extra_argument"),
-            ("dispatch cases call no handler", "dispatch_handler_call"),
+            ("dispatch cases call no handler", "dispatch_trailing_case"),
             ("opcode 4 has two dispatch cases", "dispatch_duplicate_opcode"),
             ("a dispatch case is not an opcode", "dispatch_opcode"),
         ],
