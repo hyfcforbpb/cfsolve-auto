@@ -390,19 +390,21 @@ struct DispatchShapes {
     direct: usize,
     member: usize,
     plain_targets: usize,
+    selector_targets: usize,
     nested_functions: usize,
 }
 
 impl DispatchShapes {
     fn summary(&self) -> String {
         format!(
-            "dispatch_shapes=calls:{},machine_args:{},field_args:{},direct:{},member:{},plain_targets:{},nested_functions:{}",
+            "dispatch_shapes=calls:{},machine_args:{},field_args:{},direct:{},member:{},plain_targets:{},selector_targets:{},nested_functions:{}",
             self.calls,
             self.machine_args,
             self.field_args,
             self.direct,
             self.member,
             self.plain_targets,
+            self.selector_targets,
             self.nested_functions,
         )
     }
@@ -439,6 +441,12 @@ impl<'a> Visit<'a> for DispatchCall<'_, 'a> {
             });
         self.shapes.plain_targets +=
             usize::from(machine_arg && target.is_some() && switched.is_none());
+        self.shapes.selector_targets += usize::from(
+            machine_arg
+                && target.is_some_and(|wrapper| {
+                    selector_dispatch(self.script, self.functions, wrapper).is_some()
+                }),
+        );
         if self.found.is_none()
             && machine_arg
             && let Some(function) = switched
@@ -464,18 +472,12 @@ impl<'a> Visit<'a> for DispatchCall<'_, 'a> {
 fn forwarded_dispatch<'a>(
     script: Script<'a>,
     functions: &HashMap<SymbolId, &'a Function<'a>>,
-    wrapper: &Function<'a>,
+    wrapper: &'a Function<'a>,
 ) -> Option<&'a Function<'a>> {
     if wrapper.params.rest.is_some() {
         return None;
     }
-    let body = wrapper.body.as_deref()?;
-    let [Statement::ReturnStatement(returned)] = after_bare_declarations(&body.statements) else {
-        return None;
-    };
-    let Expression::CallExpression(call) = returned.argument.as_ref()?.without_parentheses() else {
-        return None;
-    };
+    let call = wrapper_call(wrapper)?;
     let callee = ast::direct_callee(call)?;
     let target = functions.get(&script.symbol(callee)?)?;
     if first_switch_in(target).is_none() || call.arguments.len() != wrapper.params.items.len() {
@@ -492,6 +494,50 @@ fn forwarded_dispatch<'a>(
             .is_some_and(|parameter| script.symbol(name) == Some(parameter.symbol_id()))
     });
     exact.then_some(*target)
+}
+
+/// Counts a numeric-selector wrapper without selecting it. The target must accept the selector
+/// and all forwarded parameters, and contain the dispatch switch.
+fn selector_dispatch<'a>(
+    script: Script<'a>,
+    functions: &HashMap<SymbolId, &'a Function<'a>>,
+    wrapper: &'a Function<'a>,
+) -> Option<(&'a Function<'a>, f64)> {
+    if wrapper.params.rest.is_some() {
+        return None;
+    }
+    let call = wrapper_call(wrapper)?;
+    let callee = ast::direct_callee(call)?;
+    let target = functions.get(&script.symbol(callee)?)?;
+    if first_switch_in(target).is_none()
+        || target.params.rest.is_some()
+        || target.params.items.len() != call.arguments.len()
+        || call.arguments.len() != wrapper.params.items.len() + 1
+        || call.arguments.iter().any(|argument| matches!(argument, CallArgument::SpreadElement(_)))
+    {
+        return None;
+    }
+    let selector = ast::number(ast::argument_expression(call.arguments.first()?))?;
+    let exact = call.arguments.iter().skip(1).enumerate().all(|(index, argument)| {
+        let Expression::Identifier(name) = ast::argument_expression(argument) else {
+            return false;
+        };
+        parameter(&wrapper.params, index)
+            .is_some_and(|parameter| script.symbol(name) == Some(parameter.symbol_id()))
+    });
+    exact.then_some((*target, selector))
+}
+
+/// Returns the sole effective returned direct call in a wrapper body.
+fn wrapper_call<'a>(wrapper: &'a Function<'a>) -> Option<&'a CallExpression<'a>> {
+    let body = wrapper.body.as_deref()?;
+    let [Statement::ReturnStatement(returned)] = after_bare_declarations(&body.statements) else {
+        return None;
+    };
+    let Expression::CallExpression(call) = returned.argument.as_ref()?.without_parentheses() else {
+        return None;
+    };
+    Some(call)
 }
 
 impl<'a> Locals<'a> {
@@ -1746,7 +1792,7 @@ mod tests {
         let text = format!("{error:#}");
         assert!(
             text.contains(
-                "dispatch_shapes=calls:4,machine_args:1,field_args:1,direct:1,member:1,plain_targets:1,nested_functions:1"
+                "dispatch_shapes=calls:4,machine_args:1,field_args:1,direct:1,member:1,plain_targets:1,selector_targets:0,nested_functions:1"
             ),
             "{text}"
         );

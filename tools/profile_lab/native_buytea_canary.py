@@ -48,6 +48,7 @@ DISPATCH_SHAPE_FIELDS = (
     "direct",
     "member",
     "plain_targets",
+    "selector_targets",
     "nested_functions",
 )
 
