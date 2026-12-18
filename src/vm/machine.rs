@@ -179,3 +179,41 @@ impl<'definition> Machine<'definition> {
         Ok((opcode, ways.taken))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::js::ast::ParsedScript;
+    use oxc::ast::ast::Expression;
+
+    #[test]
+    fn definition_accepts_pr_style_arrow_array_dispatch() {
+        let parsed = ParsedScript::parse(
+            "t",
+            "function f(O) { \
+               class M {} \
+               var IY = [(m) => { m.answer = 23; }]; \
+               function run(m, pc, key, cells) { \
+                 var regs, index, program; \
+                 regs = m.R; index = m.P; \
+                 write(regs, m.C, cells); \
+                 program = read(regs, index); \
+                 dispatch(m, regs, program); \
+               } \
+               function dispatch(m, regs, program) { \
+                 for (;;) { (0, IY[program])(m); } \
+               } \
+               function read(regs, index) { return regs[index]; } \
+               function write(regs, index, value) { regs[index] = value; } \
+               O.vlJM8 = function(p) { return run(new M(p), 0, 238, []); }; \
+             }",
+        )
+        .unwrap();
+        let definition = Definition::from_script(parsed.script())
+            .expect("pR-style detached array dispatch must produce a definition");
+        assert!(matches!(
+            definition.dispatch.decoder.opcode,
+            Expression::Identifier(name) if name.name == "program"
+        ));
+    }
+}

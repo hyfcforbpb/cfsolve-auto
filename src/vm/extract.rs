@@ -7,20 +7,21 @@ use std::ptr;
 use anyhow::{Context, Result, bail, ensure};
 use oxc::ast::AstKind;
 use oxc::ast::ast::{
-    Argument as CallArgument, ArrayExpression, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentTarget,
+    Argument as CallArgument, ArrayExpression, ArrayExpressionElement, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentTarget,
     BindingIdentifier, BindingPattern, CallExpression, Class, ClassElement, Expression,
     FormalParameters, Function, FunctionBody, IdentifierReference, MemberExpression,
     DoWhileStatement, ForStatement, IfStatement, MethodDefinitionKind, NewExpression,
-    ReturnStatement, Statement, SwitchStatement, WhileStatement,
+    ReturnStatement, Statement, SwitchStatement, UnaryExpression, UpdateExpression, WhileStatement,
 };
 use oxc::ast_visit::{Visit, walk};
 use oxc::semantic::{ScopeFlags, SymbolId};
 use oxc::span::GetSpan;
 use oxc::syntax::operator::AssignmentOperator;
 use oxc::syntax::operator::BinaryOperator;
+use oxc::syntax::operator::UnaryOperator;
 
 use super::output::Position;
-use super::session::Handler;
+use super::session::{Handler, HandlerFunction};
 use super::value::Value;
 use super::{HashMap, convert};
 use crate::candidates;
@@ -223,7 +224,7 @@ pub(crate) enum Argument {
 
 impl DispatchLoop<'_> {
     /// The parameter receiving the machine.
-    fn machine(&self) -> Option<SymbolId> {
+    pub(crate) fn machine(&self) -> Option<SymbolId> {
         let position = self
             .arguments
             .iter()
@@ -566,6 +567,15 @@ impl<'a> Visit<'a> for DispatchCall<'_, 'a> {
             .filter(|function| first_switch_in(function).is_some())
             .or_else(|| {
                 target.and_then(|wrapper| forwarded_dispatch(self.script, self.functions, wrapper))
+            })
+            .or_else(|| {
+                target.and_then(|function| {
+                    let machine = parameter(&function.params, 0)?.symbol_id();
+                    array_dispatch_call(self.script, function, machine)
+                        .ok()
+                        .flatten()
+                        .map(|_| function)
+                })
             });
         self.shapes.plain_targets +=
             usize::from(machine_arg && target.is_some() && switched.is_none());
@@ -620,7 +630,15 @@ fn forwarded_dispatch<'a>(
     let call = wrapper_call(wrapper)?;
     let callee = ast::direct_callee(call)?;
     let target = functions.get(&script.symbol(callee)?)?;
-    if first_switch_in(target).is_none() || call.arguments.len() != wrapper.params.items.len() {
+    let array = parameter(&target.params, 0).is_some_and(|machine| {
+        array_dispatch_call(script, target, machine.symbol_id())
+            .ok()
+            .flatten()
+            .is_some()
+    });
+    if (first_switch_in(target).is_none() && !array)
+        || call.arguments.len() != wrapper.params.items.len()
+    {
         return None;
     }
     let exact = call.arguments.iter().enumerate().all(|(index, argument)| {
@@ -776,8 +794,21 @@ pub(super) fn handlers<'a>(
     functions: &HashMap<SymbolId, &'a Function<'a>>,
     dispatch: &DispatchLoop<'a>,
 ) -> Result<HashMap<u8, Handler<'a>>> {
-    let switch = handler_switch_in(dispatch.function)
-        .context("the dispatch loop has no handler switch")?;
+    // Try switch-based dispatch first.
+    if let Some(switch) = handler_switch_in(dispatch.function) {
+        return handlers_from_switch(script, functions, dispatch, switch);
+    }
+    // Fallback: array-dispatch via computed table call `(0, IY[pc])(m)`.
+    handlers_from_array(script, functions, dispatch)
+}
+
+/// Extracts handlers from a switch statement.
+fn handlers_from_switch<'a>(
+    script: Script<'a>,
+    functions: &HashMap<SymbolId, &'a Function<'a>>,
+    dispatch: &DispatchLoop<'a>,
+    switch: &'a SwitchStatement<'a>,
+) -> Result<HashMap<u8, Handler<'a>>> {
     let machine = dispatch.machine();
     let is_machine = |argument: &CallArgument<'_>| {
         argument.as_expression().is_some_and(|argument| {
@@ -836,7 +867,7 @@ pub(super) fn handlers<'a>(
             arguments.push(Value::Number(number.value));
         }
         let handler = Handler {
-            function,
+            function: HandlerFunction::Function(function),
             arguments,
         };
         for opcode in pending.drain(..).chain([opcode]) {
@@ -846,6 +877,285 @@ pub(super) fn handlers<'a>(
     }
     ensure!(pending.is_empty(), "dispatch cases call no handler");
     Ok(handlers)
+}
+
+/// Extracts handlers from array-dispatch pattern: `(0, IY[pc])(m)` where `IY` is an
+/// ArrayExpression initialized outside the function containing handler identifiers and
+/// inline function expressions.
+fn handlers_from_array<'a>(
+    script: Script<'a>,
+    functions: &HashMap<SymbolId, &'a Function<'a>>,
+    dispatch: &DispatchLoop<'a>,
+) -> Result<HashMap<u8, Handler<'a>>> {
+    let machine = dispatch
+        .machine()
+        .context("the array dispatch loop takes no machine")?;
+    let table_call = array_dispatch_call(script, dispatch.function, machine)?
+        .context("the dispatch loop has no array-dispatch call")?;
+    let table_array = resolve_table_array(script, table_call.table)?;
+    let mut handlers = HashMap::default();
+
+    for (index, element) in table_array.elements.iter().enumerate() {
+        let opcode = convert::byte(index as f64)
+            .with_context(|| format!("array index {index} is not a valid opcode"))?;
+        let expression = match element {
+            ArrayExpressionElement::Elision(_) | ArrayExpressionElement::SpreadElement(_) => {
+                unreachable!("resolve_table_array rejects holes and spreads")
+            }
+            element => element.as_expression(),
+        };
+        let function = match expression {
+            Expression::Identifier(name) => {
+                let function = script
+                    .symbol(name)
+                    .and_then(|symbol| functions.get(&symbol))
+                    .with_context(|| {
+                        format!("no handler function {} at index {index}", name.name)
+                    })?;
+                HandlerFunction::Function(function)
+            }
+            Expression::FunctionExpression(function) => HandlerFunction::Function(function),
+            Expression::ArrowFunctionExpression(arrow) => HandlerFunction::Arrow(arrow),
+            _ => bail!("invalid table entry at index {index}: not a function"),
+        };
+        let handler = Handler {
+            function,
+            arguments: vec![Value::Machine],
+        };
+        handlers.insert(opcode, handler);
+    }
+
+    Ok(handlers)
+}
+
+/// The sole detached array-dispatch call in a dispatch function.
+#[derive(Clone, Copy)]
+pub(crate) struct ArrayDispatchCall<'a> {
+    /// The call expression `(0, IY[pc])(m)`.
+    pub call: &'a CallExpression<'a>,
+    /// The local table identifier `IY`.
+    pub table: &'a IdentifierReference<'a>,
+    /// The local opcode index expression `pc`.
+    pub index: &'a Expression<'a>,
+}
+
+/// Finds the sole exact `(0, IY[pc])(machine)` call in `function`. Every sequence prefix element
+/// must be numeric, the table and index must resolve to local symbols, and the machine must be the
+/// only argument. Nested functions are skipped; multiple dispatch sites are ambiguous.
+pub(crate) fn array_dispatch_call<'a>(
+    script: Script<'a>,
+    function: &'a Function<'a>,
+    machine: SymbolId,
+) -> Result<Option<ArrayDispatchCall<'a>>> {
+    struct Finder<'a> {
+        script: Script<'a>,
+        machine: SymbolId,
+        found: Option<ArrayDispatchCall<'a>>,
+        ambiguous: bool,
+    }
+
+    impl<'a> Visit<'a> for Finder<'a> {
+        fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+            let call = self.script.lend(call, AstKind::as_call_expression);
+            if let Some(candidate) = detached_array_call(self.script, call, self.machine) {
+                if self.found.replace(candidate).is_some() {
+                    self.ambiguous = true;
+                }
+            }
+            walk::walk_call_expression(self, call);
+        }
+
+        fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
+
+        fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+    }
+
+    let body = function
+        .body
+        .as_deref()
+        .context("the dispatch loop function has no body")?;
+    let mut finder = Finder {
+        script,
+        machine,
+        found: None,
+        ambiguous: false,
+    };
+    finder.visit_function_body(body);
+    ensure!(!finder.ambiguous, "the dispatch loop has multiple array-dispatch calls");
+    Ok(finder.found)
+}
+
+/// Matches the exact detached callee and machine-only argument list.
+fn detached_array_call<'a>(
+    script: Script<'a>,
+    call: &'a CallExpression<'a>,
+    machine: SymbolId,
+) -> Option<ArrayDispatchCall<'a>> {
+    let [argument] = &call.arguments[..] else {
+        return None;
+    };
+    if matches!(argument, CallArgument::SpreadElement(_))
+        || !script.refers_to(ast::argument_expression(argument), machine)
+    {
+        return None;
+    }
+    let Expression::SequenceExpression(sequence) = call.callee.without_parentheses() else {
+        // A direct `IY[pc](m)` call supplies `IY` as `this`, unlike the detached form.
+        return None;
+    };
+    let (last, prefix) = sequence.expressions.split_last()?;
+    if prefix.is_empty() || !prefix.iter().all(|expression| ast::number(expression).is_some()) {
+        return None;
+    }
+    let member = last.without_parentheses().as_member_expression()?;
+    let MemberExpression::ComputedMemberExpression(computed) = member else {
+        return None;
+    };
+    let Expression::Identifier(table) = computed.object() else {
+        return None;
+    };
+    let Expression::Identifier(index) = &computed.expression else {
+        return None;
+    };
+    if script.symbol(table).is_none() || script.symbol(index).is_none() {
+        return None;
+    }
+    Some(ArrayDispatchCall {
+        call,
+        table,
+        index: &computed.expression,
+    })
+}
+
+/// Resolves a table identifier to its immutable array-literal initializer.
+pub(crate) fn resolve_table_array<'a>(
+    script: Script<'a>,
+    table_name: &IdentifierReference<'a>,
+) -> Result<&'a ArrayExpression<'a>> {
+    let symbol = script
+        .symbol(table_name)
+        .with_context(|| format!("table {} is not a local variable", table_name.name))?;
+    ensure!(
+        !script
+            .scoping
+            .get_resolved_references(symbol)
+            .any(|reference| reference.is_write()),
+        "table {} is reassigned",
+        table_name.name
+    );
+    ensure!(
+        !table_mutated(script, symbol),
+        "table {} is mutated",
+        table_name.name
+    );
+
+    let declaration = script.scoping.symbol_declaration(symbol);
+    let AstKind::VariableDeclarator(declarator) = script.nodes.kind(declaration) else {
+        bail!("table {} is not declared as a variable", table_name.name);
+    };
+
+    let Some(init) = &declarator.init else {
+        bail!("table {} has no initializer", table_name.name);
+    };
+
+    let Expression::ArrayExpression(array) = init else {
+        bail!("table {} is not initialized with an array literal", table_name.name);
+    };
+    for (index, element) in array.elements.iter().enumerate() {
+        match element {
+            ArrayExpressionElement::Elision(_) => {
+                bail!("array table has elision at index {index}")
+            }
+            ArrayExpressionElement::SpreadElement(_) => {
+                bail!("array table has spread element at index {index}")
+            }
+            _ => {}
+        }
+    }
+    Ok(array)
+}
+
+/// Finds writes to table elements and calls to array methods that mutate the table in place.
+fn table_mutated(script: Script<'_>, table: SymbolId) -> bool {
+    struct Mutations<'a> {
+        script: Script<'a>,
+        table: SymbolId,
+        found: bool,
+    }
+
+    impl Mutations<'_> {
+        fn member(&self, member: &MemberExpression<'_>) -> bool {
+            self.script.refers_to(member.object(), self.table)
+        }
+    }
+
+    impl<'a> Visit<'a> for Mutations<'a> {
+        fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
+            if assignment
+                .left
+                .as_member_expression()
+                .is_some_and(|member| self.member(member))
+            {
+                self.found = true;
+            }
+            walk::walk_assignment_expression(self, assignment);
+        }
+
+        fn visit_update_expression(&mut self, update: &UpdateExpression<'a>) {
+            if update
+                .argument
+                .as_member_expression()
+                .is_some_and(|member| self.member(member))
+            {
+                self.found = true;
+            }
+            walk::walk_update_expression(self, update);
+        }
+
+        fn visit_unary_expression(&mut self, unary: &UnaryExpression<'a>) {
+            if unary.operator == UnaryOperator::Delete
+                && unary
+                    .argument
+                    .as_member_expression()
+                    .is_some_and(|member| self.member(member))
+            {
+                self.found = true;
+            }
+            walk::walk_unary_expression(self, unary);
+        }
+
+        fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+            const MUTATING: [&str; 7] = [
+                "push",
+                "pop",
+                "splice",
+                "sort",
+                "reverse",
+                "fill",
+                "copyWithin",
+            ];
+            if call
+                .callee
+                .without_parentheses()
+                .as_member_expression()
+                .is_some_and(|member| {
+                    self.member(member)
+                        && ast::member_str(member).is_some_and(|name| MUTATING.contains(&name))
+                })
+            {
+                self.found = true;
+            }
+            walk::walk_call_expression(self, call);
+        }
+    }
+
+    let mut mutations = Mutations {
+        script,
+        table,
+        found: false,
+    };
+    mutations.visit_program(script.program);
+    mutations.found
 }
 
 /// Finds the first dispatch switch in the body of `function`.
@@ -2162,7 +2472,12 @@ mod tests {
             assert_eq!(map.len(), 2, "the second switch contains the opcode handlers");
             let mut names: Vec<&str> = map
                 .values()
-                .map(|handler| handler.function.id.as_ref().unwrap().name.as_str())
+                .map(|handler| {
+                    let HandlerFunction::Function(function) = handler.function else {
+                        panic!("switch handlers must be functions");
+                    };
+                    function.id.as_ref().unwrap().name.as_str()
+                })
                 .collect();
             names.sort_unstable();
             assert_eq!(names, ["handlerA", "handlerB"], "decoder functions must not be selected");
@@ -2187,7 +2502,8 @@ mod tests {
         with_handlers_from(source, |map| {
             assert_eq!(map.len(), 1);
             assert!(map.values().all(|handler| {
-                handler.function.id.as_ref().unwrap().name == "handlerA"
+                matches!(handler.function, HandlerFunction::Function(function)
+                    if function.id.as_ref().unwrap().name == "handlerA")
             }));
         });
     }
@@ -2231,8 +2547,13 @@ mod tests {
         );
         with_handlers_from(&source, |map| {
             assert_eq!(map.len(), 3, "opcodes 0, 1, and 2 should all be present");
-            assert!(std::ptr::eq(map[&0].function, map[&1].function));
-            assert!(!std::ptr::eq(map[&0].function, map[&2].function));
+            let (HandlerFunction::Function(first), HandlerFunction::Function(shared), HandlerFunction::Function(other)) =
+                (map[&0].function, map[&1].function, map[&2].function)
+            else {
+                panic!("switch handlers must be functions");
+            };
+            assert!(std::ptr::eq(first, shared));
+            assert!(!std::ptr::eq(first, other));
         });
     }
 
@@ -2347,5 +2668,537 @@ mod tests {
         );
         let map = result.unwrap();
         assert_eq!(map.len(), 3);
+    }
+
+    // ── Array-dispatch extraction tests ─────────────────────────────────────
+    // These tests define the contract for array-dispatch fallback in handlers.
+    // Pattern: for (...) { ... (0, IY[pc])(m) } where IY is an ArrayExpression
+    // initialized outside the function containing handler identifiers and
+    // inline function expressions.
+
+    /// Helper: builds a script with array-dispatch and returns the parsed
+    /// pieces needed to call `extract::handlers`.
+    fn array_dispatch_source(table_init: &str, dispatch_body: &str) -> String {
+        format!(
+            "function f(O) {{ class M {{}} \
+             var IY = {table_init}; \
+             function run(m, pc, key, cells) {{ dispatch(m); }} \
+             function dispatch(m, pc) {{ {dispatch_body} }} \
+             function handlerA(m) {{}} \
+             function handlerB(m) {{}} \
+             function handlerC(m) {{}} \
+             O.vlJM8 = function(p) {{ return run(new M(p), 0, 238, []); }}; }}"
+        )
+    }
+
+    /// Helper: parses an array-dispatch source and calls `extract::handlers`.
+    fn extract_array_handlers_from(source: &str) -> Result<Vec<u8>> {
+        let parsed = ParsedScript::parse("t", source).unwrap();
+        let script = parsed.script();
+        let found = find(script).unwrap();
+        let functions = functions(&found.body.statements);
+        let dispatch = functions
+            .values()
+            .find(|function| function.id.as_ref().is_some_and(|id| id.name == "dispatch"))
+            .copied()
+            .unwrap();
+        let dispatch = DispatchLoop {
+            function: dispatch,
+            arguments: vec![Argument::Machine],
+        };
+        let mut opcodes = handlers(script, &functions, &dispatch)?
+            .into_keys()
+            .collect::<Vec<_>>();
+        opcodes.sort_unstable();
+        Ok(opcodes)
+    }
+
+    fn with_array_handlers_from<R>(
+        source: &str,
+        inspect: impl for<'a> FnOnce(&HashMap<u8, Handler<'a>>) -> R,
+    ) -> R {
+        let parsed = ParsedScript::parse("t", source).unwrap();
+        let script = parsed.script();
+        let found = find(script).unwrap();
+        let functions = functions(&found.body.statements);
+        let dispatch = functions
+            .values()
+            .find(|function| function.id.as_ref().is_some_and(|id| id.name == "dispatch"))
+            .copied()
+            .unwrap();
+        let dispatch = DispatchLoop {
+            function: dispatch,
+            arguments: vec![Argument::Machine],
+        };
+        let handlers = handlers(script, &functions, &dispatch).unwrap();
+        inspect(&handlers)
+    }
+
+    #[test]
+    fn array_dispatch_with_direct_handler_references() {
+        // Array table with direct handler identifier references.
+        let source = array_dispatch_source(
+            "[handlerA, handlerB, handlerC]",
+            "for (;;) { (0, IY[pc])(m); }",
+        );
+        let result = extract_array_handlers_from(&source);
+        assert!(
+            result.is_ok(),
+            "array dispatch with direct handler references should work: {source}"
+        );
+        let map = result.unwrap();
+        assert_eq!(map.len(), 3);
+        assert!(map.contains(&0));
+        assert!(map.contains(&1));
+        assert!(map.contains(&2));
+    }
+
+    #[test]
+    fn run_function_accepts_array_dispatch_target() {
+        let source = forwarding_dispatch_source("return dispatch(m, regs, program);")
+            .replace(
+                "switch (x) { case 0: handlerA(m); break; }",
+                "for (;;) { (0, IY[program])(m); }",
+            )
+            .replace("function wrapper", "var IY = [handlerA]; function wrapper");
+        let parsed = ParsedScript::parse("t", &source).unwrap();
+        let script = parsed.script();
+        let found = find(script).unwrap();
+        let functions = functions(&found.body.statements);
+        let run = run_function(script, &functions, found.run)
+            .expect("array dispatch must pass through DispatchCall");
+        assert_eq!(run.dispatch.function.id.as_ref().unwrap().name, "dispatch");
+        assert_eq!(
+            run.dispatch.arguments,
+            [Argument::Machine, Argument::Registers, Argument::Program]
+        );
+        let map = handlers(script, &functions, &run.dispatch).unwrap();
+        assert_eq!(map.len(), 1);
+        assert!(map.contains_key(&0));
+    }
+
+    #[test]
+    fn array_dispatch_with_inline_function_expressions() {
+        // Array table with inline function expressions.
+        let source = array_dispatch_source(
+            "[function(m) {}, function(m) {}, function(m) {}]",
+            "for (;;) { (0, IY[pc])(m); }",
+        );
+        let result = extract_array_handlers_from(&source);
+        assert!(
+            result.is_ok(),
+            "array dispatch with inline function expressions should work: {source}"
+        );
+        let map = result.unwrap();
+        assert_eq!(map.len(), 3);
+    }
+
+    #[test]
+    fn array_dispatch_with_mixed_handlers() {
+        // Array table with mixed direct references and inline functions.
+        let source = array_dispatch_source(
+            "[handlerA, function(m) {}, handlerC]",
+            "for (;;) { (0, IY[pc])(m); }",
+        );
+        let result = extract_array_handlers_from(&source);
+        assert!(
+            result.is_ok(),
+            "array dispatch with mixed handlers should work: {source}"
+        );
+        let map = result.unwrap();
+        assert_eq!(map.len(), 3);
+    }
+
+    #[test]
+    fn array_dispatch_handler_receives_machine() {
+        // Verify that the handler is called with the machine argument.
+        let source = array_dispatch_source(
+            "[handlerA, handlerB]",
+            "for (;;) { (0, IY[pc])(m); }",
+        );
+        with_array_handlers_from(&source, |map| {
+            assert_eq!(map.len(), 2);
+            assert!(matches!(map[&0].arguments[0], Value::Machine));
+            assert!(matches!(map[&1].arguments[0], Value::Machine));
+        });
+    }
+
+    #[test]
+    fn array_dispatch_rejects_dynamic_table_initializer() {
+        // Table initialized with a non-array expression should fail.
+        let source = array_dispatch_source(
+            "getTable()",
+            "for (;;) { (0, IY[pc])(m); }",
+        );
+        let result = extract_array_handlers_from(&source);
+        assert!(
+            result.is_err(),
+            "dynamic table initializer should fail: {source}"
+        );
+    }
+
+    #[test]
+    fn array_dispatch_rejects_spread_elements() {
+        // Table with spread elements should fail.
+        let source = array_dispatch_source(
+            "[...handlers]",
+            "for (;;) { (0, IY[pc])(m); }",
+        );
+        let result = extract_array_handlers_from(&source);
+        assert!(
+            result.is_err(),
+            "spread elements in table should fail: {source}"
+        );
+    }
+
+    #[test]
+    fn array_dispatch_rejects_non_identifier_table() {
+        // Non-identifier table object (e.g., member expression) should fail.
+        let source = array_dispatch_source(
+            "[handlerA]",
+            "for (;;) { (0, obj.IY[pc])(m); }",
+        );
+        let result = extract_array_handlers_from(&source);
+        assert!(
+            result.is_err(),
+            "non-identifier table object should fail: {source}"
+        );
+    }
+
+    #[test]
+    fn array_dispatch_rejects_non_local_opcode_index() {
+        // Non-local opcode index (e.g., member expression) should fail.
+        let source = array_dispatch_source(
+            "[handlerA]",
+            "for (;;) { (0, IY[m.pc])(m); }",
+        );
+        let result = extract_array_handlers_from(&source);
+        assert!(
+            result.is_err(),
+            "non-local opcode index should fail: {source}"
+        );
+    }
+
+    #[test]
+    fn array_dispatch_rejects_invalid_table_entries() {
+        // Table with non-function entries should fail.
+        let source = array_dispatch_source(
+            "[handlerA, 42, handlerC]",
+            "for (;;) { (0, IY[pc])(m); }",
+        );
+        let result = extract_array_handlers_from(&source);
+        assert!(
+            result.is_err(),
+            "invalid table entries should fail: {source}"
+        );
+    }
+
+    #[test]
+    fn array_dispatch_rejects_elision() {
+        // Table with elision (holes) should fail.
+        let source = array_dispatch_source(
+            "[handlerA, , handlerC]",
+            "for (;;) { (0, IY[pc])(m); }",
+        );
+        let result = extract_array_handlers_from(&source);
+        assert!(
+            result.is_err(),
+            "elision in table should fail: {source}"
+        );
+    }
+
+    #[test]
+    fn array_dispatch_with_sequence_expression() {
+        // The (0, IY[pc])(m) pattern uses a sequence expression.
+        let source = array_dispatch_source(
+            "[handlerA, handlerB]",
+            "for (;;) { (0, IY[pc])(m); }",
+        );
+        let result = extract_array_handlers_from(&source);
+        assert!(
+            result.is_ok(),
+            "sequence expression dispatch should work: {source}"
+        );
+    }
+
+    #[test]
+    fn array_dispatch_without_sequence_expression() {
+        // Direct IY[pc](m) supplies IY as this and is not detached dispatch.
+        let source = array_dispatch_source(
+            "[handlerA, handlerB]",
+            "for (;;) { IY[pc](m); }",
+        );
+        let result = extract_array_handlers_from(&source);
+        assert!(
+            result.is_err(),
+            "direct computed member call must be rejected: {source}"
+        );
+    }
+
+    #[test]
+    fn array_dispatch_preserves_switch_behavior() {
+        // Ensure switch-based dispatch still works when array table exists.
+        let source = dispatch_source(
+            "case 0: handlerA(m); break; \
+             case 1: handlerB(m); break;",
+        );
+        let result = extract_handlers_from(&source);
+        assert!(
+            result.is_ok(),
+            "switch dispatch should still work: {source}"
+        );
+        let map = result.unwrap();
+        assert_eq!(map.len(), 2);
+    }
+
+    #[test]
+    fn array_dispatch_in_while_loop() {
+        // Array dispatch inside a while loop.
+        let source = array_dispatch_source(
+            "[handlerA, handlerB]",
+            "while (true) { (0, IY[pc])(m); }",
+        );
+        let result = extract_array_handlers_from(&source);
+        assert!(
+            result.is_ok(),
+            "array dispatch in while loop should work: {source}"
+        );
+    }
+
+    #[test]
+    fn array_dispatch_with_nested_function_expressions() {
+        // Inline functions with bodies containing statements.
+        let source = array_dispatch_source(
+            "[function(m) { return m; }, function(m) { m.x = 1; }]",
+            "for (;;) { (0, IY[pc])(m); }",
+        );
+        let result = extract_array_handlers_from(&source);
+        assert!(
+            result.is_ok(),
+            "nested function expressions should work: {source}"
+        );
+        let map = result.unwrap();
+        assert_eq!(map.len(), 2);
+    }
+
+    #[test]
+    fn array_dispatch_rejects_undefined_table() {
+        // Reference to undefined table should fail.
+        let source = array_dispatch_source(
+            "[handlerA]",
+            "for (;;) { (0, UNDEFINED[pc])(m); }",
+        );
+        let result = extract_array_handlers_from(&source);
+        assert!(
+            result.is_err(),
+            "undefined table reference should fail: {source}"
+        );
+    }
+
+    #[test]
+    fn array_dispatch_with_arrow_functions() {
+        // Array table with arrow functions should work.
+        let source = array_dispatch_source(
+            "[(m) => m, (m) => { m.x = 1; }]",
+            "for (;;) { (0, IY[pc])(m); }",
+        );
+        with_array_handlers_from(&source, |map| {
+            assert_eq!(map.len(), 2);
+            assert!(matches!(map[&0].function, HandlerFunction::Arrow(_)));
+            assert!(matches!(map[&1].function, HandlerFunction::Arrow(_)));
+        });
+    }
+
+    #[test]
+    fn array_dispatch_empty_table() {
+        // Empty array table should result in empty handlers.
+        let source = array_dispatch_source(
+            "[]",
+            "for (;;) { (0, IY[pc])(m); }",
+        );
+        let result = extract_array_handlers_from(&source);
+        assert!(
+            result.is_ok(),
+            "empty table should work: {source}"
+        );
+        let map = result.unwrap();
+        assert_eq!(map.len(), 0);
+    }
+
+    #[test]
+    fn array_dispatch_single_handler() {
+        // Single handler in table.
+        let source = array_dispatch_source(
+            "[handlerA]",
+            "for (;;) { (0, IY[pc])(m); }",
+        );
+        let result = extract_array_handlers_from(&source);
+        assert!(
+            result.is_ok(),
+            "single handler should work: {source}"
+        );
+        let map = result.unwrap();
+        assert_eq!(map.len(), 1);
+        assert!(map.contains(&0));
+    }
+
+    #[test]
+    fn array_dispatch_large_table() {
+        // Larger table with many handlers.
+        let handlers: Vec<String> = (0..10).map(|i| format!("handler{}", i)).collect();
+        let table = format!("[{}]", handlers.join(", "));
+        let declarations: String = (0..10)
+            .map(|i| format!("function handler{}(m) {{}} ", i))
+            .collect();
+        let source = format!(
+            "function f(O) {{ class M {{}} \
+             var IY = {}; \
+             function run(m, pc, key, cells) {{ dispatch(m); }} \
+             function dispatch(m, pc) {{ for (;;) {{ (0, IY[pc])(m); }} }} \
+             {} \
+             O.vlJM8 = function(p) {{ return run(new M(p), 0, 238, []); }}; }}",
+            table, declarations
+        );
+        let result = extract_array_handlers_from(&source);
+        assert!(
+            result.is_ok(),
+            "large table should work: {source}"
+        );
+        let map = result.unwrap();
+        assert_eq!(map.len(), 10);
+    }
+
+    #[test]
+    fn array_dispatch_supports_buytea_256_entry_layout() {
+        let mut entries: Vec<String> = (0..256).map(|_| "function(m) {}".to_owned()).collect();
+        entries[149] = "(m) => { m.arrow = 149; }".to_owned();
+        entries[170] = "VG".to_owned();
+        let source = format!(
+            "function f(O) {{ class M {{}} \
+             var IY = [{}]; \
+             function run(m, pc, key, cells) {{ dispatch(m); }} \
+             function dispatch(m, pc) {{ for (;;) {{ (0, IY[pc])(m); }} }} \
+             function VG(m) {{}} \
+             O.vlJM8 = function(p) {{ return run(new M(p), 0, 238, []); }}; }}",
+            entries.join(",")
+        );
+        with_array_handlers_from(&source, |map| {
+            assert_eq!(map.len(), 256);
+            assert!(matches!(map[&149].function, HandlerFunction::Arrow(_)));
+            assert!(matches!(map[&170].function, HandlerFunction::Function(function)
+                if function.id.as_ref().is_some_and(|id| id.name == "VG")));
+        });
+    }
+
+    #[test]
+    fn array_dispatch_accepts_bv_table_and_numeric_sequence_prefixes() {
+        let source = array_dispatch_source(
+            "[handlerA, handlerB]",
+            "for (;;) { (0, 1, IY[pc])(m); }",
+        )
+        .replace("IY", "BV");
+        let result = extract_array_handlers_from(&source);
+        assert!(result.is_ok(), "BV table with numeric prefixes should work: {source}");
+        assert_eq!(result.unwrap(), vec![0, 1]);
+    }
+
+    #[test]
+    fn array_dispatch_allows_duplicate_handler_entries() {
+        let source = array_dispatch_source(
+            "[handlerA, handlerA]",
+            "for (;;) { (0, IY[pc])(m); }",
+        );
+        with_array_handlers_from(&source, |map| {
+            assert_eq!(map.len(), 2);
+            let (HandlerFunction::Function(first), HandlerFunction::Function(second)) =
+                (map[&0].function, map[&1].function)
+            else {
+                panic!("direct table entries must be functions");
+            };
+            assert!(std::ptr::eq(first, second));
+        });
+    }
+
+    #[test]
+    fn array_dispatch_rejects_reassigned_table() {
+        let source = array_dispatch_source(
+            "[handlerA]",
+            "for (;;) { (0, IY[pc])(m); }",
+        )
+        .replace("function run", "IY = [handlerB]; function run");
+        let result = extract_array_handlers_from(&source);
+        assert!(result.is_err(), "reassigned table must be rejected: {source}");
+    }
+
+    #[test]
+    fn array_dispatch_rejects_element_and_method_mutation() {
+        for mutation in ["IY[0] = handlerB", "IY.push(handlerB)"] {
+            let source = array_dispatch_source(
+                "[handlerA]",
+                "for (;;) { (0, IY[pc])(m); }",
+            )
+            .replace("function run", &format!("{mutation}; function run"));
+            let result = extract_array_handlers_from(&source);
+            assert!(result.is_err(), "table mutation must be rejected: {source}");
+        }
+    }
+
+    #[test]
+    fn array_dispatch_rejects_nonnumeric_sequence_prefix() {
+        let source = array_dispatch_source(
+            "[handlerA]",
+            "for (;;) { (0, tag, IY[pc])(m); }",
+        );
+        let result = extract_array_handlers_from(&source);
+        assert!(result.is_err(), "nonnumeric sequence prefix must be rejected: {source}");
+    }
+
+    #[test]
+    fn array_dispatch_rejects_extra_or_nonmachine_arguments() {
+        for call in ["(0, IY[pc])(m, 1)", "(0, IY[pc])(pc)", "(0, IY[pc])(...m)"] {
+            let source = array_dispatch_source("[handlerA]", &format!("for (;;) {{ {call}; }}"));
+            let result = extract_array_handlers_from(&source);
+            assert!(result.is_err(), "invalid array-dispatch arguments must fail: {source}");
+        }
+    }
+
+    #[test]
+    fn array_dispatch_rejects_global_opcode_index() {
+        let source = array_dispatch_source(
+            "[handlerA]",
+            "for (;;) { (0, IY[globalPc])(m); }",
+        );
+        let result = extract_array_handlers_from(&source);
+        assert!(result.is_err(), "global opcode index must be rejected: {source}");
+    }
+
+    #[test]
+    fn array_dispatch_skips_nested_function_sites() {
+        let nested_only = array_dispatch_source(
+            "[handlerA]",
+            "for (;;) { function nested() { (0, IY[pc])(m); } }",
+        );
+        assert!(
+            extract_array_handlers_from(&nested_only).is_err(),
+            "a nested-only dispatch site must not select the table: {nested_only}"
+        );
+        let outer = array_dispatch_source(
+            "[handlerA]",
+            "for (;;) { function nested() { (0, IY[pc])(m); } (0, IY[pc])(m); }",
+        );
+        assert!(
+            extract_array_handlers_from(&outer).is_ok(),
+            "a nested site must not make the outer dispatch ambiguous: {outer}"
+        );
+    }
+
+    #[test]
+    fn array_dispatch_rejects_ambiguous_sites() {
+        let source = array_dispatch_source(
+            "[handlerA]",
+            "for (;;) { (0, IY[pc])(m); (0, IY[pc])(m); }",
+        );
+        let result = extract_array_handlers_from(&source);
+        assert!(result.is_err(), "multiple dispatch sites must be rejected: {source}");
     }
 }

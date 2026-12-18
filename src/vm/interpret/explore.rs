@@ -2,15 +2,13 @@
 
 use std::{mem, ptr};
 
-use oxc::ast::ast::Function;
-
 use super::copies::Copies;
 use super::intrinsic;
 use super::plan::Routine;
 use super::run::{Decrypted, Run, Snapshot, Stop};
 use crate::vm::dispatch::Decoded;
 use crate::vm::output::Path;
-use crate::vm::session::Session;
+use crate::vm::session::{HandlerFunction, Session};
 use crate::vm::value::{Callable, Value};
 use crate::vm::{HashMap, convert};
 
@@ -25,7 +23,7 @@ pub(crate) struct Invocation<'session, 'ast> {
     pub pc: u32,
     /// The dispatch key the opcode byte leaves.
     pub key: u8,
-    pub handler: &'ast Function<'ast>,
+    pub handler: HandlerFunction<'ast>,
     /// The machine followed by the constants the dispatch case passes.
     pub handler_arguments: &'session [Value<'ast>],
     /// The instance fields the constructor derives from the program.
@@ -59,17 +57,24 @@ pub(crate) struct Way<'ast> {
 pub(crate) fn explore<'ast>(invocation: &Invocation<'_, 'ast>) -> Option<Ways<'ast>> {
     let session = invocation.session;
     let handler = invocation.handler;
-    let address = intrinsic::address(handler);
-    // `Run::script` runs these natively or caches them, rather than through a slot plan.
-    let special = session.intrinsics.contains_key(&address)
-        || session
-            .record_decoder
-            .is_some_and(|decoder| ptr::eq(decoder, handler));
-    let plan = if special {
-        None
-    } else {
-        Routine::function(handler)
-            .and_then(|routine| session.compiled.slots(session.script, routine))
+    let (address, plan) = match handler {
+        HandlerFunction::Function(function) => {
+            let address = intrinsic::address(function);
+            // `Run::script` runs these natively or caches them, rather than through a slot plan.
+            let special = session.intrinsics.contains_key(&address)
+                || session
+                    .record_decoder
+                    .is_some_and(|decoder| ptr::eq(decoder, function));
+            let plan = if special {
+                None
+            } else {
+                Routine::function(function)
+                    .and_then(|routine| session.compiled.slots(session.script, routine))
+            };
+            (address, plan)
+        }
+        // Arrows use the scoped arrow compiler, including expression-bodied arrows.
+        HandlerFunction::Arrow(arrow) => (ptr::from_ref(arrow).addr(), None),
     };
     // A run that thaws a shared session object leaves no results; explore again with the
     // object copied.
@@ -140,10 +145,17 @@ pub(crate) fn explore<'ast>(invocation: &Invocation<'_, 'ast>) -> Option<Ways<'a
                 }
                 (None, _) => {
                     let mut run = Run::handler(invocation, decisions);
-                    let handler = Callable::Script {
-                        name: None,
-                        function: handler,
-                        scope: None,
+                    let handler = match handler {
+                        HandlerFunction::Function(function) => Callable::Script {
+                            name: None,
+                            function,
+                            scope: None,
+                        },
+                        HandlerFunction::Arrow(arrow) => Callable::Arrow {
+                            arrow,
+                            this: Value::Undefined,
+                            scope: None,
+                        },
                     };
                     let outcome = run.invoke(
                         &handler,
@@ -243,6 +255,7 @@ mod tests {
     use super::*;
     use crate::js::ast::ParsedScript;
     use crate::vm::session::Layout;
+    use oxc::ast::AstKind;
 
     #[test]
     fn slot_and_scoped_handlers_receive_the_same_numeric_arguments() {
@@ -270,7 +283,7 @@ mod tests {
                 program: &program,
                 pc: 1,
                 key: 0,
-                handler: session.declared("handler"),
+                handler: HandlerFunction::Function(session.declared("handler")),
                 handler_arguments: &arguments,
                 fields: &fields,
                 decrypted: &decrypted,
@@ -285,6 +298,58 @@ mod tests {
                 Some(23.0),
                 "slot plans disabled: {disabled}"
             );
+        }
+    }
+
+    #[test]
+    fn arrow_handlers_execute_with_block_and_expression_bodies() {
+        let parsed = ParsedScript::parse(
+            "t",
+            "var block = (machine, a, b) => { machine.answer = a * 10 + b; }; \
+             var expression = (machine, a, b) => machine.answer = a * 10 + b;",
+        )
+        .unwrap();
+        let script = parsed.script();
+        let arrows: Vec<_> = script
+            .nodes
+            .iter()
+            .filter_map(|node| match node.kind() {
+                AstKind::ArrowFunctionExpression(arrow) => Some(arrow),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(arrows.len(), 2);
+        let mut session = Session::empty(script);
+        session.layout = Layout {
+            pc: 240,
+            key: 241,
+            program: 242,
+            cells: 243,
+        };
+        let program = [];
+        let fields = HashMap::default();
+        let decrypted = Decrypted::default();
+        let known = [];
+        let arguments = [Value::Machine, Value::Number(2.0), Value::Number(3.0)];
+        for arrow in arrows {
+            for disabled in [false, true] {
+                session.compiled.disabled.set(disabled);
+                let invocation = Invocation {
+                    session: &session,
+                    program: &program,
+                    pc: 1,
+                    key: 0,
+                    handler: HandlerFunction::Arrow(arrow),
+                    handler_arguments: &arguments,
+                    fields: &fields,
+                    decrypted: &decrypted,
+                    known: &known,
+                };
+                let ways = explore(&invocation).expect("the arrow handler has one feasible path");
+                assert!(ways.faults.is_empty(), "{:?}", ways.faults);
+                assert_eq!(ways.taken.len(), 1);
+                assert_eq!(ways.taken[0].fields.get("answer").unwrap().number(), Some(23.0));
+            }
         }
     }
 }

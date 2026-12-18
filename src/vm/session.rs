@@ -12,8 +12,8 @@ use std::rc::Rc;
 use anyhow::{Context, Result, bail, ensure};
 use oxc::ast::AstKind;
 use oxc::ast::ast::{
-    AssignmentExpression, AssignmentTarget, BindingPattern, Expression, Function, MemberExpression,
-    ObjectExpression, Statement,
+    ArrowFunctionExpression, AssignmentExpression, AssignmentTarget, BindingPattern, Expression,
+    Function, MemberExpression, ObjectExpression, Statement,
 };
 use oxc::semantic::SymbolId;
 use oxc::span::GetSpan;
@@ -77,8 +77,15 @@ pub(crate) struct Session<'ast> {
 /// One opcode's handler and the constants its dispatch case passes after the machine.
 #[derive(Clone)]
 pub(crate) struct Handler<'ast> {
-    pub function: &'ast Function<'ast>,
+    pub function: HandlerFunction<'ast>,
     pub arguments: Vec<Value<'ast>>,
+}
+
+/// A handler declared beside the VM class or inlined in its array-dispatch table.
+#[derive(Clone, Copy)]
+pub(crate) enum HandlerFunction<'ast> {
+    Function(&'ast Function<'ast>),
+    Arrow(&'ast ArrowFunctionExpression<'ast>),
 }
 
 /// Instance state register indices, with zero as the per-run register mask.
