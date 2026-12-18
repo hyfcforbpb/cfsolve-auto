@@ -533,7 +533,7 @@ mod tests {
         let text = InstallationDiagnostics::default().shape_text();
         assert!(
             text.contains(
-                "entry_pc:0,entry_key:0,instruction_paths:0,returning:0,next:0,unfollowed:0,throwing:0,effects:0,closures:0,calls:0,property_writes:0"
+                "entry_pc:0,entry_key:0,instruction_paths:0,returning:0,next:0,unfollowed:0,throwing:0,effects:0,closures:0,calls:0,property_writes:0,entry_opcode:0,unfollowed_pc:0,unfollowed_key:0,unfollowed_kind:0"
             ),
             "{text}"
         );
@@ -567,6 +567,10 @@ mod tests {
                     ),
                 ],
                 exit: Exit::Return,
+            }, Path {
+                conditions: vec![],
+                effects: vec![],
+                exit: Exit::Unfollowed { pc: 11, key: 8, reason: "array method private".into() },
             }],
         };
         let listing = Listing {
@@ -577,15 +581,19 @@ mod tests {
         let diag = InstallationDiagnostics::observe(&listing, &BTreeSet::new(), "target", 0);
         assert_eq!(diag.entry_pc, 10);
         assert_eq!(diag.entry_key, 7);
-        assert_eq!(diag.instruction_paths, 1);
+        assert_eq!(diag.instruction_paths, 2);
         assert_eq!(diag.returning, 1);
         assert_eq!(diag.next, 0);
-        assert_eq!(diag.unfollowed, 0);
+        assert_eq!(diag.unfollowed, 1);
         assert_eq!(diag.throwing, 0);
         assert_eq!(diag.effects, 3);
         assert_eq!(diag.closures, 1);
         assert_eq!(diag.calls, 1);
         assert_eq!(diag.property_writes, 1);
+        assert_eq!(diag.entry_opcode, 3);
+        assert_eq!(diag.unfollowed_pc, 11);
+        assert_eq!(diag.unfollowed_key, 8);
+        assert_eq!(diag.unfollowed_kind, 6);
     }
 
     #[test]
