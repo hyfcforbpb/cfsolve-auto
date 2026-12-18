@@ -61,14 +61,25 @@ def parse_log(text: str) -> list[dict[str, Any]]:
 
 def summary(scripts: list[dict[str, Any]]) -> dict[str, Any]:
     kinds = Counter(event[1] for script in scripts for event in script["events"])
-    first = next((event for script in scripts for event in script["events"]), None)
+    flattened = [event for script in scripts for event in script["events"]]
     return {
         "status": "OBSERVED",
         "scripts": len(scripts),
-        "events": sum(len(script["events"]) for script in scripts),
+        "events": len(flattened),
         "truncated": any(script["truncated"] for script in scripts),
         "kind_counts": {str(kind): kinds[kind] for kind in sorted(kinds)},
-        "first_event": first,
+        "first_event": flattened[0] if flattened else None,
+        "last_event": flattened[-1] if flattened else None,
+        "last_events": flattened[-16:],
+        "script_summaries": [
+            {
+                "events": len(script["events"]),
+                "truncated": script["truncated"],
+                "first_event": script["events"][0] if script["events"] else None,
+                "last_event": script["events"][-1] if script["events"] else None,
+            }
+            for script in scripts
+        ],
     }
 
 
