@@ -49,6 +49,11 @@ DISPATCH_SHAPE_FIELDS = (
     "member",
     "plain_targets",
     "selector_targets",
+    "embedded_switches",
+    "returning_calls",
+    "array_tables",
+    "if_branches",
+    "target_functions",
     "nested_functions",
 )
 

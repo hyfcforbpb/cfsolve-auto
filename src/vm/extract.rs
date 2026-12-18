@@ -7,10 +7,10 @@ use std::ptr;
 use anyhow::{Context, Result, bail, ensure};
 use oxc::ast::AstKind;
 use oxc::ast::ast::{
-    Argument as CallArgument, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentTarget,
+    Argument as CallArgument, ArrayExpression, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentTarget,
     BindingIdentifier, BindingPattern, CallExpression, Class, ClassElement, Expression,
     FormalParameters, Function, FunctionBody, IdentifierReference, MemberExpression,
-    MethodDefinitionKind, NewExpression, ReturnStatement, Statement, SwitchStatement,
+    IfStatement, MethodDefinitionKind, NewExpression, ReturnStatement, Statement, SwitchStatement,
 };
 use oxc::ast_visit::{Visit, walk};
 use oxc::semantic::{ScopeFlags, SymbolId};
@@ -391,13 +391,18 @@ struct DispatchShapes {
     member: usize,
     plain_targets: usize,
     selector_targets: usize,
+    embedded_switches: usize,
+    returning_calls: usize,
+    array_tables: usize,
+    if_branches: usize,
+    target_functions: usize,
     nested_functions: usize,
 }
 
 impl DispatchShapes {
     fn summary(&self) -> String {
         format!(
-            "dispatch_shapes=calls:{},machine_args:{},field_args:{},direct:{},member:{},plain_targets:{},selector_targets:{},nested_functions:{}",
+            "dispatch_shapes=calls:{},machine_args:{},field_args:{},direct:{},member:{},plain_targets:{},selector_targets:{},embedded_switches:{},returning_calls:{},array_tables:{},if_branches:{},target_functions:{},nested_functions:{}",
             self.calls,
             self.machine_args,
             self.field_args,
@@ -405,8 +410,58 @@ impl DispatchShapes {
             self.member,
             self.plain_targets,
             self.selector_targets,
+            self.embedded_switches,
+            self.returning_calls,
+            self.array_tables,
+            self.if_branches,
+            self.target_functions,
             self.nested_functions,
         )
+    }
+}
+
+#[derive(Default)]
+struct PlainTargetAnalysis {
+    switches: usize,
+    arrays: usize,
+    branches: usize,
+    functions: usize,
+}
+
+impl PlainTargetAnalysis {
+    fn analyze(function: &Function<'_>) -> Self {
+        let mut analysis = Self::default();
+        if let Some(body) = function.body.as_deref() {
+            analysis.visit_function_body(body);
+        }
+        analysis
+    }
+}
+
+impl<'a> Visit<'a> for PlainTargetAnalysis {
+    fn visit_switch_statement(&mut self, switch: &SwitchStatement<'a>) {
+        self.switches += 1;
+        walk::walk_switch_statement(self, switch);
+    }
+
+    fn visit_array_expression(&mut self, array: &ArrayExpression<'a>) {
+        self.arrays += 1;
+        walk::walk_array_expression(self, array);
+    }
+
+    fn visit_if_statement(&mut self, branch: &IfStatement<'a>) {
+        self.branches += 1;
+        walk::walk_if_statement(self, branch);
+    }
+
+    fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
+        self.functions += 1;
+        walk::walk_function(self, function, flags);
+    }
+
+    fn visit_arrow_function_expression(&mut self, arrow: &ArrowFunctionExpression<'a>) {
+        self.functions += 1;
+        walk::walk_arrow_function_expression(self, arrow);
     }
 }
 
@@ -441,6 +496,14 @@ impl<'a> Visit<'a> for DispatchCall<'_, 'a> {
             });
         self.shapes.plain_targets +=
             usize::from(machine_arg && target.is_some() && switched.is_none());
+        if machine_arg && switched.is_none() && let Some(target) = target {
+            let analysis = PlainTargetAnalysis::analyze(target);
+            self.shapes.embedded_switches += analysis.switches;
+            self.shapes.array_tables += analysis.arrays;
+            self.shapes.if_branches += analysis.branches;
+            self.shapes.target_functions += analysis.functions;
+            self.shapes.returning_calls += usize::from(wrapper_call(target).is_some());
+        }
         self.shapes.selector_targets += usize::from(
             machine_arg
                 && target.is_some_and(|wrapper| {
@@ -1792,7 +1855,7 @@ mod tests {
         let text = format!("{error:#}");
         assert!(
             text.contains(
-                "dispatch_shapes=calls:4,machine_args:1,field_args:1,direct:1,member:1,plain_targets:1,selector_targets:0,nested_functions:1"
+                "dispatch_shapes=calls:4,machine_args:1,field_args:1,direct:1,member:1,plain_targets:1,selector_targets:0,embedded_switches:0,returning_calls:0,array_tables:0,if_branches:0,target_functions:0,nested_functions:1"
             ),
             "{text}"
         );
