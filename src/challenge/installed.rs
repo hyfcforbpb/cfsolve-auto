@@ -616,7 +616,7 @@ mod tests {
         let text = InstallationDiagnostics::default().shape_text();
         assert!(
             text.contains(
-                "program_bytes:0,failures_total:0,past_end:0,undecoded:0,no_handler:0,faults:0,too_many_paths:0,depth_limited:0"
+                "program_bytes:0,failures_total:0,past_end:0,undecoded:0,no_handler:0,no_handler_opcode:0,faults:0,too_many_paths:0,depth_limited:0"
             ),
             "{text}"
         );
