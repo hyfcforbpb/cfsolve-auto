@@ -58,6 +58,10 @@ SHAPE_FIELDS = (
     "closures",
     "calls",
     "property_writes",
+    "entry_opcode",
+    "unfollowed_pc",
+    "unfollowed_key",
+    "unfollowed_kind",
 )
 
 DISPATCH_SHAPE_FIELDS = (

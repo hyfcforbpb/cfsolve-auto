@@ -195,6 +195,29 @@ fn number(frame: &Frame<Held>, term: &Term) -> Option<f64> {
     }
 }
 
+/// Stable reason classes for an unfollowed instruction; raw interpreter reasons stay private.
+fn unfollowed_kind(reason: &str) -> u8 {
+    if reason == "maximum script call depth" {
+        1
+    } else if reason.contains("member") {
+        2
+    } else if reason.contains("function") {
+        3
+    } else if reason.starts_with("program") {
+        4
+    } else if reason.contains("register") {
+        5
+    } else if reason.contains("array") {
+        6
+    } else if reason.contains("string") {
+        7
+    } else if reason.contains("call") {
+        8
+    } else {
+        9
+    }
+}
+
 /// Finds startup instructions reachable from the entry, the returned function called by the
 /// iframe, and their callees. Excludes exception handlers and callbacks that are installed
 /// without being called.
@@ -298,6 +321,10 @@ pub struct InstallationDiagnostics {
     pub closures: usize,
     pub calls: usize,
     pub property_writes: usize,
+    pub entry_opcode: u8,
+    pub unfollowed_pc: u32,
+    pub unfollowed_key: u8,
+    pub unfollowed_kind: u8,
 }
 
 impl InstallationDiagnostics {
@@ -305,7 +332,7 @@ impl InstallationDiagnostics {
     #[must_use]
     pub fn shape_text(&self) -> String {
         format!(
-            "install_shapes=instructions_total:{},initialization_instructions:{},target_paths:{},target_initialization:{},target_window_writes:{},target_direct_calls:{},target_known_string_calls:{},target_unresolved_values:{},unresolved_keys:{},program_bytes:{},failures_total:{},past_end:{},undecoded:{},no_handler:{},faults:{},too_many_paths:{},depth_limited:{},entry_pc:{},entry_key:{},instruction_paths:{},returning:{},next:{},unfollowed:{},throwing:{},effects:{},closures:{},calls:{},property_writes:{}",
+            "install_shapes=instructions_total:{},initialization_instructions:{},target_paths:{},target_initialization:{},target_window_writes:{},target_direct_calls:{},target_known_string_calls:{},target_unresolved_values:{},unresolved_keys:{},program_bytes:{},failures_total:{},past_end:{},undecoded:{},no_handler:{},faults:{},too_many_paths:{},depth_limited:{},entry_pc:{},entry_key:{},instruction_paths:{},returning:{},next:{},unfollowed:{},throwing:{},effects:{},closures:{},calls:{},property_writes:{},entry_opcode:{},unfollowed_pc:{},unfollowed_key:{},unfollowed_kind:{}",
             self.instructions_total,
             self.initialization_instructions,
             self.target_paths,
@@ -334,6 +361,10 @@ impl InstallationDiagnostics {
             self.closures,
             self.calls,
             self.property_writes,
+            self.entry_opcode,
+            self.unfollowed_pc,
+            self.unfollowed_key,
+            self.unfollowed_kind,
         )
     }
 
@@ -356,6 +387,10 @@ impl InstallationDiagnostics {
             program_bytes,
             entry_pc,
             entry_key,
+            entry_opcode: listing
+                .instructions
+                .get(&entry_pc)
+                .map_or(0, |instruction| instruction.opcode),
             ..Self::default()
         };
         for failure in &listing.failures {
@@ -379,7 +414,15 @@ impl InstallationDiagnostics {
                 match path.exit {
                     Exit::Return => diag.returning += 1,
                     Exit::Next { .. } => diag.next += 1,
-                    Exit::Unfollowed { .. } => diag.unfollowed += 1,
+                    Exit::Unfollowed { pc, key, reason } => {
+                        diag.unfollowed += 1;
+                        if diag.unfollowed_kind == 0 {
+                            diag.unfollowed_pc = pc;
+                            diag.unfollowed_key = key;
+                            diag.unfollowed_kind = unfollowed_kind(reason);
+                        }
+                        diag.depth_limited += usize::from(reason == "maximum script call depth");
+                    }
                     Exit::Throw => diag.throwing += 1,
                 }
                 diag.effects += path.effects.len();
@@ -509,7 +552,7 @@ mod tests {
         let text = diag.shape_text();
         assert_eq!(
             text,
-            "install_shapes=instructions_total:100,initialization_instructions:50,target_paths:3,target_initialization:2,target_window_writes:1,target_direct_calls:1,target_known_string_calls:0,target_unresolved_values:0,unresolved_keys:5,program_bytes:0,failures_total:0,past_end:0,undecoded:0,no_handler:0,faults:0,too_many_paths:0,depth_limited:0,entry_pc:0,entry_key:0,instruction_paths:0,returning:0,next:0,unfollowed:0,throwing:0,effects:0,closures:0,calls:0,property_writes:0"
+            "install_shapes=instructions_total:100,initialization_instructions:50,target_paths:3,target_initialization:2,target_window_writes:1,target_direct_calls:1,target_known_string_calls:0,target_unresolved_values:0,unresolved_keys:5,program_bytes:0,failures_total:0,past_end:0,undecoded:0,no_handler:0,faults:0,too_many_paths:0,depth_limited:0,entry_pc:0,entry_key:0,instruction_paths:0,returning:0,next:0,unfollowed:0,throwing:0,effects:0,closures:0,calls:0,property_writes:0,entry_opcode:0,unfollowed_pc:0,unfollowed_key:0,unfollowed_kind:0"
         );
         // No dynamic canary strings beyond the fixed field labels.
         assert!(!text.contains("myTransform"));
