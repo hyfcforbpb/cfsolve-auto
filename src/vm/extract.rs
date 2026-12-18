@@ -3262,6 +3262,21 @@ mod tests {
     }
 
     #[test]
+    fn array_dispatch_deferred_assignment_nested_in_sequence() {
+        let source = deferred_array_dispatch_source(
+            "[handlerA, handlerB]",
+            "for (;;) { (0, IY[pc])(m); }",
+        )
+        .replace(
+            "IY = [handlerA, handlerB];",
+            "var IK = (0, IY = [handlerA, handlerB], 1);",
+        );
+        let result = extract_array_handlers_from(&source);
+        assert!(result.is_ok(), "sequence-nested deferred assignment must resolve: {source}");
+        assert_eq!(result.unwrap().len(), 2);
+    }
+
+    #[test]
     fn array_dispatch_deferred_assignment_rejects_multiple_writes() {
         // Multiple deferred writes to the table must be rejected.
         let source = format!(
