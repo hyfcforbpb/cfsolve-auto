@@ -62,6 +62,10 @@ DISPATCH_SHAPE_FIELDS = (
     "array_tables",
     "if_branches",
     "target_functions",
+    "loops",
+    "numeric_comparisons",
+    "machine_calls",
+    "returns",
     "nested_functions",
 )
 

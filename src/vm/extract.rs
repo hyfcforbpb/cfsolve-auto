@@ -10,12 +10,14 @@ use oxc::ast::ast::{
     Argument as CallArgument, ArrayExpression, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentTarget,
     BindingIdentifier, BindingPattern, CallExpression, Class, ClassElement, Expression,
     FormalParameters, Function, FunctionBody, IdentifierReference, MemberExpression,
-    IfStatement, MethodDefinitionKind, NewExpression, ReturnStatement, Statement, SwitchStatement,
+    DoWhileStatement, ForStatement, IfStatement, MethodDefinitionKind, NewExpression,
+    ReturnStatement, Statement, SwitchStatement, WhileStatement,
 };
 use oxc::ast_visit::{Visit, walk};
 use oxc::semantic::{ScopeFlags, SymbolId};
 use oxc::span::GetSpan;
 use oxc::syntax::operator::AssignmentOperator;
+use oxc::syntax::operator::BinaryOperator;
 
 use super::output::Position;
 use super::session::Handler;
@@ -396,13 +398,17 @@ struct DispatchShapes {
     array_tables: usize,
     if_branches: usize,
     target_functions: usize,
+    loops: usize,
+    numeric_comparisons: usize,
+    machine_calls: usize,
+    returns: usize,
     nested_functions: usize,
 }
 
 impl DispatchShapes {
     fn summary(&self) -> String {
         format!(
-            "dispatch_shapes=calls:{},machine_args:{},field_args:{},direct:{},member:{},plain_targets:{},selector_targets:{},embedded_switches:{},returning_calls:{},array_tables:{},if_branches:{},target_functions:{},nested_functions:{}",
+            "dispatch_shapes=calls:{},machine_args:{},field_args:{},direct:{},member:{},plain_targets:{},selector_targets:{},embedded_switches:{},returning_calls:{},array_tables:{},if_branches:{},target_functions:{},loops:{},numeric_comparisons:{},machine_calls:{},returns:{},nested_functions:{}",
             self.calls,
             self.machine_args,
             self.field_args,
@@ -415,22 +421,42 @@ impl DispatchShapes {
             self.array_tables,
             self.if_branches,
             self.target_functions,
+            self.loops,
+            self.numeric_comparisons,
+            self.machine_calls,
+            self.returns,
             self.nested_functions,
         )
     }
 }
 
-#[derive(Default)]
-struct PlainTargetAnalysis {
+struct PlainTargetAnalysis<'a> {
+    script: Script<'a>,
     switches: usize,
     arrays: usize,
     branches: usize,
     functions: usize,
+    loops: usize,
+    numeric_comparisons: usize,
+    machine: Option<SymbolId>,
+    machine_calls: usize,
+    returns: usize,
 }
 
-impl PlainTargetAnalysis {
-    fn analyze(function: &Function<'_>) -> Self {
-        let mut analysis = Self::default();
+impl<'a> PlainTargetAnalysis<'a> {
+    fn analyze(script: Script<'a>, function: &Function<'a>) -> Self {
+        let mut analysis = Self {
+            script,
+            switches: 0,
+            arrays: 0,
+            branches: 0,
+            functions: 0,
+            loops: 0,
+            numeric_comparisons: 0,
+            machine: parameter(&function.params, 0).map(|parameter| parameter.symbol_id()),
+            machine_calls: 0,
+            returns: 0,
+        };
         if let Some(body) = function.body.as_deref() {
             analysis.visit_function_body(body);
         }
@@ -438,7 +464,7 @@ impl PlainTargetAnalysis {
     }
 }
 
-impl<'a> Visit<'a> for PlainTargetAnalysis {
+impl<'a> Visit<'a> for PlainTargetAnalysis<'a> {
     fn visit_switch_statement(&mut self, switch: &SwitchStatement<'a>) {
         self.switches += 1;
         walk::walk_switch_statement(self, switch);
@@ -451,7 +477,39 @@ impl<'a> Visit<'a> for PlainTargetAnalysis {
 
     fn visit_if_statement(&mut self, branch: &IfStatement<'a>) {
         self.branches += 1;
+        self.numeric_comparisons += usize::from(numeric_comparison(&branch.test));
         walk::walk_if_statement(self, branch);
+    }
+
+    fn visit_while_statement(&mut self, looping: &WhileStatement<'a>) {
+        self.loops += 1;
+        walk::walk_while_statement(self, looping);
+    }
+
+    fn visit_for_statement(&mut self, looping: &ForStatement<'a>) {
+        self.loops += 1;
+        walk::walk_for_statement(self, looping);
+    }
+
+    fn visit_do_while_statement(&mut self, looping: &DoWhileStatement<'a>) {
+        self.loops += 1;
+        walk::walk_do_while_statement(self, looping);
+    }
+
+    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        if self.machine.is_some_and(|machine| {
+            call.arguments.first().is_some_and(|argument| {
+                self.script.refers_to(ast::argument_expression(argument), machine)
+            })
+        }) {
+            self.machine_calls += 1;
+        }
+        walk::walk_call_expression(self, call);
+    }
+
+    fn visit_return_statement(&mut self, returned: &ReturnStatement<'a>) {
+        self.returns += 1;
+        walk::walk_return_statement(self, returned);
     }
 
     fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
@@ -463,6 +521,21 @@ impl<'a> Visit<'a> for PlainTargetAnalysis {
         self.functions += 1;
         walk::walk_arrow_function_expression(self, arrow);
     }
+}
+
+fn numeric_comparison(test: &Expression<'_>) -> bool {
+    let Expression::BinaryExpression(binary) = test.without_parentheses() else {
+        return false;
+    };
+    if !matches!(binary.operator, BinaryOperator::Equality | BinaryOperator::StrictEquality) {
+        return false;
+    }
+    let number = |expression: &Expression<'_>| ast::number(expression).is_some();
+    let identifier = |expression: &Expression<'_>| {
+        matches!(expression.without_parentheses(), Expression::Identifier(_))
+    };
+    (number(&binary.left) && identifier(&binary.right))
+        || (identifier(&binary.left) && number(&binary.right))
 }
 
 impl<'a> Visit<'a> for DispatchCall<'_, 'a> {
@@ -497,11 +570,15 @@ impl<'a> Visit<'a> for DispatchCall<'_, 'a> {
         self.shapes.plain_targets +=
             usize::from(machine_arg && target.is_some() && switched.is_none());
         if machine_arg && switched.is_none() && let Some(target) = target {
-            let analysis = PlainTargetAnalysis::analyze(target);
+            let analysis = PlainTargetAnalysis::analyze(self.script, target);
             self.shapes.embedded_switches += analysis.switches;
             self.shapes.array_tables += analysis.arrays;
             self.shapes.if_branches += analysis.branches;
             self.shapes.target_functions += analysis.functions;
+            self.shapes.loops += analysis.loops;
+            self.shapes.numeric_comparisons += analysis.numeric_comparisons;
+            self.shapes.machine_calls += analysis.machine_calls;
+            self.shapes.returns += analysis.returns;
             self.shapes.returning_calls += usize::from(wrapper_call(target).is_some());
         }
         self.shapes.selector_targets += usize::from(
@@ -1855,7 +1932,7 @@ mod tests {
         let text = format!("{error:#}");
         assert!(
             text.contains(
-                "dispatch_shapes=calls:4,machine_args:1,field_args:1,direct:1,member:1,plain_targets:1,selector_targets:0,embedded_switches:0,returning_calls:0,array_tables:0,if_branches:0,target_functions:0,nested_functions:1"
+                "dispatch_shapes=calls:4,machine_args:1,field_args:1,direct:1,member:1,plain_targets:1,selector_targets:0,embedded_switches:0,returning_calls:0,array_tables:0,if_branches:0,target_functions:0,loops:0,numeric_comparisons:0,machine_calls:0,returns:1,nested_functions:1"
             ),
             "{text}"
         );
