@@ -41,6 +41,16 @@ SHAPE_FIELDS = (
     "unresolved_keys",
 )
 
+DISPATCH_SHAPE_FIELDS = (
+    "calls",
+    "machine_args",
+    "field_args",
+    "direct",
+    "member",
+    "plain_targets",
+    "nested_functions",
+)
+
 # Native exception type names that are safe to expose without their messages.
 NATIVE_CATEGORIES = frozenset({
     "BlockedError",
@@ -172,6 +182,11 @@ def parse_flow_shapes(text: str | None) -> dict[str, int] | None:
     return _parse_shapes(text, "flow_shapes", FLOW_SHAPE_FIELDS, colon_delimited=True)
 
 
+def parse_dispatch_shapes(text: str | None) -> dict[str, int] | None:
+    """Extract source-free run/dispatch call counters in their required order."""
+    return _parse_shapes(text, "dispatch_shapes", DISPATCH_SHAPE_FIELDS, colon_delimited=True)
+
+
 def categorize_error(exc: BaseException) -> str:
     """Map an exception to a safe, allowlisted category string."""
     type_name = type(exc).__name__
@@ -212,6 +227,9 @@ def _failure(exc: BaseException) -> dict[str, Any]:
     flow_shapes = parse_flow_shapes(str(exc))
     if flow_shapes is not None:
         result["flow_shapes"] = flow_shapes
+    dispatch_shapes = parse_dispatch_shapes(str(exc))
+    if dispatch_shapes is not None:
+        result["dispatch_shapes"] = dispatch_shapes
     return result
 
 

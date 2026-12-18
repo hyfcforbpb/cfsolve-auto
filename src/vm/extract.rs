@@ -7,7 +7,7 @@ use std::ptr;
 use anyhow::{Context, Result, bail, ensure};
 use oxc::ast::AstKind;
 use oxc::ast::ast::{
-    Argument as CallArgument, ArrowFunctionBody, AssignmentExpression, AssignmentTarget,
+    Argument as CallArgument, ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, AssignmentTarget,
     BindingIdentifier, BindingPattern, CallExpression, Class, ClassElement, Expression,
     FormalParameters, Function, FunctionBody, IdentifierReference, MemberExpression,
     MethodDefinitionKind, NewExpression, ReturnStatement, Statement, SwitchStatement,
@@ -338,11 +338,13 @@ pub(super) fn run_function<'a>(
         functions,
         machine,
         found: None,
+        shapes: DispatchShapes::default(),
     };
     calls.visit_function_body(body);
+    let shapes = calls.shapes.summary();
     let (function, call) = calls
         .found
-        .context("the run function calls no dispatch loop with the machine")?;
+        .with_context(|| format!("the run function calls no dispatch loop with the machine; {shapes}"))?;
     let arguments = call
         .arguments
         .iter()
@@ -377,26 +379,80 @@ struct DispatchCall<'functions, 'a> {
     functions: &'functions HashMap<SymbolId, &'a Function<'a>>,
     machine: SymbolId,
     found: Option<(&'a Function<'a>, &'a CallExpression<'a>)>,
+    shapes: DispatchShapes,
+}
+
+#[derive(Default)]
+struct DispatchShapes {
+    calls: usize,
+    machine_args: usize,
+    field_args: usize,
+    direct: usize,
+    member: usize,
+    plain_targets: usize,
+    nested_functions: usize,
+}
+
+impl DispatchShapes {
+    fn summary(&self) -> String {
+        format!(
+            "dispatch_shapes=calls:{},machine_args:{},field_args:{},direct:{},member:{},plain_targets:{},nested_functions:{}",
+            self.calls,
+            self.machine_args,
+            self.field_args,
+            self.direct,
+            self.member,
+            self.plain_targets,
+            self.nested_functions,
+        )
+    }
 }
 
 impl<'a> Visit<'a> for DispatchCall<'_, 'a> {
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if self.found.is_none()
-            && call.arguments.first().is_some_and(|first| {
-                self.script
-                    .refers_to(ast::argument_expression(first), self.machine)
+        self.shapes.calls += 1;
+        let first = call.arguments.first().map(ast::argument_expression);
+        let machine_arg = first.is_some_and(|first| self.script.refers_to(first, self.machine));
+        let field_arg = first.is_some_and(|first| {
+            first
+                .as_member_expression()
+                .is_some_and(|member| self.script.refers_to(member.object(), self.machine))
+        });
+        self.shapes.machine_args += usize::from(machine_arg);
+        self.shapes.field_args += usize::from(field_arg);
+        self.shapes.member += usize::from(
+            (machine_arg || field_arg) && call.callee.as_member_expression().is_some(),
+        );
+        let target = if machine_arg {
+            ast::direct_callee(call).and_then(|callee| {
+                self.shapes.direct += 1;
+                let symbol = self.script.symbol(callee)?;
+                self.functions.get(&symbol).copied()
             })
-            && let Some(callee) = ast::direct_callee(call)
-            && let Some(symbol) = self.script.symbol(callee)
-            && let Some(&function) = self.functions.get(&symbol)
-            && first_switch_in(function).is_some()
+        } else {
+            None
+        };
+        let switched = target.and_then(first_switch_in);
+        self.shapes.plain_targets +=
+            usize::from(machine_arg && target.is_some() && switched.is_none());
+        if self.found.is_none()
+            && machine_arg
+            && let Some(function) = target
+            && switched.is_some()
         {
-            self.found = Some((
-                function,
-                self.script.lend(call, AstKind::as_call_expression),
-            ));
+            self.found = Some((function, self.script.lend(call, AstKind::as_call_expression)));
         }
         walk::walk_call_expression(self, call);
+    }
+
+    fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
+        self.shapes.nested_functions += 1;
+        walk::walk_function(self, function, flags);
+    }
+
+    fn visit_arrow_function_expression(&mut self, arrow: &ArrowFunctionExpression<'a>) {
+        self.shapes.nested_functions += 1;
+        walk::walk_arrow_function_expression(self, arrow);
     }
 }
 

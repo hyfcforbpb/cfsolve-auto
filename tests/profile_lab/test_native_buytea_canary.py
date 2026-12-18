@@ -234,6 +234,31 @@ class TestFlowShapesParser:
         text = _shapes_text()
         assert canary.parse_install_shapes(f"install_shapes={text}: suffix") is None
 
+    def test_dispatch_shapes_and_failure_output(self) -> None:
+        canary = _import_canary()
+        text = ",".join(
+            f"{field}:{index}" for index, field in enumerate(canary.DISPATCH_SHAPE_FIELDS)
+        )
+        message = f"run function calls no dispatch loop with the machine; dispatch_shapes={text}: suffix"
+        parsed = canary.parse_dispatch_shapes(message)
+        assert parsed == {field: index for index, field in enumerate(canary.DISPATCH_SHAPE_FIELDS)}
+        failure = canary._failure(ValueError(message))
+        assert failure["dispatch_shapes"] == parsed
+        assert failure["stage"] == "dispatch_call"
+
+    def test_dispatch_shapes_reject_partial_negative_and_junk(self) -> None:
+        canary = _import_canary()
+        fields = list(canary.DISPATCH_SHAPE_FIELDS)
+        partial = ",".join(f"{field}:0" for field in fields[:-1])
+        assert canary.parse_dispatch_shapes(f"dispatch_shapes={partial}") is None
+        fields[0], fields[1] = fields[1], fields[0]
+        reordered = ",".join(f"{field}:0" for field in fields)
+        assert canary.parse_dispatch_shapes(f"dispatch_shapes={reordered}") is None
+        valid = ",".join(f"{field}:0" for field in canary.DISPATCH_SHAPE_FIELDS)
+        negative = valid.replace("calls:0", "calls:-1", 1)
+        assert canary.parse_dispatch_shapes(f"dispatch_shapes={negative}") is None
+        assert canary.parse_dispatch_shapes(f"[dispatch_shapes={valid}]junk") is None
+
     @pytest.mark.parametrize(
         ("message", "stage"),
         [
