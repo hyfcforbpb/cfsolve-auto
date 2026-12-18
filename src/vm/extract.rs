@@ -3288,7 +3288,7 @@ mod tests {
              IY = [handlerA]; \
              IY = [handlerA, handlerB]; \
              O.vlJM8 = function(p) { return run(new M(p), 0, 238, []); }; }"#;
-        let result = extract_array_handlers_from(&source);
+        let result = extract_array_handlers_from(source);
         assert!(
             result.is_err(),
             "multiple deferred writes must be rejected: {source}"
@@ -3348,7 +3348,7 @@ mod tests {
              function handlerB(m) {} \
              IY = [handlerA]; \
              O.vlJM8 = function(p) { return run(new M(p), 0, 238, []); }; }"#;
-        let result = extract_array_handlers_from(&source);
+        let result = extract_array_handlers_from(source);
         assert!(
             result.is_err(),
             "initialized table with reassignment must be rejected: {source}"
