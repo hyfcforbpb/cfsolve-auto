@@ -402,7 +402,7 @@ mod tests {
             scope: None,
         });
         let scope = Env::scope(
-            HashMap::from([(Binding::Global("recurse"), recursive)]),
+            HashMap::from_iter([(Binding::Global("recurse"), recursive)]),
             None,
         );
         let callable = Callable::Script {
