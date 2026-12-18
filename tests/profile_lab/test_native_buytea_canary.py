@@ -239,9 +239,15 @@ class TestFlowShapesParser:
         [
             ("the dispatch switch is not on a local", "dispatch_discriminant"),
             ("a dispatch case is not a number", "dispatch_case_label"),
-            ("dispatch case 4 calls no handler", "dispatch_case"),
+            ("dispatch case 4 calls no handler", "dispatch_handler_call"),
             ("no handler function arbitrary", "dispatch_handler"),
             ("the dispatch loop has no switch", "dispatch_loop"),
+            ("dispatch case 4 calls no named handler", "dispatch_callee"),
+            ("dispatch case 4 does not pass the machine to f", "dispatch_machine_argument"),
+            ("dispatch case 4 passes a non-numeric constant to f", "dispatch_extra_argument"),
+            ("dispatch cases call no handler", "dispatch_handler_call"),
+            ("opcode 4 has two dispatch cases", "dispatch_duplicate_opcode"),
+            ("a dispatch case is not an opcode", "dispatch_opcode"),
         ],
     )
     def test_dispatch_substages(self, message: str, stage: str) -> None:
