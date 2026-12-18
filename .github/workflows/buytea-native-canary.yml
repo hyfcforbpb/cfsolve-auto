@@ -8,6 +8,11 @@ on:
         required: true
         default: false
         type: boolean
+      native_backtrace:
+        description: "Capture one native backtrace if the authorized canary crashes"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -58,4 +63,10 @@ jobs:
       - name: Run authorized native BuyTea canary
         shell: bash
         run: |
-          uv run python -m tools.profile_lab.native_buytea_canary --execute --timeout 120 2>/dev/null
+          if [ "${{ inputs.native_backtrace }}" = "true" ]; then
+            sudo apt-get update
+            sudo apt-get install -y gdb
+            gdb -q -batch -ex run -ex "thread apply all bt 12" --args .venv/bin/python -m tools.profile_lab.native_buytea_canary --execute --timeout 120
+          else
+            uv run python -m tools.profile_lab.native_buytea_canary --execute --timeout 120 2>/dev/null
+          fi
