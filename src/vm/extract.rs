@@ -1805,6 +1805,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn dispatch_error_counts_selector_wrappers_without_selecting_them() {
+        let source = forwarding_dispatch_source("return dispatch(7, m, regs, program);")
+            .replace(
+                "function dispatch(m, regs, program)",
+                "function dispatch(selector, m, regs, program)",
+            );
+        let parsed = ParsedScript::parse("t", &source).unwrap();
+        let script = parsed.script();
+        let found = find(script).unwrap();
+        let functions = functions(&found.body.statements);
+        let error = run_function(script, &functions, found.run)
+            .err()
+            .expect("selector forwarding is diagnostic-only in this test");
+        let text = format!("{error:#}");
+        assert!(text.contains("selector_targets:1"), "{text}");
+    }
+
     /// Helper: builds a script with a dispatch switch and returns the parsed
     /// pieces needed to call `extract::handlers`.
     fn dispatch_source(switch_body: &str) -> String {
