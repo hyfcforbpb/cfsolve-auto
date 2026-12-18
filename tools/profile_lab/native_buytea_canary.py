@@ -62,6 +62,7 @@ SHAPE_FIELDS = (
     "unfollowed_pc",
     "unfollowed_key",
     "unfollowed_kind",
+    "setup_kind",
 )
 
 DISPATCH_SHAPE_FIELDS = (

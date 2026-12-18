@@ -197,7 +197,9 @@ fn number(frame: &Frame<Held>, term: &Term) -> Option<f64> {
 
 /// Stable reason classes for an unfollowed instruction; raw interpreter reasons stay private.
 fn unfollowed_kind(reason: &str) -> u8 {
-    if reason == "maximum script call depth" {
+    if reason.contains(", whose setup stopped: ") {
+        25
+    } else if reason == "maximum script call depth" {
         1
     } else if reason.starts_with("array member") {
         10
@@ -246,6 +248,12 @@ fn unfollowed_kind(reason: &str) -> u8 {
     } else {
         9
     }
+}
+
+fn setup_kind(reason: &str) -> u8 {
+    reason
+        .split_once(", whose setup stopped: ")
+        .map_or(0, |(_, reason)| unfollowed_kind(reason))
 }
 
 /// Finds startup instructions reachable from the entry, the returned function called by the
@@ -355,6 +363,7 @@ pub struct InstallationDiagnostics {
     pub unfollowed_pc: u32,
     pub unfollowed_key: u8,
     pub unfollowed_kind: u8,
+    pub setup_kind: u8,
 }
 
 impl InstallationDiagnostics {
@@ -362,7 +371,7 @@ impl InstallationDiagnostics {
     #[must_use]
     pub fn shape_text(&self) -> String {
         format!(
-            "install_shapes=instructions_total:{},initialization_instructions:{},target_paths:{},target_initialization:{},target_window_writes:{},target_direct_calls:{},target_known_string_calls:{},target_unresolved_values:{},unresolved_keys:{},program_bytes:{},failures_total:{},past_end:{},undecoded:{},no_handler:{},faults:{},too_many_paths:{},depth_limited:{},entry_pc:{},entry_key:{},instruction_paths:{},returning:{},next:{},unfollowed:{},throwing:{},effects:{},closures:{},calls:{},property_writes:{},entry_opcode:{},unfollowed_pc:{},unfollowed_key:{},unfollowed_kind:{}",
+            "install_shapes=instructions_total:{},initialization_instructions:{},target_paths:{},target_initialization:{},target_window_writes:{},target_direct_calls:{},target_known_string_calls:{},target_unresolved_values:{},unresolved_keys:{},program_bytes:{},failures_total:{},past_end:{},undecoded:{},no_handler:{},faults:{},too_many_paths:{},depth_limited:{},entry_pc:{},entry_key:{},instruction_paths:{},returning:{},next:{},unfollowed:{},throwing:{},effects:{},closures:{},calls:{},property_writes:{},entry_opcode:{},unfollowed_pc:{},unfollowed_key:{},unfollowed_kind:{},setup_kind:{}",
             self.instructions_total,
             self.initialization_instructions,
             self.target_paths,
@@ -395,6 +404,7 @@ impl InstallationDiagnostics {
             self.unfollowed_pc,
             self.unfollowed_key,
             self.unfollowed_kind,
+            self.setup_kind,
         )
     }
 
@@ -450,8 +460,12 @@ impl InstallationDiagnostics {
                             diag.unfollowed_pc = pc;
                             diag.unfollowed_key = key;
                             diag.unfollowed_kind = unfollowed_kind(reason);
+                            diag.setup_kind = setup_kind(reason);
                         }
-                        diag.depth_limited += usize::from(reason == "maximum script call depth");
+                        diag.depth_limited += usize::from(
+                            reason == "maximum script call depth"
+                                || reason.ends_with(", whose setup stopped: maximum script call depth"),
+                        );
                     }
                     Exit::Throw => diag.throwing += 1,
                 }
@@ -582,7 +596,7 @@ mod tests {
         let text = diag.shape_text();
         assert_eq!(
             text,
-            "install_shapes=instructions_total:100,initialization_instructions:50,target_paths:3,target_initialization:2,target_window_writes:1,target_direct_calls:1,target_known_string_calls:0,target_unresolved_values:0,unresolved_keys:5,program_bytes:0,failures_total:0,past_end:0,undecoded:0,no_handler:0,faults:0,too_many_paths:0,depth_limited:0,entry_pc:0,entry_key:0,instruction_paths:0,returning:0,next:0,unfollowed:0,throwing:0,effects:0,closures:0,calls:0,property_writes:0,entry_opcode:0,unfollowed_pc:0,unfollowed_key:0,unfollowed_kind:0"
+            "install_shapes=instructions_total:100,initialization_instructions:50,target_paths:3,target_initialization:2,target_window_writes:1,target_direct_calls:1,target_known_string_calls:0,target_unresolved_values:0,unresolved_keys:5,program_bytes:0,failures_total:0,past_end:0,undecoded:0,no_handler:0,faults:0,too_many_paths:0,depth_limited:0,entry_pc:0,entry_key:0,instruction_paths:0,returning:0,next:0,unfollowed:0,throwing:0,effects:0,closures:0,calls:0,property_writes:0,entry_opcode:0,unfollowed_pc:0,unfollowed_key:0,unfollowed_kind:0,setup_kind:0"
         );
         // No dynamic canary strings beyond the fixed field labels.
         assert!(!text.contains("myTransform"));
@@ -606,7 +620,7 @@ mod tests {
         let text = InstallationDiagnostics::default().shape_text();
         assert!(
             text.contains(
-                "entry_pc:0,entry_key:0,instruction_paths:0,returning:0,next:0,unfollowed:0,throwing:0,effects:0,closures:0,calls:0,property_writes:0,entry_opcode:0,unfollowed_pc:0,unfollowed_key:0,unfollowed_kind:0"
+                "entry_pc:0,entry_key:0,instruction_paths:0,returning:0,next:0,unfollowed:0,throwing:0,effects:0,closures:0,calls:0,property_writes:0,entry_opcode:0,unfollowed_pc:0,unfollowed_key:0,unfollowed_kind:0,setup_kind:0"
             ),
             "{text}"
         );
@@ -667,6 +681,7 @@ mod tests {
         assert_eq!(diag.unfollowed_pc, 11);
         assert_eq!(diag.unfollowed_key, 8);
         assert_eq!(diag.unfollowed_kind, 11);
+        assert_eq!(diag.setup_kind, 0);
     }
 
     #[test]
@@ -687,11 +702,15 @@ mod tests {
             ("string member x", 22),
             ("cells member x", 23),
             ("setting a member x", 24),
+            ("memberIndex, whose setup stopped: a declaration", 25),
             ("array other", 6),
             ("unrelated", 9),
         ] {
             assert_eq!(unfollowed_kind(reason), kind, "{reason}");
         }
+        assert_eq!(setup_kind("memberIndex, whose setup stopped: array method private"), 11);
+        assert_eq!(setup_kind("memberIndex, whose setup stopped: a declaration"), 9);
+        assert_eq!(setup_kind("array method private"), 0);
     }
 
     #[test]
