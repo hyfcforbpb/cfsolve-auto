@@ -25,29 +25,29 @@ const __trace = (() => {
     }
     return result >>> 0;
   };
-  const record = (eventKind, target, key, valueKind, argc) => {
+  const record = (eventKind, target, key, valueKind, argc, site) => {
     if (events.length >= limit) {
       truncated = true;
       return;
     }
-    events.push([events.length, eventKind, kind(target), hash(key), valueKind, argc]);
+    events.push([events.length, eventKind, kind(target), hash(key), valueKind, argc, site]);
   };
   return {
     events,
     setLimit(value) { limit = value; },
     get truncated() { return truncated; },
-    memberGet(target, key) {
+    memberGet(target, key, site) {
       const value = target[key];
-      record(1, target, key, kind(value), 0);
+      record(1, target, key, kind(value), 0, site);
       return value;
     },
-    memberCall(target, key, args) {
+    memberCall(target, key, args, site) {
       const value = target[key];
-      record(2, target, key, kind(value), args.length);
+      record(2, target, key, kind(value), args.length, site);
       return value.apply(target, args);
     },
-    memberSet(target, key, value) {
-      record(3, target, key, kind(value), 0);
+    memberSet(target, key, value, site) {
+      record(3, target, key, kind(value), 0, site);
       target[key] = value;
       return value;
     },
@@ -82,7 +82,7 @@ function rewrite(source) {
         const rewritten = rewriteExpression(source.slice(expression.start, expression.end));
         return arg.type === 'SpreadElement' ? `...${rewritten}` : rewritten;
       }).join(',');
-      edits.push({ start: node.start, end: node.end, text: `__trace.memberCall((${object}),(${key}),[${args}])` });
+      edits.push({ start: node.start, end: node.end, text: `__trace.memberCall((${object}),(${key}),[${args}],${node.start})` });
       return;
     }
 
@@ -93,7 +93,7 @@ function rewrite(source) {
         ? rewriteExpression(source.slice(member.property.start, member.property.end))
         : JSON.stringify(member.property.name ?? member.property.value);
       const right = rewriteExpression(source.slice(node.right.start, node.right.end));
-      edits.push({ start: node.start, end: node.end, text: `__trace.memberSet((${object}),(${key}),(${right}))` });
+      edits.push({ start: node.start, end: node.end, text: `__trace.memberSet((${object}),(${key}),(${right}),${node.start})` });
       return;
     }
 
@@ -103,7 +103,7 @@ function rewrite(source) {
       const key = node.computed
         ? rewriteExpression(source.slice(node.property.start, node.property.end))
         : JSON.stringify(node.property.name ?? node.property.value);
-      edits.push({ start: node.start, end: node.end, text: `__trace.memberGet((${object}),(${key}))` });
+      edits.push({ start: node.start, end: node.end, text: `__trace.memberGet((${object}),(${key}),${node.start})` });
       return;
     }
 

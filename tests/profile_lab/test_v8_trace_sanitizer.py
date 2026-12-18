@@ -14,17 +14,17 @@ def _line(events: list[list[int]], truncated: bool = False) -> str:
 def test_valid_trace_summary_and_no_raw_log_text() -> None:
     scripts = sanitizer.parse_log(
         "js: console.log raw-cookie-value\n"
-        + _line([[0, 2, 6, 123, 7, 1], [1, 1, 6, 456, 3, 0]])
+        + _line([[0, 2, 6, 123, 7, 1, 10], [1, 1, 6, 456, 3, 0, 20]])
     )
     result = sanitizer.summary(scripts)
     assert result["status"] == "OBSERVED"
     assert result["scripts"] == 1
     assert result["events"] == 2
     assert result["kind_counts"] == {"1": 1, "2": 1}
-    assert result["first_event"] == [0, 2, 6, 123, 7, 1]
-    assert result["last_event"] == [1, 1, 6, 456, 3, 0]
-    assert result["last_events"] == [[0, 2, 6, 123, 7, 1], [1, 1, 6, 456, 3, 0]]
-    assert result["script_summaries"][0]["last_event"] == [1, 1, 6, 456, 3, 0]
+    assert result["first_event"] == [0, 2, 6, 123, 7, 1, 10]
+    assert result["last_event"] == [1, 1, 6, 456, 3, 0, 20]
+    assert result["last_events"] == [[0, 2, 6, 123, 7, 1, 10], [1, 1, 6, 456, 3, 0, 20]]
+    assert result["script_summaries"][0]["last_event"] == [1, 1, 6, 456, 3, 0, 20]
     serialized = json.dumps(result)
     assert "raw-cookie-value" not in serialized
     assert "__CF_TRACE__" not in serialized
@@ -37,13 +37,13 @@ def test_missing_trace_fails_closed() -> None:
 
 def test_bad_vocabulary_and_raw_values_rejected() -> None:
     with pytest.raises(sanitizer.TraceError):
-        sanitizer.parse_log(_line([[0, 99, 6, 123, 7, 1]]))
+        sanitizer.parse_log(_line([[0, 99, 6, 123, 7, 1, 10]]))
     with pytest.raises(sanitizer.TraceError):
         sanitizer.parse_log('js: __CF_TRACE__{"events":[["secret"],1],"truncated":false}')
 
 
 def test_sequence_and_cap_are_enforced() -> None:
     with pytest.raises(sanitizer.TraceError):
-        sanitizer.parse_log(_line([[1, 2, 6, 123, 7, 1]]))
+        sanitizer.parse_log(_line([[1, 2, 6, 123, 7, 1, 10]]))
     with pytest.raises(sanitizer.TraceError):
-        sanitizer.parse_log(_line([[0, 2, 6, 123, 7, 1]] * (sanitizer.MAX_EVENTS + 1)))
+        sanitizer.parse_log(_line([[0, 2, 6, 123, 7, 1, 10]] * (sanitizer.MAX_EVENTS + 1)))

@@ -23,16 +23,16 @@ class TraceError(ValueError):
 
 
 def _event(value: Any) -> list[int]:
-    if not isinstance(value, list) or len(value) != 6:
+    if not isinstance(value, list) or len(value) != 7:
         raise TraceError("event shape")
     if any(type(item) is not int or item < 0 for item in value):
         raise TraceError("event integer")
-    seq, kind, target, key, result, argc = value
+    seq, kind, target, key, result, argc, site = value
     if kind not in EVENT_KINDS or target not in VALUE_KINDS or result not in VALUE_KINDS:
         raise TraceError("event vocabulary")
-    if key > 0xFFFFFFFF or argc > 64:
+    if key > 0xFFFFFFFF or argc > 64 or site > 0x7FFFFFFF:
         raise TraceError("event bounds")
-    return [seq, kind, target, key, result, argc]
+    return [seq, kind, target, key, result, argc, site]
 
 
 def parse_log(text: str) -> list[dict[str, Any]]:
