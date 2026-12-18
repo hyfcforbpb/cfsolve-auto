@@ -310,7 +310,14 @@ class TestFlowShapesParser:
             ("the dispatch loop has no array-dispatch call", "dispatch_array_call"),
             ("array table has spread element at index 3", "dispatch_table"),
             ("invalid table entry at index 4: not a function", "dispatch_table_entry"),
-            ("table IY is mutated", "dispatch_table_resolution"),
+            ("table IY is reassigned", "table_reassigned"),
+            ("table IY is mutated", "table_mutated"),
+            ("table IY is not a local variable", "table_nonlocal"),
+            ("table IY is not declared as a variable", "table_declaration"),
+            ("table IY has no initializer", "table_initializer"),
+            ("table IY is not initialized with an array literal", "table_not_array"),
+            ("array table has elision at index 0", "table_elision"),
+            ("array table has spread element at index 0", "table_spread"),
         ],
     )
     def test_dispatch_substages(self, message: str, stage: str) -> None:
