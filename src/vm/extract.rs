@@ -1947,9 +1947,12 @@ mod tests {
                     wrapper(m);
                     branching(m);
                 }
-                function labeled(m) { label: { switch (x) { case 0: return m; } } }
+                function labeled(m) {
+                    label: { switch (x) { case 0: return m; } }
+                    while (x) { other(m); break; }
+                }
                 function wrapper(m) { return other([m], () => m); }
-                function branching(m) { if (x) { return [m]; } return [m]; }
+                function branching(m) { if (x === 1) { return [m]; } return [m]; }
                 function other(values, callback) { return callback(); }
                 function read(regs, index) { return regs[index]; }
                 function write(regs, index, value) { regs[index] = value; }
@@ -1968,6 +1971,10 @@ mod tests {
             text.contains(
                 "embedded_switches:1,returning_calls:1,array_tables:3,if_branches:1,target_functions:1"
             ),
+            "{text}"
+        );
+        assert!(
+            text.contains("loops:1,numeric_comparisons:1,machine_calls:1,returns:4"),
             "{text}"
         );
     }
