@@ -27,6 +27,10 @@ mod run;
 mod semantics;
 mod setup;
 mod string_decoder;
+pub(crate) mod trace;
+
+#[cfg(test)]
+mod trace_tests;
 
 pub(crate) use builtin::Builtin;
 pub(crate) use explore::{Branching, Invocation, MAXIMUM_PATHS, Way, decode, explore};

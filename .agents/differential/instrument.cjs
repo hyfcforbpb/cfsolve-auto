@@ -132,7 +132,8 @@ function rewrite(source) {
 
 function instrument(source, options = {}) {
   const scriptHash = options.scriptHash ?? '';
-  return `const __TRACE_SCRIPT_HASH = ${JSON.stringify(scriptHash)};\n${RUNTIME}\n${rewrite(source)}\n;setTimeout(() => console.log('__CF_TRACE__' + JSON.stringify({ script_hash: __TRACE_SCRIPT_HASH, events: __trace.events, truncated: __trace.truncated })), 0);`;
+  const limit = options.limit === undefined ? '' : `__trace.setLimit(${JSON.stringify(options.limit)});\n`;
+  return `const __TRACE_SCRIPT_HASH = ${JSON.stringify(scriptHash)};\n${RUNTIME}\n${limit}${rewrite(source)}\n;setTimeout(() => console.log('__CF_TRACE__' + JSON.stringify({ script_hash: __TRACE_SCRIPT_HASH, events: __trace.events, truncated: __trace.truncated })), 0);`;
 }
 
 module.exports = { instrument };

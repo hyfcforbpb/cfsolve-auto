@@ -10,5 +10,10 @@ if (args.length !== 3 || args[1] !== '-o') {
 const [input, , output] = args;
 const source = fs.readFileSync(input, 'utf8');
 const scriptHash = createHash('sha256').update(source).digest('hex');
-fs.writeFileSync(output, instrument(source, { scriptHash }));
+const limit = process.env.CF_TRACE_LIMIT === undefined ? 4096 : Number(process.env.CF_TRACE_LIMIT);
+if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50000) {
+  process.stderr.write('CF_TRACE_LIMIT must be an integer between 1 and 50000\n');
+  process.exit(2);
+}
+fs.writeFileSync(output, instrument(source, { scriptHash, limit }));
 fs.writeFileSync(`${output}.map.json`, JSON.stringify({ script_hash: scriptHash, source_bytes: Buffer.byteLength(source) }));

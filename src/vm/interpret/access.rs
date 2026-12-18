@@ -243,6 +243,7 @@ impl<'ast> Run<'ast, '_> {
         key: &Key<'_, 'ast>,
         value: Value<'ast>,
     ) -> Evaluation<'ast, ()> {
+        self.setup_mutation(object);
         let layout = self.session.layout;
         match object {
             Value::Registers => match key.text().and_then(Member::of) {

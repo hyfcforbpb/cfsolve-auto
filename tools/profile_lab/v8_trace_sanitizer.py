@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 MARKER = "__CF_TRACE__"
-MAX_EVENTS = 4096
+MAX_EVENTS = 50000
 EVENT_KINDS = frozenset({1, 2, 3})
 VALUE_KINDS = frozenset(range(9))
 

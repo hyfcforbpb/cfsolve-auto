@@ -10,6 +10,7 @@ use super::access::Key;
 use super::intrinsic::{self, Intrinsic};
 use super::plan::{self, Routine};
 use super::run::{CallScope, Evaluation, Frame, RecordKey, RecordPart, Run, Stop};
+use super::trace;
 use crate::js::ast::Binding;
 use crate::profiling;
 use crate::vm::output::Term;
@@ -116,6 +117,22 @@ impl<'ast> Run<'ast, '_> {
     ) -> Evaluation<'ast, Value<'ast>> {
         if self.call_depth >= MAXIMUM_CALL_DEPTH {
             return Err(Stop::unsupported("maximum script call depth"));
+        }
+        if self.trace.enabled() {
+            let (target, keyhash) = match callable {
+                Callable::Script { name: Some(name), .. } => {
+                    (trace::stable_hash(name), 0)
+                }
+                Callable::Builtin(builtin) => {
+                    (trace::stable_hash(builtin.path()), 0)
+                }
+                Callable::Standard(path) => {
+                    (trace::stable_hash(path), 0)
+                }
+                _ => (0, 0),
+            };
+            let value = 7;
+            self.trace.call(target, keyhash, value, arguments.len() as u8);
         }
         self.call_depth += 1;
         let result = self.invoke_inner(callable, this, arguments);

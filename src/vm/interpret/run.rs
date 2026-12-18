@@ -13,6 +13,7 @@ use super::builtin;
 use super::copies::{self, Copies, Fork};
 use super::explore::Invocation;
 use super::frozen::{self, Frozen};
+use super::trace::{self, Trace};
 use crate::js::ast::{Binding, Script};
 use crate::vm::output::{Constant, Effect, Exit, Path, Position, Term};
 use crate::vm::session::Session;
@@ -86,6 +87,11 @@ pub(crate) struct Run<'ast, 'session> {
     pub(super) sharing: bool,
     /// Whether the run wrote to a shared object, thawing it. Its results are discarded.
     pub(super) thawed: bool,
+    /// Bounded execution trace for differential comparison.
+    pub(super) trace: Trace,
+    /// Setup bindings whose writes completed or were attempted in the current statement.
+    pub(super) setup_writes: Vec<Binding<'ast>>,
+    pub(super) setup_attempted: Vec<Binding<'ast>>,
 }
 
 /// Strings decrypted from a program's string records, by record contents (see
@@ -321,6 +327,9 @@ impl<'ast, 'session> Run<'ast, 'session> {
             spare: Spare::default(),
             sharing: false,
             thawed: false,
+            trace: Trace::new(false),
+            setup_writes: Vec::new(),
+            setup_attempted: Vec::new(),
         }
     }
 
@@ -524,11 +533,15 @@ impl<'ast, 'session> Run<'ast, 'session> {
 
     /// Declares `binding` in the active call's scope.
     pub(super) fn declare(&mut self, binding: Binding<'ast>, value: Value<'ast>) {
+        let initialized = !matches!(value, Value::Undefined);
         self.frame_mut()
             .own_scope()
             .borrow_mut()
             .variables
             .insert(binding, value);
+        if initialized {
+            self.setup_complete(binding);
+        }
     }
 
     /// Reads `binding` from the scopes, then from session bindings and functions declared
@@ -577,7 +590,9 @@ impl<'ast, 'session> Run<'ast, 'session> {
     /// Assigns `binding` in the nearest scope holding it, or else the session binding. Otherwise
     /// declares it in the active call's scope.
     pub(super) fn assign(&mut self, binding: Binding<'ast>, value: Value<'ast>) {
+        self.setup_attempt(binding);
         let Some(value) = self.frame().assign(binding, value) else {
+            self.setup_complete(binding);
             return;
         };
         if self.globals.contains_key(&binding) || self.session.bindings.contains_key(&binding) {
@@ -585,6 +600,53 @@ impl<'ast, 'session> Run<'ast, 'session> {
             return;
         }
         self.declare(binding, value);
+    }
+
+    fn setup_binding(&self, binding: Binding<'ast>) -> bool {
+        self.setup
+            .as_ref()
+            .is_some_and(|scope| Env::find(scope, binding).is_some())
+    }
+
+    fn setup_attempt(&mut self, binding: Binding<'ast>) {
+        if self.setup_binding(binding) && !self.setup_attempted.contains(&binding) {
+            self.setup_attempted.push(binding);
+        }
+    }
+
+    fn setup_complete(&mut self, binding: Binding<'ast>) {
+        if self.setup_binding(binding) && !self.setup_writes.contains(&binding) {
+            self.setup_writes.push(binding);
+        }
+    }
+
+    /// Records a member write before its value is evaluated. A later error may leave the root
+    /// object changed, so setup must not mistake it for an untouched binding.
+    pub(super) fn setup_mutation(&mut self, object: &Value<'ast>) {
+        if self.setup.is_none() {
+            return;
+        }
+        let Value::Symbolic(term) = object else {
+            return;
+        };
+        let mut term = &**term;
+        while let Term::Get(object, _) = term {
+            term = object;
+        }
+        let Term::Global(name) = term else {
+            return;
+        };
+        let binding = self.setup.as_ref().and_then(|setup| {
+            setup
+                .borrow()
+                .variables
+                .keys()
+                .copied()
+                .find(|binding| self.session.script.name(*binding) == name)
+        });
+        if let Some(binding) = binding {
+            self.setup_attempt(binding);
+        }
     }
 
     /// Returns an instance field from the current run or the constructor's initial value.
