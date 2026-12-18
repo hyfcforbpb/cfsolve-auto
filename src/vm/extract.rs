@@ -587,15 +587,26 @@ fn handler_switch_in<'a>(function: &'a Function<'a>) -> Option<&'a SwitchStateme
 
 fn handler_switch<'a>(statement: &'a Statement<'a>) -> Option<&'a SwitchStatement<'a>> {
     match statement {
-        Statement::SwitchStatement(switch) => switch.cases.iter().any(|case| {
-            case.consequent.iter().any(|statement| {
-                matches!(
-                    statement,
-                    Statement::ExpressionStatement(expression)
-                        if matches!(&expression.expression, Expression::CallExpression(_))
-                )
-            })
-        }).then_some(switch),
+        Statement::SwitchStatement(switch) => {
+            let calls = switch.cases.iter().any(|case| {
+                case.consequent.iter().any(|statement| {
+                    matches!(
+                        statement,
+                        Statement::ExpressionStatement(expression)
+                            if matches!(&expression.expression, Expression::CallExpression(_))
+                    )
+                })
+            });
+            let jumps = switch.cases.iter().any(|case| {
+                case.consequent.iter().any(|statement| {
+                    matches!(statement, Statement::BreakStatement(_) | Statement::ContinueStatement(_))
+                })
+            });
+            let returns = switch.cases.iter().any(|case| {
+                case.consequent.iter().any(|statement| matches!(statement, Statement::ReturnStatement(_)))
+            });
+            (calls && jumps && !returns).then_some(switch)
+        }
         Statement::BlockStatement(block) => block.body.iter().find_map(handler_switch),
         Statement::WhileStatement(looping) => handler_switch(&looping.body),
         Statement::IfStatement(branch) => handler_switch(&branch.consequent)
@@ -1695,14 +1706,16 @@ mod tests {
                 function run(m, pc, key, cells) { dispatch(m); }
                 function dispatch(m) {
                     switch (x) {
-                        case 0: return m;
-                        case 1: return m;
+                        case 0: decodeA(m); return m;
+                        case 1: decodeB(m); return m;
                     }
                     switch (x) {
                         case 0: handlerA(m); break;
                         case 1: handlerB(m); break;
                     }
                 }
+                function decodeA(m) {}
+                function decodeB(m) {}
                 function handlerA(m) {}
                 function handlerB(m) {}
                 O.vlJM8 = function(p) { return run(new M(p), 0, 238, []); };
@@ -1710,6 +1723,12 @@ mod tests {
         "#;
         with_handlers_from(source, |map| {
             assert_eq!(map.len(), 2, "the second switch contains the opcode handlers");
+            let mut names: Vec<&str> = map
+                .values()
+                .map(|handler| handler.function.id.as_ref().unwrap().name.as_str())
+                .collect();
+            names.sort_unstable();
+            assert_eq!(names, ["handlerA", "handlerB"], "decoder functions must not be selected");
         });
     }
 
