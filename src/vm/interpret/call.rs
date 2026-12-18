@@ -364,6 +364,60 @@ impl<'ast> Run<'ast, '_> {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::js::ast::ParsedScript;
+    use crate::vm::session::Session;
+    use oxc::ast::AstKind;
+
+    const RECURSIVE_CHILD: &str = "CFSOLVE_RECURSIVE_CALL_CHILD";
+
+    #[test]
+    fn recursive_script_calls_fail_closed_at_the_depth_limit() {
+        if std::env::var_os(RECURSIVE_CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "vm::interpret::call::tests::recursive_script_calls_fail_closed_at_the_depth_limit",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env(RECURSIVE_CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "recursive child crashed or rejected the depth guard: {status}");
+            return;
+        }
+        let parsed = ParsedScript::parse("t", "function recurse() { return recurse(); }").unwrap();
+        let script = parsed.script();
+        let Statement::FunctionDeclaration(function) = &script.program.body[0] else {
+            panic!("expected recursive function declaration");
+        };
+        let function = script.lend(&**function, AstKind::as_function);
+        let session = Session::empty(script);
+        let mut run = Run::new(&session, &[], Vec::new(), None);
+        let recursive = Value::function(Callable::Script {
+            name: Some("recurse"),
+            function,
+            scope: None,
+        });
+        let scope = Env::scope(
+            HashMap::from([(Binding::Global("recurse"), recursive)]),
+            None,
+        );
+        let callable = Callable::Script {
+            name: Some("recurse"),
+            function,
+            scope: Some(scope),
+        };
+        let outcome = run.invoke(&callable, Value::Undefined, Vec::new());
+        assert!(matches!(
+            outcome,
+            Err(stop) if matches!(*stop, Stop::Unsupported(reason) if reason == "maximum script call depth")
+        ));
+    }
+}
+
 /// Identifies a string record: the program, then numbers and arrays of numbers. A program's
 /// records with the same contents decrypt to the same string.
 fn record_key(record: &Value<'_>) -> Option<RecordKey> {
