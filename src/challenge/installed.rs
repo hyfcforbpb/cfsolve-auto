@@ -444,6 +444,17 @@ mod tests {
     }
 
     #[test]
+    fn shape_text_includes_decode_failure_counts() {
+        let text = InstallationDiagnostics::default().shape_text();
+        assert!(
+            text.contains(
+                "program_bytes:0,failures_total:0,past_end:0,undecoded:0,no_handler:0,faults:0,too_many_paths:0,depth_limited:0"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn shape_text_with_zeros_has_no_dynamic_content() {
         let diag = InstallationDiagnostics::default();
         let text = diag.shape_text();
