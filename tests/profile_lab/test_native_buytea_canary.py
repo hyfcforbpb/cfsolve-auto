@@ -308,7 +308,7 @@ class TestFlowShapesParser:
             ("the VM constructor's this.pc is not a register", "constructor_field_type"),
             ("the VM's registers use 2 masks", "constructor_masks"),
             ("the dispatch loop has no array-dispatch call", "dispatch_array_call"),
-            ("array table has spread element at index 3", "dispatch_table"),
+            ("array table has spread element at index 3", "table_spread"),
             ("invalid table entry at index 4: not a function", "dispatch_table_entry"),
             ("table IY is reassigned", "table_reassigned"),
             ("table IY is mutated", "table_mutated"),
