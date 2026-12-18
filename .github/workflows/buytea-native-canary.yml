@@ -57,7 +57,7 @@ jobs:
           fi
           uv sync --extra dev
           if [ "${{ inputs.native_backtrace }}" = "true" ]; then
-            uv run --with maturin==1.16.0 maturin build --locked --manifest-path bindings/python/Cargo.toml --out dist
+            uv run --with maturin==1.16.0 maturin build --debug --locked --manifest-path bindings/python/Cargo.toml --out dist
           else
             uv run --with maturin==1.16.0 maturin build --release --locked --manifest-path bindings/python/Cargo.toml --out dist
           fi
