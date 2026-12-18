@@ -1660,6 +1660,28 @@ mod tests {
     }
 
     #[test]
+    fn handler_switch_can_follow_decoder_switch() {
+        let source = r#"
+            function run(m) { dispatch(m); }
+            function dispatch(m) {
+                switch (x) {
+                    case 0: return m;
+                    case 1: return m;
+                }
+                switch (x) {
+                    case 0: handlerA(m); break;
+                    case 1: handlerB(m); break;
+                }
+            }
+            function handlerA(m) {}
+            function handlerB(m) {}
+        "#;
+        with_handlers_from(source, |map| {
+            assert_eq!(map.len(), 2, "the second switch contains the opcode handlers");
+        });
+    }
+
+    #[test]
     fn handler_with_extra_numeric_arguments() {
         // Handlers called with extra numeric constants after the machine arg.
         // e.g. case 0: handlerA(m, 5, 10); break;
