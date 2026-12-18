@@ -47,6 +47,17 @@ SHAPE_FIELDS = (
     "faults",
     "too_many_paths",
     "depth_limited",
+    "entry_pc",
+    "entry_key",
+    "instruction_paths",
+    "returning",
+    "next",
+    "unfollowed",
+    "throwing",
+    "effects",
+    "closures",
+    "calls",
+    "property_writes",
 )
 
 DISPATCH_SHAPE_FIELDS = (

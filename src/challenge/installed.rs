@@ -287,6 +287,17 @@ pub struct InstallationDiagnostics {
     pub faults: usize,
     pub too_many_paths: usize,
     pub depth_limited: usize,
+    pub entry_pc: u32,
+    pub entry_key: u8,
+    pub instruction_paths: usize,
+    pub returning: usize,
+    pub next: usize,
+    pub unfollowed: usize,
+    pub throwing: usize,
+    pub effects: usize,
+    pub closures: usize,
+    pub calls: usize,
+    pub property_writes: usize,
 }
 
 impl InstallationDiagnostics {
@@ -294,7 +305,7 @@ impl InstallationDiagnostics {
     #[must_use]
     pub fn shape_text(&self) -> String {
         format!(
-            "install_shapes=instructions_total:{},initialization_instructions:{},target_paths:{},target_initialization:{},target_window_writes:{},target_direct_calls:{},target_known_string_calls:{},target_unresolved_values:{},unresolved_keys:{},program_bytes:{},failures_total:{},past_end:{},undecoded:{},no_handler:{},faults:{},too_many_paths:{},depth_limited:{}",
+            "install_shapes=instructions_total:{},initialization_instructions:{},target_paths:{},target_initialization:{},target_window_writes:{},target_direct_calls:{},target_known_string_calls:{},target_unresolved_values:{},unresolved_keys:{},program_bytes:{},failures_total:{},past_end:{},undecoded:{},no_handler:{},faults:{},too_many_paths:{},depth_limited:{},entry_pc:{},entry_key:{},instruction_paths:{},returning:{},next:{},unfollowed:{},throwing:{},effects:{},closures:{},calls:{},property_writes:{}",
             self.instructions_total,
             self.initialization_instructions,
             self.target_paths,
@@ -312,6 +323,17 @@ impl InstallationDiagnostics {
             self.faults,
             self.too_many_paths,
             self.depth_limited,
+            self.entry_pc,
+            self.entry_key,
+            self.instruction_paths,
+            self.returning,
+            self.next,
+            self.unfollowed,
+            self.throwing,
+            self.effects,
+            self.closures,
+            self.calls,
+            self.property_writes,
         )
     }
 
@@ -324,10 +346,16 @@ impl InstallationDiagnostics {
         target_name: &str,
         program_bytes: usize,
     ) -> Self {
+        let (entry_pc, entry_key) = listing
+            .functions
+            .first()
+            .map_or((0, 0), |entry| (entry.pc, entry.key));
         let mut diag = Self {
             instructions_total: listing.instructions.len(),
             initialization_instructions: initialization.len(),
             program_bytes,
+            entry_pc,
+            entry_key,
             ..Self::default()
         };
         for failure in &listing.failures {
@@ -347,6 +375,19 @@ impl InstallationDiagnostics {
         for (&pc, instruction) in &listing.instructions {
             let in_init = initialization.contains(&pc);
             for path in &instruction.paths {
+                diag.instruction_paths += 1;
+                match path.exit {
+                    Exit::Return => diag.returning += 1,
+                    Exit::Next { .. } => diag.next += 1,
+                    Exit::Unfollowed { .. } => diag.unfollowed += 1,
+                    Exit::Throw => diag.throwing += 1,
+                }
+                diag.effects += path.effects.len();
+                for effect in &path.effects {
+                    diag.closures += usize::from(matches!(effect, Effect::Set(_, Term::Closure { .. })));
+                    diag.calls += usize::from(effect.call().is_some());
+                    diag.property_writes += usize::from(matches!(effect, Effect::SetProperty { .. }));
+                }
                 frame.begin();
                 frame.follow(pc, &path.effects, evaluate, |frame, effect| {
                     let Effect::SetProperty { object, key, value } = effect else {
@@ -468,7 +509,7 @@ mod tests {
         let text = diag.shape_text();
         assert_eq!(
             text,
-            "install_shapes=instructions_total:100,initialization_instructions:50,target_paths:3,target_initialization:2,target_window_writes:1,target_direct_calls:1,target_known_string_calls:0,target_unresolved_values:0,unresolved_keys:5,program_bytes:0,failures_total:0,past_end:0,undecoded:0,no_handler:0,faults:0,too_many_paths:0,depth_limited:0"
+            "install_shapes=instructions_total:100,initialization_instructions:50,target_paths:3,target_initialization:2,target_window_writes:1,target_direct_calls:1,target_known_string_calls:0,target_unresolved_values:0,unresolved_keys:5,program_bytes:0,failures_total:0,past_end:0,undecoded:0,no_handler:0,faults:0,too_many_paths:0,depth_limited:0,entry_pc:0,entry_key:0,instruction_paths:0,returning:0,next:0,unfollowed:0,throwing:0,effects:0,closures:0,calls:0,property_writes:0"
         );
         // No dynamic canary strings beyond the fixed field labels.
         assert!(!text.contains("myTransform"));
@@ -496,6 +537,55 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    #[test]
+    fn observe_summarizes_entry_exits_and_effects() {
+        let instruction = Instruction {
+            pc: 10,
+            key: 7,
+            opcode: 3,
+            paths: vec![Path {
+                conditions: vec![],
+                effects: vec![
+                    Effect::Set(
+                        1,
+                        Term::Closure { pc: 20, key: 2, parameters: vec![], arity: 0 },
+                    ),
+                    Effect::SetProperty {
+                        object: Box::new(Term::Reg(0)),
+                        key: Box::new(Term::Const(Constant::String("x".into()))),
+                        value: Box::new(Term::Const(Constant::Number(1.0))),
+                    },
+                    Effect::Set(
+                        2,
+                        Term::Call {
+                            callee: Box::new(Term::Reg(1)),
+                            this: None,
+                            arguments: vec![],
+                        },
+                    ),
+                ],
+                exit: Exit::Return,
+            }],
+        };
+        let listing = Listing {
+            instructions: BTreeMap::from_iter([(10, instruction)]),
+            functions: vec![Position::new(10, 7)],
+            ..Listing::default()
+        };
+        let diag = InstallationDiagnostics::observe(&listing, &BTreeSet::new(), "target", 0);
+        assert_eq!(diag.entry_pc, 10);
+        assert_eq!(diag.entry_key, 7);
+        assert_eq!(diag.instruction_paths, 1);
+        assert_eq!(diag.returning, 1);
+        assert_eq!(diag.next, 0);
+        assert_eq!(diag.unfollowed, 0);
+        assert_eq!(diag.throwing, 0);
+        assert_eq!(diag.effects, 3);
+        assert_eq!(diag.closures, 1);
+        assert_eq!(diag.calls, 1);
+        assert_eq!(diag.property_writes, 1);
     }
 
     #[test]
