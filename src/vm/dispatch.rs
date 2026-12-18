@@ -70,11 +70,12 @@ impl<'a> Dispatch<'a> {
             .statements
             .iter()
             .find_map(|statement| match statement {
-                Statement::WhileStatement(looping) => Some(looping),
+                Statement::WhileStatement(looping) => Some(&looping.body),
+                Statement::ForStatement(looping) => Some(&looping.body),
                 _ => None,
             })
             .context("the dispatch loop function has no loop")?;
-        let statements = block_statements(&looping.body);
+        let statements = block_statements(looping);
         let (at, switch) = statements
             .iter()
             .enumerate()
@@ -163,5 +164,33 @@ fn is_negative<'a>(test: &Expression<'a>, is_opcode: impl Fn(&Expression<'a>) ->
         BinaryOperator::LessThan => is_opcode(&test.left) && test.right.is_number_0(),
         BinaryOperator::GreaterThan => test.left.is_number_0() && is_opcode(&test.right),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::js::ast::ParsedScript;
+    use oxc::ast::AstKind;
+
+    #[test]
+    fn for_loop_provides_decoder_body() {
+        let parsed = ParsedScript::parse(
+            "t",
+            "function dispatch(m) { for (setup; condition; update) { switch (x) { case 0: handlerA(m); break; } } }",
+        )
+        .unwrap();
+        let script = parsed.script();
+        let Statement::FunctionDeclaration(function) = &script.program.body[0] else {
+            panic!("expected dispatch declaration");
+        };
+        let function = script.lend(function, AstKind::as_function);
+        let dispatch = Dispatch::from_loop(
+            script,
+            &DispatchLoop { function, arguments: vec![Argument::Machine] },
+        )
+        .unwrap();
+        assert!(matches!(dispatch.decoder.opcode, Expression::Identifier(_)));
+        assert!(dispatch.decoder.decoding.is_empty());
     }
 }

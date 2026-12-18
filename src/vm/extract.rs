@@ -609,6 +609,7 @@ fn handler_switch<'a>(statement: &'a Statement<'a>) -> Option<&'a SwitchStatemen
         }
         Statement::BlockStatement(block) => block.body.iter().find_map(handler_switch),
         Statement::WhileStatement(looping) => handler_switch(&looping.body),
+        Statement::ForStatement(looping) => handler_switch(&looping.body),
         Statement::IfStatement(branch) => handler_switch(&branch.consequent)
             .or_else(|| handler_switch(branch.alternate.as_ref()?)),
         Statement::TryStatement(attempt) => attempt.block.body.iter().find_map(handler_switch),
@@ -622,6 +623,7 @@ fn first_switch<'a>(statement: &'a Statement<'a>) -> Option<&'a SwitchStatement<
         Statement::SwitchStatement(switch) => Some(switch),
         Statement::BlockStatement(block) => block.body.iter().find_map(first_switch),
         Statement::WhileStatement(looping) => first_switch(&looping.body),
+        Statement::ForStatement(looping) => first_switch(&looping.body),
         Statement::IfStatement(branch) => {
             first_switch(&branch.consequent).or_else(|| first_switch(branch.alternate.as_ref()?))
         }
@@ -1705,13 +1707,15 @@ mod tests {
                 class M {}
                 function run(m, pc, key, cells) { dispatch(m); }
                 function dispatch(m) {
-                    switch (x) {
-                        case 0: decodeA(m); return m;
-                        case 1: decodeB(m); return m;
-                    }
-                    switch (x) {
-                        case 0: handlerA(m); break;
-                        case 1: handlerB(m); break;
+                    for (setup; condition; update) {
+                        switch (x) {
+                            case 0: decodeA(m); return m;
+                            case 1: decodeB(m); return m;
+                        }
+                        switch (x) {
+                            case 0: handlerA(m); break;
+                            case 1: handlerB(m); break;
+                        }
                     }
                 }
                 function decodeA(m) {}
