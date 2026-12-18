@@ -87,4 +87,10 @@ function execute(source) {
   assert.equal(run.result, 3);
 }
 
-console.log('instrumentation semantic tests passed: 10');
+{
+  const run = execute('const values = [1, 2]; const obj = { x: 3, m(...items) { return this.x + items.length; } }; globalThis.result = obj.m(...values);');
+  assert.equal(run.result, 5);
+  assert.deepEqual(run.events.map((event) => event[1]), [2, 1, 1, 3]);
+}
+
+console.log('instrumentation semantic tests passed: 11');

@@ -77,7 +77,11 @@ function rewrite(source) {
       const key = member.computed
         ? rewriteExpression(source.slice(member.property.start, member.property.end))
         : JSON.stringify(member.property.name ?? member.property.value);
-      const args = node.arguments.map((arg) => rewriteExpression(source.slice(arg.start, arg.end))).join(',');
+      const args = node.arguments.map((arg) => {
+        const expression = arg.type === 'SpreadElement' ? arg.argument : arg;
+        const rewritten = rewriteExpression(source.slice(expression.start, expression.end));
+        return arg.type === 'SpreadElement' ? `...${rewritten}` : rewritten;
+      }).join(',');
       edits.push({ start: node.start, end: node.end, text: `__trace.memberCall((${object}),(${key}),[${args}])` });
       return;
     }
