@@ -1026,6 +1026,11 @@ fn detached_array_call<'a>(
 }
 
 /// Resolves a table identifier to its immutable array-literal initializer.
+///
+/// Supports both direct initialization (`var IY = [...]`) and deferred assignment
+/// (`var IY; ... IY = [...]`). For deferred assignment, exactly one write reference
+/// must exist and its parent must be an `AssignmentExpression` whose right side is
+/// the array literal. Multiple deferred writes are rejected.
 pub(crate) fn resolve_table_array<'a>(
     script: Script<'a>,
     table_name: &IdentifierReference<'a>,
@@ -1033,28 +1038,53 @@ pub(crate) fn resolve_table_array<'a>(
     let symbol = script
         .symbol(table_name)
         .with_context(|| format!("table {} is not a local variable", table_name.name))?;
-    ensure!(
-        !script
-            .scoping
-            .get_resolved_references(symbol)
-            .any(|reference| reference.is_write()),
-        "table {} is reassigned",
-        table_name.name
-    );
-    ensure!(
-        !table_mutated(script, symbol),
-        "table {} is mutated",
-        table_name.name
-    );
 
     let declaration = script.scoping.symbol_declaration(symbol);
     let AstKind::VariableDeclarator(declarator) = script.nodes.kind(declaration) else {
         bail!("table {} is not declared as a variable", table_name.name);
     };
 
-    let Some(init) = &declarator.init else {
-        bail!("table {} has no initializer", table_name.name);
+    // Determine the effective initializer: either the declarator's init expression
+    // or a single deferred assignment's right-hand side.
+    let init = if let Some(init) = &declarator.init {
+        // Table has an initializer — reject any writes (reassignment).
+        ensure!(
+            !script
+                .scoping
+                .get_resolved_references(symbol)
+                .any(|reference| reference.is_write()),
+            "table {} is reassigned",
+            table_name.name
+        );
+        init
+    } else {
+        // No initializer — look for exactly one deferred assignment.
+        let writes = script
+            .scoping
+            .get_resolved_references(symbol)
+            .filter(|reference| reference.is_write())
+            .collect::<Vec<_>>();
+        let [write] = writes.as_slice() else {
+            if writes.is_empty() {
+                bail!("table {} has no initializer", table_name.name);
+            } else {
+                bail!("table {} is reassigned", table_name.name);
+            }
+        };
+        let node = script.nodes.get_node(write.node_id());
+        let AstKind::AssignmentExpression(assignment) =
+            script.nodes.parent_node(node.id()).kind()
+        else {
+            bail!("table {} has no initializer", table_name.name);
+        };
+        &assignment.right
     };
+
+    ensure!(
+        !table_mutated(script, symbol),
+        "table {} is mutated",
+        table_name.name
+    );
 
     let Expression::ArrayExpression(array) = init else {
         bail!("table {} is not initialized with an array literal", table_name.name);
@@ -3198,5 +3228,119 @@ mod tests {
         );
         let result = extract_array_handlers_from(&source);
         assert!(result.is_err(), "multiple dispatch sites must be rejected: {source}");
+    }
+
+    /// Helper: generates source with deferred table assignment (`var IY; ... IY = [...]`).
+    fn deferred_array_dispatch_source(table_init: &str, dispatch_body: &str) -> String {
+        format!(
+            "function f(O) {{ class M {{}} \
+             var IY; \
+             function run(m, pc, key, cells) {{ dispatch(m); }} \
+             function dispatch(m, pc) {{ {dispatch_body} }} \
+             function handlerA(m) {{}} \
+             function handlerB(m) {{}} \
+             function handlerC(m) {{}} \
+             IY = {table_init}; \
+             O.vlJM8 = function(p) {{ return run(new M(p), 0, 238, []); }}; }}"
+        )
+    }
+
+    #[test]
+    fn array_dispatch_deferred_assignment_resolves_table() {
+        // BuyTea pattern: `var IY; ... IY = [handlerA, handlerB]` deferred assignment.
+        let source = deferred_array_dispatch_source(
+            "[handlerA, handlerB]",
+            "for (;;) { (0, IY[pc])(m); }",
+        );
+        let result = extract_array_handlers_from(&source);
+        assert!(
+            result.is_ok(),
+            "deferred assignment should resolve table: {source}"
+        );
+        let map = result.unwrap();
+        assert_eq!(map.len(), 2);
+    }
+
+    #[test]
+    fn array_dispatch_deferred_assignment_rejects_multiple_writes() {
+        // Multiple deferred writes to the table must be rejected.
+        let source = format!(
+            "function f(O) {{ class M {{}} \
+             var IY; \
+             function run(m, pc, key, cells) {{ dispatch(m); }} \
+             function dispatch(m, pc) {{ for (;;) {{ (0, IY[pc])(m); }} }} \
+             function handlerA(m) {{}} \
+             function handlerB(m) {{}} \
+             IY = [handlerA]; \
+             IY = [handlerA, handlerB]; \
+             O.vlJM8 = function(p) {{ return run(new M(p), 0, 238, []); }}; }}"
+        );
+        let result = extract_array_handlers_from(&source);
+        assert!(
+            result.is_err(),
+            "multiple deferred writes must be rejected: {source}"
+        );
+    }
+
+    #[test]
+    fn array_dispatch_deferred_assignment_rejects_non_array() {
+        // Deferred assignment with non-array value must be rejected.
+        let source = deferred_array_dispatch_source(
+            "getTable()",
+            "for (;;) { (0, IY[pc])(m); }",
+        );
+        let result = extract_array_handlers_from(&source);
+        assert!(
+            result.is_err(),
+            "deferred non-array assignment must be rejected: {source}"
+        );
+    }
+
+    #[test]
+    fn array_dispatch_deferred_assignment_rejects_spread() {
+        // Deferred assignment with spread elements must be rejected.
+        let source = deferred_array_dispatch_source(
+            "[...handlers]",
+            "for (;;) { (0, IY[pc])(m); }",
+        );
+        let result = extract_array_handlers_from(&source);
+        assert!(
+            result.is_err(),
+            "deferred spread elements must be rejected: {source}"
+        );
+    }
+
+    #[test]
+    fn array_dispatch_deferred_assignment_rejects_elision() {
+        // Deferred assignment with elision must be rejected.
+        let source = deferred_array_dispatch_source(
+            "[handlerA, , handlerC]",
+            "for (;;) { (0, IY[pc])(m); }",
+        );
+        let result = extract_array_handlers_from(&source);
+        assert!(
+            result.is_err(),
+            "deferred elision must be rejected: {source}"
+        );
+    }
+
+    #[test]
+    fn array_dispatch_initialized_table_still_rejects_reassignment() {
+        // A table with an initializer must still reject any writes.
+        let source = format!(
+            "function f(O) {{ class M {{}} \
+             var IY = [handlerA, handlerB]; \
+             function run(m, pc, key, cells) {{ dispatch(m); }} \
+             function dispatch(m, pc) {{ for (;;) {{ (0, IY[pc])(m); }} }} \
+             function handlerA(m) {{}} \
+             function handlerB(m) {{}} \
+             IY = [handlerA]; \
+             O.vlJM8 = function(p) {{ return run(new M(p), 0, 238, []); }}; }}"
+        );
+        let result = extract_array_handlers_from(&source);
+        assert!(
+            result.is_err(),
+            "initialized table with reassignment must be rejected: {source}"
+        );
     }
 }
