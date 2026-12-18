@@ -13,6 +13,11 @@ on:
         required: false
         default: false
         type: boolean
+      v8_reference:
+        description: "Run the authorized maintenance-only V8 differential reference"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -30,6 +35,13 @@ jobs:
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5
       - name: Run offline canary and workflow tests
         run: uv run --extra dev pytest tests/profile_lab/test_native_buytea_canary.py -v
+      - name: Run differential instrumentation and sanitizer tests
+        run: |
+          npm install --prefix .agents/differential --ignore-scripts --no-audit --no-fund
+          node .agents/differential/test_instrument.cjs
+          node .agents/differential/rewrite_command.cjs .agents/differential/sample.js -o .agents/differential/sample.instrumented.js
+          node --check .agents/differential/sample.instrumented.js
+          uv run --extra dev pytest tests/profile_lab/test_v8_trace_sanitizer.py -v
 
   native-canary:
     name: Authorized Native BuyTea ChallengePage Canary
@@ -84,3 +96,40 @@ jobs:
           else
             uv run python -m tools.profile_lab.native_buytea_canary --execute --timeout 120 2>/dev/null
           fi
+
+  v8-reference:
+    name: Authorized V8 Differential Reference
+    runs-on: ubuntu-latest
+    needs: [offline-tests]
+    if: inputs.v8_reference == true
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          repository: proofofbots/cloudflare-challenge-solver
+          path: reference-solver
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5
+      - name: Install V8 build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake clang libclang-dev pkg-config
+          rustup toolchain install stable
+      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6  # v2.7.8
+        with:
+          cache-on-failure: false
+      - name: Build the maintenance V8 reference runner
+        run: cargo build --release --locked --manifest-path reference-solver/Cargo.toml --bin cf-solve
+      - name: Install the pinned AST instrumentation dependency
+        run: npm install --prefix .agents/differential --ignore-scripts --no-audit --no-fund
+      - name: Execute and sanitize the authorized V8 reference trace
+        env:
+          CF_REWRITE_CMD: node .agents/differential/rewrite_command.cjs
+          CF_DEBUG: "1"
+        run: |
+          set +e
+          reference-solver/target/release/cf-solve https://challenge.buytea.xyz/resources/js-protected --minimal --wait 60 > maintenance-output.txt 2>&1
+          solver_status=$?
+          set -e
+          uv run --extra dev python -m tools.profile_lab.v8_trace_sanitizer maintenance-output.txt --output v8-trace.json
+          printf 'reference_exit=%s\n' "$solver_status"
