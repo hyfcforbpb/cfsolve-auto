@@ -3279,14 +3279,14 @@ mod tests {
     #[test]
     fn array_dispatch_deferred_assignment_rejects_multiple_writes() {
         // Multiple deferred writes to the table must be rejected.
-        let source = r#"function f(O) { class M {} \
-             var IY; \
-             function run(m, pc, key, cells) { dispatch(m); } \
-             function dispatch(m, pc) { for (;;) { (0, IY[pc])(m); } } \
-             function handlerA(m) {} \
-             function handlerB(m) {} \
-             IY = [handlerA]; \
-             IY = [handlerA, handlerB]; \
+        let source = r#"function f(O) { class M {}
+             var IY;
+             function run(m, pc, key, cells) { dispatch(m); }
+             function dispatch(m, pc) { for (;;) { (0, IY[pc])(m); } }
+             function handlerA(m) {}
+             function handlerB(m) {}
+             IY = [handlerA];
+             IY = [handlerA, handlerB];
              O.vlJM8 = function(p) { return run(new M(p), 0, 238, []); }; }"#;
         let result = extract_array_handlers_from(source);
         assert!(
@@ -3340,13 +3340,13 @@ mod tests {
     #[test]
     fn array_dispatch_initialized_table_still_rejects_reassignment() {
         // A table with an initializer must still reject any writes.
-        let source = r#"function f(O) { class M {} \
-             var IY = [handlerA, handlerB]; \
-             function run(m, pc, key, cells) { dispatch(m); } \
-             function dispatch(m, pc) { for (;;) { (0, IY[pc])(m); } } \
-             function handlerA(m) {} \
-             function handlerB(m) {} \
-             IY = [handlerA]; \
+        let source = r#"function f(O) { class M {}
+             var IY = [handlerA, handlerB];
+             function run(m, pc, key, cells) { dispatch(m); }
+             function dispatch(m, pc) { for (;;) { (0, IY[pc])(m); } }
+             function handlerA(m) {}
+             function handlerB(m) {}
+             IY = [handlerA];
              O.vlJM8 = function(p) { return run(new M(p), 0, 238, []); }; }"#;
         let result = extract_array_handlers_from(source);
         assert!(
