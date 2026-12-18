@@ -1,0 +1,92 @@
+"""Validate and summarize maintenance-only V8 differential traces.
+
+Raw V8 logs and scripts never leave the runner. Only fixed-shape integer events
+and aggregate counts are printed. This module has no production runtime role.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+MARKER = "__CF_TRACE__"
+MAX_EVENTS = 4096
+EVENT_KINDS = frozenset({1, 2, 3})
+VALUE_KINDS = frozenset(range(9))
+
+
+class TraceError(ValueError):
+    """The input contains no valid trace or violates the fixed event schema."""
+
+
+def _event(value: Any) -> list[int]:
+    if not isinstance(value, list) or len(value) != 6:
+        raise TraceError("event shape")
+    if any(type(item) is not int or item < 0 for item in value):
+        raise TraceError("event integer")
+    seq, kind, target, key, result, argc = value
+    if kind not in EVENT_KINDS or target not in VALUE_KINDS or result not in VALUE_KINDS:
+        raise TraceError("event vocabulary")
+    if key > 0xFFFFFFFF or argc > 64:
+        raise TraceError("event bounds")
+    return [seq, kind, target, key, result, argc]
+
+
+def parse_log(text: str) -> list[dict[str, Any]]:
+    scripts: list[dict[str, Any]] = []
+    for line in text.splitlines():
+        if MARKER not in line:
+            continue
+        try:
+            payload = json.loads(line.split(MARKER, 1)[1])
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise TraceError("trace json") from exc
+        if not isinstance(payload, dict):
+            raise TraceError("trace object")
+        events = payload.get("events")
+        truncated = payload.get("truncated")
+        if not isinstance(events, list) or len(events) > MAX_EVENTS or type(truncated) is not bool:
+            raise TraceError("trace bounds")
+        validated = [_event(event) for event in events]
+        if [event[0] for event in validated] != list(range(len(validated))):
+            raise TraceError("trace sequence")
+        scripts.append({"events": validated, "truncated": truncated})
+    if not scripts:
+        raise TraceError("trace missing")
+    return scripts
+
+
+def summary(scripts: list[dict[str, Any]]) -> dict[str, Any]:
+    kinds = Counter(event[1] for script in scripts for event in script["events"])
+    first = next((event for script in scripts for event in script["events"]), None)
+    return {
+        "status": "OBSERVED",
+        "scripts": len(scripts),
+        "events": sum(len(script["events"]) for script in scripts),
+        "truncated": any(script["truncated"] for script in scripts),
+        "kind_counts": {str(kind): kinds[kind] for kind in sorted(kinds)},
+        "first_event": first,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("log", type=Path)
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+    try:
+        scripts = parse_log(args.log.read_text(encoding="utf-8"))
+        if args.output:
+            args.output.write_text(json.dumps({"scripts": scripts}, separators=(",", ":")), encoding="utf-8")
+        print(json.dumps(summary(scripts), separators=(",", ":")))
+        return 0
+    except (TraceError, OSError):
+        print('{"status":"FAILED","category":"invalid_trace"}')
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
