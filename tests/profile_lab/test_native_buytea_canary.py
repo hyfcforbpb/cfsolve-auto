@@ -283,6 +283,13 @@ class TestFlowShapesParser:
             ("dispatch cases call no handler", "dispatch_trailing_case"),
             ("opcode 4 has two dispatch cases", "dispatch_duplicate_opcode"),
             ("a dispatch case is not an opcode", "dispatch_opcode"),
+            ("the VM class has no constructor", "constructor_missing"),
+            ("the VM constructor keys 2 values by symbol", "constructor_symbols"),
+            ("the VM constructor sets no program counter register", "constructor_pc"),
+            ("the VM constructor sets no dispatch key register", "constructor_key"),
+            ("the VM constructor sets no this.pc", "constructor_field_missing"),
+            ("the VM constructor's this.pc is not a register", "constructor_field_type"),
+            ("the VM's registers use 2 masks", "constructor_masks"),
         ],
     )
     def test_dispatch_substages(self, message: str, stage: str) -> None:
@@ -331,7 +338,7 @@ class TestFailureStages:
     def test_fixed_stage_labels(self) -> None:
         canary = _import_canary()
         for message, expected in [
-            ("the VM class has no constructor", "constructor"),
+            ("the VM class has no constructor", "constructor_missing"),
             ("the dispatch loop has no handler switch", "dispatch_handler_switch"),
             ("the initial VM program does not build the key transform x", "key_transform"),
             ("the script has no payload template", "payload_template"),
