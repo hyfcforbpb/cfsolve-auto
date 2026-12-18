@@ -241,7 +241,9 @@ class TestFlowShapesParser:
             ("a dispatch case is not a number", "dispatch_case_label"),
             ("dispatch case 4 calls no handler", "dispatch_handler_call"),
             ("no handler function arbitrary", "dispatch_handler"),
-            ("the dispatch loop has no switch", "dispatch_loop"),
+            ("the dispatch loop has no switch", "dispatch_loop_shape"),
+            ("the dispatch loop has no handler switch", "dispatch_handler_switch"),
+            ("run function calls no dispatch loop with the machine", "dispatch_call"),
             ("dispatch case 4 calls no named handler", "dispatch_callee"),
             ("dispatch case 4 does not pass the machine to f", "dispatch_machine_argument"),
             ("dispatch case 4 passes a non-numeric constant to f", "dispatch_extra_argument"),
@@ -297,7 +299,7 @@ class TestFailureStages:
         canary = _import_canary()
         for message, expected in [
             ("the VM class has no constructor", "constructor"),
-            ("the dispatch loop has no handler switch", "dispatch"),
+            ("the dispatch loop has no handler switch", "dispatch_handler_switch"),
             ("the initial VM program does not build the key transform x", "key_transform"),
             ("the script has no payload template", "payload_template"),
             ("expected one custom base64 alphabet", "codec"),
