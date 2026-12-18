@@ -74,10 +74,13 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y gdb
             shopt -s globstar nullglob
-            debug_symbols=(target/**/lib_native.so)
+            debug_symbols=(target/**/*native*.so)
             installed_native=(.venv/lib/python3.*/site-packages/cfsolve_auto_native/_native*.so)
-            test "${#debug_symbols[@]}" -eq 1
+            printf 'debug_symbols=%s\n' "${debug_symbols[*]}"
+            printf 'installed_native=%s\n' "${installed_native[*]}"
+            test "${#debug_symbols[@]}" -gt 0
             test "${#installed_native[@]}" -eq 1
+            file "${debug_symbols[0]}"
             cp "${debug_symbols[0]}" "${installed_native[0]}"
             gdb -q -batch -ex run -ex "thread apply all bt 24" --args .venv/bin/python -m tools.profile_lab.native_buytea_canary --execute --timeout 120
           else
