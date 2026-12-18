@@ -43,6 +43,7 @@ SHAPE_FIELDS = (
     "failures_total",
     "past_end",
     "undecoded",
+    "undecoded_kind",
     "no_handler",
     "no_handler_opcode",
     "faults",
