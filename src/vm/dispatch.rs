@@ -184,7 +184,7 @@ mod tests {
         let Statement::FunctionDeclaration(function) = &script.program.body[0] else {
             panic!("expected dispatch declaration");
         };
-        let function = script.lend(function, AstKind::as_function);
+        let function = script.lend(&**function, AstKind::as_function);
         let dispatch = Dispatch::from_loop(
             script,
             &DispatchLoop { function, arguments: vec![Argument::Machine] },
