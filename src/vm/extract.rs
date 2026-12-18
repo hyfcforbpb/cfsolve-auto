@@ -434,7 +434,9 @@ impl<'a> Visit<'a> for DispatchCall<'_, 'a> {
         };
         let switched = target
             .filter(|function| first_switch_in(function).is_some())
-            .or_else(|| target.and_then(|wrapper| forwarded_dispatch(script, functions, wrapper)));
+            .or_else(|| {
+                target.and_then(|wrapper| forwarded_dispatch(self.script, self.functions, wrapper))
+            });
         self.shapes.plain_targets +=
             usize::from(machine_arg && target.is_some() && switched.is_none());
         if self.found.is_none()
