@@ -902,7 +902,7 @@ fn handlers_from_array<'a>(
             ArrayExpressionElement::Elision(_) | ArrayExpressionElement::SpreadElement(_) => {
                 unreachable!("resolve_table_array rejects holes and spreads")
             }
-            element => element.as_expression(),
+            element => element.as_expression().context("array table entry is empty")?,
         };
         let function = match expression {
             Expression::Identifier(name) => {
@@ -914,8 +914,8 @@ fn handlers_from_array<'a>(
                     })?;
                 HandlerFunction::Function(function)
             }
-            Expression::FunctionExpression(function) => HandlerFunction::Function(function),
-            Expression::ArrowFunctionExpression(arrow) => HandlerFunction::Arrow(arrow),
+            Expression::FunctionExpression(function) => HandlerFunction::Function(&**function),
+            Expression::ArrowFunctionExpression(arrow) => HandlerFunction::Arrow(&**arrow),
             _ => bail!("invalid table entry at index {index}: not a function"),
         };
         let handler = Handler {
@@ -1011,7 +1011,7 @@ fn detached_array_call<'a>(
     let MemberExpression::ComputedMemberExpression(computed) = member else {
         return None;
     };
-    let Expression::Identifier(table) = computed.object() else {
+    let Expression::Identifier(table) = &computed.object else {
         return None;
     };
     let Expression::Identifier(index) = &computed.expression else {
@@ -1022,7 +1022,7 @@ fn detached_array_call<'a>(
     }
     Some(ArrayDispatchCall {
         call,
-        table,
+        table: &**table,
         index: &computed.expression,
     })
 }
@@ -1072,7 +1072,7 @@ pub(crate) fn resolve_table_array<'a>(
             _ => {}
         }
     }
-    Ok(array)
+    Ok(&**array)
 }
 
 /// Finds writes to table elements and calls to array methods that mutate the table in place.
