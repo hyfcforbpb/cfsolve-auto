@@ -68,6 +68,8 @@ pub(crate) struct Run<'ast, 'session> {
     /// Copies isolate session objects; absent while building the session.
     copies: Option<Copies<'ast>>,
     pub(super) frames: Vec<Frame<'ast>>,
+    /// Nested invocations, bounded to prevent recursion from overflowing the native stack.
+    pub(super) call_depth: usize,
     /// Scope of setup and of functions declared beside the class. After setup, those functions
     /// resolve through session bindings.
     pub(super) setup: Option<Scope<'ast>>,
@@ -305,6 +307,7 @@ impl<'ast, 'session> Run<'ast, 'session> {
             unavailable: Cow::Borrowed(&session.unavailable),
             copies,
             frames: Vec::new(),
+            call_depth: 0,
             setup: None,
             closed: Vec::new(),
             effects: Vec::new(),

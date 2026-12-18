@@ -16,6 +16,8 @@ use crate::vm::output::Term;
 use crate::vm::value::{Callable, Env, Scope, Value};
 use crate::vm::{HashMap, extract};
 
+const MAXIMUM_CALL_DEPTH: usize = 128;
+
 impl<'ast> Run<'ast, '_> {
     /// Creates a function capturing its current scope, such as a closure factory's machine and
     /// layout.
@@ -107,6 +109,21 @@ impl<'ast> Run<'ast, '_> {
     }
 
     pub(crate) fn invoke(
+        &mut self,
+        callable: &Callable<'ast>,
+        this: Value<'ast>,
+        arguments: Vec<Value<'ast>>,
+    ) -> Evaluation<'ast, Value<'ast>> {
+        if self.call_depth >= MAXIMUM_CALL_DEPTH {
+            return Err(Stop::unsupported("maximum script call depth"));
+        }
+        self.call_depth += 1;
+        let result = self.invoke_inner(callable, this, arguments);
+        self.call_depth -= 1;
+        result
+    }
+
+    fn invoke_inner(
         &mut self,
         callable: &Callable<'ast>,
         this: Value<'ast>,
@@ -364,63 +381,6 @@ impl<'ast> Run<'ast, '_> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::js::ast::ParsedScript;
-    use crate::vm::session::Session;
-    use oxc::ast::AstKind;
-
-    const RECURSIVE_CHILD: &str = "CFSOLVE_RECURSIVE_CALL_CHILD";
-
-    #[test]
-    fn recursive_script_calls_fail_closed_at_the_depth_limit() {
-        if std::env::var_os(RECURSIVE_CHILD).is_none() {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "vm::interpret::call::tests::recursive_script_calls_fail_closed_at_the_depth_limit",
-                    "--exact",
-                    "--nocapture",
-                ])
-                .env(RECURSIVE_CHILD, "1")
-                .status()
-                .unwrap();
-            assert!(status.success(), "recursive child crashed or rejected the depth guard: {status}");
-            return;
-        }
-        let parsed = ParsedScript::parse("t", "function recurse() { return recurse(); }").unwrap();
-        let script = parsed.script();
-        let Statement::FunctionDeclaration(function) = &script.program.body[0] else {
-            panic!("expected recursive function declaration");
-        };
-        let function = script.lend(&**function, AstKind::as_function);
-        let session = Session::empty(script);
-        let mut run = Run::new(&session, &[], Vec::new(), None);
-        let recursive = Value::function(Callable::Script {
-            name: Some("recurse"),
-            function,
-            scope: None,
-        });
-        let scope = Env::scope(
-            HashMap::from_iter([(Binding::Global("recurse"), recursive)]),
-            None,
-        );
-        let callable = Callable::Script {
-            name: Some("recurse"),
-            function,
-            scope: Some(scope),
-        };
-        let outcome = run.invoke(&callable, Value::Undefined, Vec::new());
-        let Err(stop) = outcome else {
-            panic!("recursive call unexpectedly returned a value");
-        };
-        match *stop {
-            Stop::Unsupported(reason) => assert_eq!(reason, "maximum script call depth"),
-            Stop::Throw(_) => panic!("recursive call threw instead of reaching the depth guard"),
-        }
-    }
-}
-
 /// Identifies a string record: the program, then numbers and arrays of numbers. A program's
 /// records with the same contents decrypt to the same string.
 fn record_key(record: &Value<'_>) -> Option<RecordKey> {
@@ -478,4 +438,61 @@ fn declared(routine: Routine<'_>) -> usize {
         .iter()
         .map(|declaration| count(declaration));
     statements.chain(declarations).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::js::ast::ParsedScript;
+    use crate::vm::session::Session;
+    use oxc::ast::AstKind;
+
+    const RECURSIVE_CHILD: &str = "CFSOLVE_RECURSIVE_CALL_CHILD";
+
+    #[test]
+    fn recursive_script_calls_fail_closed_at_the_depth_limit() {
+        if std::env::var_os(RECURSIVE_CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "vm::interpret::call::tests::recursive_script_calls_fail_closed_at_the_depth_limit",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env(RECURSIVE_CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "recursive child crashed or rejected the depth guard: {status}");
+            return;
+        }
+        let parsed = ParsedScript::parse("t", "function recurse() { return recurse(); }").unwrap();
+        let script = parsed.script();
+        let Statement::FunctionDeclaration(function) = &script.program.body[0] else {
+            panic!("expected recursive function declaration");
+        };
+        let function = script.lend(&**function, AstKind::as_function);
+        let session = Session::empty(script);
+        let mut run = Run::new(&session, &[], Vec::new(), None);
+        let recursive = Value::function(Callable::Script {
+            name: Some("recurse"),
+            function,
+            scope: None,
+        });
+        let scope = Env::scope(
+            HashMap::from_iter([(Binding::Global("recurse"), recursive)]),
+            None,
+        );
+        let callable = Callable::Script {
+            name: Some("recurse"),
+            function,
+            scope: Some(scope),
+        };
+        let outcome = run.invoke(&callable, Value::Undefined, Vec::new());
+        let Err(stop) = outcome else {
+            panic!("recursive call unexpectedly returned a value");
+        };
+        match *stop {
+            Stop::Unsupported(reason) => assert_eq!(reason, "maximum script call depth"),
+            Stop::Throw(_) => panic!("recursive call threw instead of reaching the depth guard"),
+        }
+    }
 }
