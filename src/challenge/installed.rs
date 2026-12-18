@@ -199,6 +199,30 @@ fn number(frame: &Frame<Held>, term: &Term) -> Option<f64> {
 fn unfollowed_kind(reason: &str) -> u8 {
     if reason == "maximum script call depth" {
         1
+    } else if reason.starts_with("array member") {
+        10
+    } else if reason.starts_with("array method") {
+        11
+    } else if reason.starts_with("global member") {
+        12
+    } else if reason.starts_with("machine member") {
+        13
+    } else if reason.starts_with("function member") {
+        14
+    } else if reason.starts_with("register file member") {
+        15
+    } else if reason.starts_with("program member") {
+        16
+    } else if reason.starts_with("map member") {
+        17
+    } else if reason.starts_with("set member") {
+        18
+    } else if reason.starts_with("member of a primitive") {
+        19
+    } else if reason.starts_with("object key") {
+        20
+    } else if reason.starts_with("cell member") {
+        21
     } else if reason.contains("member") {
         2
     } else if reason.contains("function") {
