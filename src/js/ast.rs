@@ -472,7 +472,7 @@ pub(crate) fn direct_call<'b, 'a>(
     expression: &'b Expression<'a>,
 ) -> Option<(&'b IdentifierReference<'a>, &'b [Argument<'a>])> {
     match expression {
-        Expression::CallExpression(call) => direct_callee(call).map(|callee| (callee, &call.arguments)),
+        Expression::CallExpression(call) => direct_callee(call).map(|callee| (callee, &call.arguments[..])),
         _ => None,
     }
 }
