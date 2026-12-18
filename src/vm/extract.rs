@@ -914,8 +914,8 @@ fn handlers_from_array<'a>(
                     })?;
                 HandlerFunction::Function(function)
             }
-            Expression::FunctionExpression(function) => HandlerFunction::Function(&**function),
-            Expression::ArrowFunctionExpression(arrow) => HandlerFunction::Arrow(&**arrow),
+            Expression::FunctionExpression(function) => HandlerFunction::Function(function),
+            Expression::ArrowFunctionExpression(arrow) => HandlerFunction::Arrow(arrow),
             _ => bail!("invalid table entry at index {index}: not a function"),
         };
         let handler = Handler {
@@ -958,9 +958,7 @@ pub(crate) fn array_dispatch_call<'a>(
         fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
             let call = self.script.lend(call, AstKind::as_call_expression);
             if let Some(candidate) = detached_array_call(self.script, call, self.machine) {
-                if self.found.replace(candidate).is_some() {
-                    self.ambiguous = true;
-                }
+                self.ambiguous |= self.found.replace(candidate).is_some();
             }
             walk::walk_call_expression(self, call);
         }
@@ -1022,7 +1020,7 @@ fn detached_array_call<'a>(
     }
     Some(ArrayDispatchCall {
         call,
-        table: &**table,
+        table,
         index: &computed.expression,
     })
 }
@@ -1072,7 +1070,7 @@ pub(crate) fn resolve_table_array<'a>(
             _ => {}
         }
     }
-    Ok(&**array)
+    Ok(array)
 }
 
 /// Finds writes to table elements and calls to array methods that mutate the table in place.
