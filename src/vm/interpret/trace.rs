@@ -125,6 +125,7 @@ impl Trace {
     }
 
     /// Returns the recorded events.
+    #[allow(dead_code)]
     pub(super) fn events(&self) -> &[TraceEvent] {
         &self.events
     }
@@ -136,6 +137,7 @@ impl Trace {
 
     /// Returns a fixed-shape summary string for differential comparison.
     /// Format: seq:kind:target:keyhash:value:argc:site;
+    #[allow(dead_code)]
     pub(super) fn summary(&self) -> String {
         use std::fmt::Write;
         let mut out = String::with_capacity(self.events.len() * 32);

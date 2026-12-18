@@ -154,6 +154,7 @@ fn trace_function_apply() {
     let args = Value::array(vec![Value::Number(1.0), Value::Number(2.0)]);
     let apply = Callable::Builtin(crate::vm::interpret::Builtin::Apply);
     let result = run.invoke(&apply, Value::Undefined, vec![Value::function(function), args]);
+    assert!(result.is_ok());
 
     // Should have Get event for apply and Call event
     let events = run.trace.events();
@@ -220,6 +221,7 @@ fn trace_error_path() {
         scope: None,
     };
     let result = run.invoke(&function, Value::Undefined, vec![Value::Number(42.0)]);
+    assert!(result.is_err());
 
     // Should have recorded the error with value tag 255
     let events = run.trace.events();
