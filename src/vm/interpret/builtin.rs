@@ -459,6 +459,15 @@ pub(super) fn member<'a>(object: &str, name: &str) -> Value<'a> {
     if let Some(builtin) = builtin_at(object, name) {
         return Value::function(Callable::Builtin(builtin));
     }
+    const MAX_FLAT_GLOBAL_PATH: usize = 1024;
+    if !object.is_empty()
+        && object.len().saturating_add(name.len()).saturating_add(1) > MAX_FLAT_GLOBAL_PATH
+    {
+        return Value::symbolic(Term::Get(
+            Box::new(Term::Global(object.to_owned())),
+            Box::new(Term::Const(Constant::String(name.to_owned()))),
+        ));
+    }
     let path = match object {
         "" => name.to_owned(),
         object => format!("{object}.{name}"),
