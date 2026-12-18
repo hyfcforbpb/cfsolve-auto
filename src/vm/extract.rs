@@ -1714,6 +1714,59 @@ mod tests {
         );
     }
 
+    fn forwarding_dispatch_source(wrapper_body: &str) -> String {
+        format!(
+            r#"function f(O) {{
+                class M {{}}
+                function run(m, pc, key, cells) {{
+                    var regs, index, program;
+                    regs = m.R;
+                    index = m.P;
+                    write(regs, m.C, cells);
+                    program = read(regs, index);
+                    wrapper(m, regs, program);
+                }}
+                function wrapper(m, regs, program) {{ {wrapper_body} }}
+                function dispatch(m, regs, program) {{
+                    switch (x) {{ case 0: handlerA(m); break; }}
+                }}
+                function handlerA(m) {{}}
+                function read(regs, index) {{ return regs[index]; }}
+                function write(regs, index, value) {{ regs[index] = value; }}
+                O.vlJM8 = function(p) {{ return run(new M(p), 0, 238, []); }};
+            }}"#
+        )
+    }
+
+    #[test]
+    fn dispatch_call_follows_exact_forwarding_wrapper() {
+        let source = forwarding_dispatch_source("return dispatch(m, regs, program);");
+        let parsed = ParsedScript::parse("t", &source).unwrap();
+        let script = parsed.script();
+        let found = find(script).unwrap();
+        let functions = functions(&found.body.statements);
+        let run = run_function(script, &functions, found.run)
+            .expect("an exact forwarding wrapper must lead to the dispatch loop");
+        assert_eq!(run.dispatch.function.id.as_ref().unwrap().name, "dispatch");
+        assert_eq!(
+            run.dispatch.arguments,
+            [Argument::Machine, Argument::Registers, Argument::Program]
+        );
+    }
+
+    #[test]
+    fn dispatch_call_rejects_nonforwarding_wrapper() {
+        let source = forwarding_dispatch_source("return dispatch(regs, regs, program);");
+        let parsed = ParsedScript::parse("t", &source).unwrap();
+        let script = parsed.script();
+        let found = find(script).unwrap();
+        let functions = functions(&found.body.statements);
+        assert!(
+            run_function(script, &functions, found.run).is_err(),
+            "a wrapper that changes argument order or roles is not transparent"
+        );
+    }
+
     /// Helper: builds a script with a dispatch switch and returns the parsed
     /// pieces needed to call `extract::handlers`.
     fn dispatch_source(switch_body: &str) -> String {
