@@ -23,7 +23,7 @@ def test_valid_trace_summary_and_no_raw_log_text() -> None:
     assert result["kind_counts"] == {"1": 1, "2": 1}
     assert result["first_event"] == [0, 2, 6, 123, 7, 1]
     assert result["last_event"] == [1, 1, 6, 456, 3, 0]
-    assert result["last_events"] == [[1, 1, 6, 456, 3, 0]]
+    assert result["last_events"] == [[0, 2, 6, 123, 7, 1], [1, 1, 6, 456, 3, 0]]
     assert result["script_summaries"][0]["last_event"] == [1, 1, 6, 456, 3, 0]
     serialized = json.dumps(result)
     assert "raw-cookie-value" not in serialized
