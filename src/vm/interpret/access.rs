@@ -8,6 +8,7 @@ use oxc::syntax::operator::BinaryOperator;
 use super::builtin::{self, Builtin};
 use super::run::{Evaluation, Run, Stop};
 use super::semantics;
+use super::trace;
 use crate::js;
 use crate::vm::convert::{self, MAXIMUM_LENGTH};
 use crate::vm::output::{Constant, Effect, Term};
@@ -93,6 +94,24 @@ impl<'key> Key<'key, '_> {
 
 impl<'ast> Run<'ast, '_> {
     pub(super) fn get(
+        &mut self,
+        object: &Value<'ast>,
+        key: &Key<'_, 'ast>,
+    ) -> Evaluation<'ast, Value<'ast>> {
+        let result = self.get_inner(object, key);
+        if self.trace.enabled() {
+            let target = trace::value_tag(object) as u64;
+            let keyhash = key.text().map(trace::stable_hash).unwrap_or(0);
+            let value = match &result {
+                Ok(value) => trace::value_tag(value),
+                Err(_) => 255,
+            };
+            self.trace.get(target, keyhash, value);
+        }
+        result
+    }
+
+    fn get_inner(
         &mut self,
         object: &Value<'ast>,
         key: &Key<'_, 'ast>,
@@ -238,6 +257,25 @@ impl<'ast> Run<'ast, '_> {
     }
 
     pub(super) fn set(
+        &mut self,
+        object: &Value<'ast>,
+        key: &Key<'_, 'ast>,
+        value: Value<'ast>,
+    ) -> Evaluation<'ast, ()> {
+        let result = self.set_inner(object, key, value.clone());
+        if self.trace.enabled() {
+            let target = trace::value_tag(object) as u64;
+            let keyhash = key.text().map(trace::stable_hash).unwrap_or(0);
+            let value = match &result {
+                Ok(_) => trace::value_tag(&value),
+                Err(_) => 255,
+            };
+            self.trace.set(target, keyhash, value);
+        }
+        result
+    }
+
+    fn set_inner(
         &mut self,
         object: &Value<'ast>,
         key: &Key<'_, 'ast>,
