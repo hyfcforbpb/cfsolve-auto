@@ -152,7 +152,8 @@ fn trace_function_apply() {
         scope: None,
     };
     let args = Value::array(vec![Value::Number(1.0), Value::Number(2.0)]);
-    let result = run.invoke(&function, Value::Undefined, vec![Value::function(function), args]);
+    let apply = Callable::Builtin(crate::vm::interpret::Builtin::Apply);
+    let result = run.invoke(&apply, Value::Undefined, vec![Value::function(function), args]);
 
     // Should have Get event for apply and Call event
     let events = run.trace.events();
