@@ -16,7 +16,7 @@ use crate::js::{JsObject, JsValue, Options, Window, json};
 use crate::listing::fold::{Frame, Known};
 use crate::listing::query;
 use crate::script::Source;
-use crate::vm::{Effect, Exit, Listing, Term};
+use crate::vm::{Cause, Effect, Exit, Failure, Listing, Term};
 
 mod audit;
 
@@ -121,7 +121,8 @@ pub fn read(source: &Source, program: &[u8], target_name: &str) -> Result<Instal
         }
     }
     audit::read(&listing, &mut installed);
-    installed.diagnostics = InstallationDiagnostics::observe(&listing, &initialization, target_name);
+    installed.diagnostics =
+        InstallationDiagnostics::observe(&listing, &initialization, target_name, program.len());
     Ok(installed)
 }
 
@@ -278,6 +279,14 @@ pub struct InstallationDiagnostics {
     pub target_known_string_calls: usize,
     pub target_unresolved_values: usize,
     pub unresolved_keys: usize,
+    pub program_bytes: usize,
+    pub failures_total: usize,
+    pub past_end: usize,
+    pub undecoded: usize,
+    pub no_handler: usize,
+    pub faults: usize,
+    pub too_many_paths: usize,
+    pub depth_limited: usize,
 }
 
 impl InstallationDiagnostics {
@@ -285,7 +294,7 @@ impl InstallationDiagnostics {
     #[must_use]
     pub fn shape_text(&self) -> String {
         format!(
-            "install_shapes=instructions_total:{},initialization_instructions:{},target_paths:{},target_initialization:{},target_window_writes:{},target_direct_calls:{},target_known_string_calls:{},target_unresolved_values:{},unresolved_keys:{}",
+            "install_shapes=instructions_total:{},initialization_instructions:{},target_paths:{},target_initialization:{},target_window_writes:{},target_direct_calls:{},target_known_string_calls:{},target_unresolved_values:{},unresolved_keys:{},program_bytes:{},failures_total:{},past_end:{},undecoded:{},no_handler:{},faults:{},too_many_paths:{},depth_limited:{}",
             self.instructions_total,
             self.initialization_instructions,
             self.target_paths,
@@ -295,6 +304,14 @@ impl InstallationDiagnostics {
             self.target_known_string_calls,
             self.target_unresolved_values,
             self.unresolved_keys,
+            self.program_bytes,
+            self.failures_total,
+            self.past_end,
+            self.undecoded,
+            self.no_handler,
+            self.faults,
+            self.too_many_paths,
+            self.depth_limited,
         )
     }
 
@@ -305,12 +322,27 @@ impl InstallationDiagnostics {
         listing: &Listing,
         initialization: &BTreeSet<u32>,
         target_name: &str,
+        program_bytes: usize,
     ) -> Self {
         let mut diag = Self {
             instructions_total: listing.instructions.len(),
             initialization_instructions: initialization.len(),
+            program_bytes,
             ..Self::default()
         };
+        for failure in &listing.failures {
+            diag.failures_total += 1;
+            match &failure.cause {
+                Cause::PastEnd => diag.past_end += 1,
+                Cause::Undecoded { reason } => {
+                    diag.undecoded += 1;
+                    diag.depth_limited += usize::from(reason == "maximum script call depth");
+                }
+                Cause::NoHandler { .. } => diag.no_handler += 1,
+                Cause::Faults { .. } => diag.faults += 1,
+                Cause::TooManyPaths { .. } => diag.too_many_paths += 1,
+            }
+        }
         let mut frame: Frame<Held> = Frame::default();
         for (&pc, instruction) in &listing.instructions {
             let in_init = initialization.contains(&pc);
@@ -435,7 +467,7 @@ mod tests {
         let text = diag.shape_text();
         assert_eq!(
             text,
-            "install_shapes=instructions_total:100,initialization_instructions:50,target_paths:3,target_initialization:2,target_window_writes:1,target_direct_calls:1,target_known_string_calls:0,target_unresolved_values:0,unresolved_keys:5"
+            "install_shapes=instructions_total:100,initialization_instructions:50,target_paths:3,target_initialization:2,target_window_writes:1,target_direct_calls:1,target_known_string_calls:0,target_unresolved_values:0,unresolved_keys:5,program_bytes:0,failures_total:0,past_end:0,undecoded:0,no_handler:0,faults:0,too_many_paths:0,depth_limited:0"
         );
         // No dynamic canary strings beyond the fixed field labels.
         assert!(!text.contains("myTransform"));
@@ -452,6 +484,45 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    #[test]
+    fn observe_counts_each_decode_failure_cause_without_source_text() {
+        let listing = Listing {
+            failures: vec![
+                Failure { pc: 0, key: 1, cause: Cause::PastEnd },
+                Failure {
+                    pc: 1,
+                    key: 2,
+                    cause: Cause::Undecoded { reason: "maximum script call depth".into() },
+                },
+                Failure { pc: 2, key: 3, cause: Cause::NoHandler { opcode: 7 } },
+                Failure {
+                    pc: 3,
+                    key: 4,
+                    cause: Cause::Faults { opcode: 8, reasons: vec!["private".into()] },
+                },
+                Failure { pc: 4, key: 5, cause: Cause::TooManyPaths { opcode: 9, limit: 64 } },
+                Failure {
+                    pc: 5,
+                    key: 6,
+                    cause: Cause::Undecoded { reason: "other private detail".into() },
+                },
+            ],
+            ..Listing::default()
+        };
+        let diag = InstallationDiagnostics::observe(&listing, &BTreeSet::new(), "target", 4096);
+        assert_eq!(diag.program_bytes, 4096);
+        assert_eq!(diag.failures_total, 6);
+        assert_eq!(diag.past_end, 1);
+        assert_eq!(diag.undecoded, 2);
+        assert_eq!(diag.no_handler, 1);
+        assert_eq!(diag.faults, 1);
+        assert_eq!(diag.too_many_paths, 1);
+        assert_eq!(diag.depth_limited, 1);
+        let text = diag.shape_text();
+        assert!(!text.contains("private"));
+        assert!(!text.contains("maximum script call depth"));
     }
 
     #[test]
@@ -549,7 +620,7 @@ mod tests {
         );
         // initialization only contains pc=0 (entry).
         let init = BTreeSet::from([0u32]);
-        let diag = InstallationDiagnostics::observe(&listing, &init, "target");
+        let diag = InstallationDiagnostics::observe(&listing, &init, "target", 0);
         assert_eq!(diag.instructions_total, 2, "total instructions in listing");
         assert_eq!(diag.initialization_instructions, 1, "only pc=0 is in initialization");
     }
@@ -570,7 +641,7 @@ mod tests {
         ));
         let listing = listing_with(vec![instruction_at(0, effects)], 0);
         let init = BTreeSet::from([0u32]);
-        let diag = InstallationDiagnostics::observe(&listing, &init, target);
+        let diag = InstallationDiagnostics::observe(&listing, &init, target, 0);
         assert_eq!(diag.target_paths, 1, "one path writes to target key");
         assert_eq!(diag.target_initialization, 1, "target write is on initialization PC");
         assert_eq!(diag.target_window_writes, 1, "target write is a window write");
@@ -594,7 +665,7 @@ mod tests {
         effects.push(window_set(string_term(target), Term::Reg(5)));
         let listing = listing_with(vec![instruction_at(0, effects)], 0);
         let init = BTreeSet::from([0u32]);
-        let diag = InstallationDiagnostics::observe(&listing, &init, target);
+        let diag = InstallationDiagnostics::observe(&listing, &init, target, 0);
         assert_eq!(diag.target_paths, 1, "one path writes to target key");
         assert_eq!(diag.target_window_writes, 1, "target write is a window write");
         assert_eq!(diag.target_direct_calls, 0, "value is Reg, not directly Term::Call");
@@ -610,7 +681,7 @@ mod tests {
         effects.push(window_set(string_term(target), Term::Reg(99)));
         let listing = listing_with(vec![instruction_at(0, effects)], 0);
         let init = BTreeSet::from([0u32]);
-        let diag = InstallationDiagnostics::observe(&listing, &init, target);
+        let diag = InstallationDiagnostics::observe(&listing, &init, target, 0);
         assert_eq!(diag.target_paths, 1, "one path writes to target key");
         assert_eq!(diag.target_window_writes, 1, "target write is a window write");
         assert_eq!(diag.target_unresolved_values, 1, "value cannot be resolved");
@@ -641,7 +712,7 @@ mod tests {
         );
         // Only pc=0 is in initialization; pc=10 is not.
         let init = BTreeSet::from([0u32]);
-        let diag = InstallationDiagnostics::observe(&listing, &init, target);
+        let diag = InstallationDiagnostics::observe(&listing, &init, target, 0);
         assert_eq!(diag.instructions_total, 2);
         assert_eq!(diag.initialization_instructions, 1);
         // target_paths counts ALL paths that write to target (even non-init).
@@ -662,7 +733,7 @@ mod tests {
         effects.push(window_set(string_term("knownKey"), string_term("value3")));
         let listing = listing_with(vec![instruction_at(0, effects)], 0);
         let init = BTreeSet::from([0u32]);
-        let diag = InstallationDiagnostics::observe(&listing, &init, "target");
+        let diag = InstallationDiagnostics::observe(&listing, &init, "target", 0);
         assert_eq!(diag.unresolved_keys, 2, "two SetProperty keys cannot be resolved");
     }
 
@@ -695,7 +766,7 @@ mod tests {
         effects.push(window_set(string_term(target), string_term("just_a_string")));
         let listing = listing_with(vec![instruction_at(0, effects)], 0);
         let init = BTreeSet::from([0u32]);
-        let diag = InstallationDiagnostics::observe(&listing, &init, target);
+        let diag = InstallationDiagnostics::observe(&listing, &init, target, 0);
         assert_eq!(diag.target_paths, 1, "one path writes to target key");
         assert_eq!(diag.target_window_writes, 1, "target write is a window write");
         assert_eq!(diag.target_direct_calls, 0, "literal is not a direct call");
@@ -718,7 +789,7 @@ mod tests {
         ));
         let listing = listing_with(vec![instruction_at(0, effects)], 0);
         let init = BTreeSet::from([0u32]);
-        let diag = InstallationDiagnostics::observe(&listing, &init, "myTransform");
+        let diag = InstallationDiagnostics::observe(&listing, &init, "myTransform", 0);
         assert_eq!(diag.target_paths, 0, "no path writes to target key");
         assert_eq!(diag.target_window_writes, 0, "no target window write");
         assert_eq!(diag.target_direct_calls, 0, "no target direct call");

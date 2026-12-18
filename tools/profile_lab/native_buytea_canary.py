@@ -28,7 +28,7 @@ DEFAULT_TIMEOUT = 120
 MIN_TIMEOUT = 1
 MAX_TIMEOUT = 300
 
-# The nine exact install_shapes fields in fixed order.
+# The exact install_shapes fields in fixed order.
 SHAPE_FIELDS = (
     "instructions_total",
     "initialization_instructions",
@@ -39,6 +39,14 @@ SHAPE_FIELDS = (
     "target_known_string_calls",
     "target_unresolved_values",
     "unresolved_keys",
+    "program_bytes",
+    "failures_total",
+    "past_end",
+    "undecoded",
+    "no_handler",
+    "faults",
+    "too_many_paths",
+    "depth_limited",
 )
 
 DISPATCH_SHAPE_FIELDS = (
@@ -179,7 +187,7 @@ def _parse_shapes(
 
 
 def parse_install_shapes(text: str | None) -> dict[str, int] | None:
-    """Extract all nine install-shape counters in their required order."""
+    """Extract all install-shape counters in their required order."""
     return _parse_shapes(text, "install_shapes", SHAPE_FIELDS)
 
 

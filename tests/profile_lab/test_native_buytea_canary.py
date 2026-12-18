@@ -30,6 +30,14 @@ EXPECTED_SHAPE_FIELDS = (
     "target_known_string_calls",
     "target_unresolved_values",
     "unresolved_keys",
+    "program_bytes",
+    "failures_total",
+    "past_end",
+    "undecoded",
+    "no_handler",
+    "faults",
+    "too_many_paths",
+    "depth_limited",
 )
 
 
@@ -135,7 +143,7 @@ class TestInstallShapesParser:
         assert result is not None
         assert result["instructions_total"] == 100
         assert result["unresolved_keys"] == 5
-        assert len(result) == 9
+        assert len(result) == len(canary.SHAPE_FIELDS)
 
     def test_valid_shapes_bracketed_real_format(self) -> None:
         """Match the actual program.rs error: 'the initial ... [install_shapes=<all9>]'."""
@@ -151,7 +159,7 @@ class TestInstallShapesParser:
         assert result["instructions_total"] == 200
         assert result["initialization_instructions"] == 80
         assert result["unresolved_keys"] == 12
-        assert len(result) == 9
+        assert len(result) == len(canary.SHAPE_FIELDS)
 
     def test_missing_field_returns_none(self) -> None:
         canary = _import_canary()
