@@ -307,6 +307,10 @@ class TestFlowShapesParser:
             ("the VM constructor sets no this.pc", "constructor_field_missing"),
             ("the VM constructor's this.pc is not a register", "constructor_field_type"),
             ("the VM's registers use 2 masks", "constructor_masks"),
+            ("the dispatch loop has no array-dispatch call", "dispatch_array_call"),
+            ("array table has spread element at index 3", "dispatch_table"),
+            ("invalid table entry at index 4: not a function", "dispatch_table_entry"),
+            ("table IY is mutated", "dispatch_table_resolution"),
         ],
     )
     def test_dispatch_substages(self, message: str, stage: str) -> None:
