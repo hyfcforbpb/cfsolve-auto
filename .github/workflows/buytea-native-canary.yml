@@ -52,6 +52,9 @@ jobs:
       - name: Build locked native wheel
         shell: bash
         run: |
+          if [ "${{ inputs.native_backtrace }}" = "true" ]; then
+            export RUSTFLAGS="${RUSTFLAGS:-} -C debuginfo=1"
+          fi
           uv sync --extra dev
           uv run --with maturin==1.16.0 maturin build --release --locked --manifest-path bindings/python/Cargo.toml --out dist
           set -- dist/*.whl
