@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,11 @@ def parse_log(text: str) -> list[dict[str, Any]]:
             raise TraceError("trace json") from exc
         if not isinstance(payload, dict):
             raise TraceError("trace object")
+        script_hash = payload.get("script_hash", "")
+        if type(script_hash) is not str or (
+            script_hash and re.fullmatch(r"[0-9a-f]{64}", script_hash) is None
+        ):
+            raise TraceError("script hash")
         events = payload.get("events")
         truncated = payload.get("truncated")
         if not isinstance(events, list) or len(events) > MAX_EVENTS or type(truncated) is not bool:
@@ -53,7 +59,7 @@ def parse_log(text: str) -> list[dict[str, Any]]:
         validated = [_event(event) for event in events]
         if [event[0] for event in validated] != list(range(len(validated))):
             raise TraceError("trace sequence")
-        scripts.append({"events": validated, "truncated": truncated})
+        scripts.append({"script_hash": script_hash, "events": validated, "truncated": truncated})
     if not scripts:
         raise TraceError("trace missing")
     return scripts
@@ -73,6 +79,7 @@ def summary(scripts: list[dict[str, Any]]) -> dict[str, Any]:
         "last_events": flattened[-16:],
         "script_summaries": [
             {
+                "script_hash": script["script_hash"],
                 "events": len(script["events"]),
                 "truncated": script["truncated"],
                 "first_event": script["events"][0] if script["events"] else None,

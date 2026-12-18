@@ -130,8 +130,9 @@ function rewrite(source) {
   return output;
 }
 
-function instrument(source) {
-  return `${RUNTIME}\n${rewrite(source)}\n;setTimeout(() => console.log('__CF_TRACE__' + JSON.stringify({ events: __trace.events, truncated: __trace.truncated })), 0);`;
+function instrument(source, options = {}) {
+  const scriptHash = options.scriptHash ?? '';
+  return `const __TRACE_SCRIPT_HASH = ${JSON.stringify(scriptHash)};\n${RUNTIME}\n${rewrite(source)}\n;setTimeout(() => console.log('__CF_TRACE__' + JSON.stringify({ script_hash: __TRACE_SCRIPT_HASH, events: __trace.events, truncated: __trace.truncated })), 0);`;
 }
 
 module.exports = { instrument };
