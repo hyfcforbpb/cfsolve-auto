@@ -223,6 +223,12 @@ fn unfollowed_kind(reason: &str) -> u8 {
         20
     } else if reason.starts_with("cell member") {
         21
+    } else if reason.starts_with("string member") {
+        22
+    } else if reason.starts_with("cells member") {
+        23
+    } else if reason.starts_with("setting a member") {
+        24
     } else if reason.contains("member") {
         2
     } else if reason.contains("function") {
