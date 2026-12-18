@@ -832,6 +832,7 @@ mod tests {
             target_known_string_calls: 0,
             target_unresolved_values: 0,
             unresolved_keys: 12,
+            ..crate::challenge::installed::InstallationDiagnostics::default()
         };
         let shape = diag.shape_text();
         let error_msg = format!(

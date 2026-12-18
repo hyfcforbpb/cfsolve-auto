@@ -16,7 +16,7 @@ use crate::js::{JsObject, JsValue, Options, Window, json};
 use crate::listing::fold::{Frame, Known};
 use crate::listing::query;
 use crate::script::Source;
-use crate::vm::{Cause, Effect, Exit, Failure, Listing, Term};
+use crate::vm::{Cause, Effect, Exit, Listing, Term};
 
 mod audit;
 
@@ -399,7 +399,7 @@ impl InstallationDiagnostics {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vm::{Constant, Instruction, Path, Position};
+    use crate::vm::{Constant, Failure, Instruction, Path, Position};
 
     #[test]
     fn unpacks_length_prefixed_names() {
@@ -463,6 +463,7 @@ mod tests {
             target_known_string_calls: 0,
             target_unresolved_values: 0,
             unresolved_keys: 5,
+            ..InstallationDiagnostics::default()
         };
         let text = diag.shape_text();
         assert_eq!(
