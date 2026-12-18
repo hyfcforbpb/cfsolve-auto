@@ -123,6 +123,13 @@ jobs:
         run: cargo build --release --locked --manifest-path reference-solver/Cargo.toml --bin cf-solve
       - name: Install the pinned AST instrumentation dependency
         run: npm install --prefix .agents/differential --ignore-scripts --no-audit --no-fund
+      - name: Execute baseline (no instrumentation) external cf-solve
+        run: |
+          set +e
+          reference-solver/target/release/cf-solve https://challenge.buytea.xyz/resources/js-protected --minimal --wait 60 > baseline-output.txt 2>&1
+          baseline_status=$?
+          set -e
+          printf 'baseline_exit=%s\n' "$baseline_status"
       - name: Execute and sanitize the authorized V8 reference trace
         env:
           CF_REWRITE_CMD: node .agents/differential/rewrite_command.cjs
