@@ -56,7 +56,11 @@ jobs:
             export RUSTFLAGS="${RUSTFLAGS:-} -C debuginfo=1"
           fi
           uv sync --extra dev
-          uv run --with maturin==1.16.0 maturin build --release --locked --manifest-path bindings/python/Cargo.toml --out dist
+          if [ "${{ inputs.native_backtrace }}" = "true" ]; then
+            uv run --with maturin==1.16.0 maturin build --locked --manifest-path bindings/python/Cargo.toml --out dist
+          else
+            uv run --with maturin==1.16.0 maturin build --release --locked --manifest-path bindings/python/Cargo.toml --out dist
+          fi
           set -- dist/*.whl
           test "$#" -eq 1
           test -f "$1"
