@@ -1869,6 +1869,46 @@ mod tests {
         assert!(text.contains("selector_targets:1"), "{text}");
     }
 
+    #[test]
+    fn dispatch_error_describes_plain_target_bodies() {
+        let source = r#"
+            function f(O) {
+                class M {}
+                function run(m, pc, key, cells) {
+                    var regs, index, program;
+                    regs = m.R;
+                    index = m.P;
+                    write(regs, m.C, cells);
+                    program = read(regs, index);
+                    labeled(m);
+                    wrapper(m);
+                    branching(m);
+                }
+                function labeled(m) { label: { switch (x) { case 0: return m; } } }
+                function wrapper(m) { return other([m], () => m); }
+                function branching(m) { if (x) { return [m]; } return [m]; }
+                function other(values, callback) { return callback(); }
+                function read(regs, index) { return regs[index]; }
+                function write(regs, index, value) { regs[index] = value; }
+                O.vlJM8 = function(p) { return run(new M(p), 0, 238, []); };
+            }
+        "#;
+        let parsed = ParsedScript::parse("t", source).unwrap();
+        let script = parsed.script();
+        let found = find(script).unwrap();
+        let functions = functions(&found.body.statements);
+        let error = run_function(script, &functions, found.run)
+            .err()
+            .expect("unrecognized target bodies must remain unsupported");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains(
+                "embedded_switches:1,returning_calls:1,array_tables:3,if_branches:1,target_functions:1"
+            ),
+            "{text}"
+        );
+    }
+
     /// Helper: builds a script with a dispatch switch and returns the parsed
     /// pieces needed to call `extract::handlers`.
     fn dispatch_source(switch_body: &str) -> String {
