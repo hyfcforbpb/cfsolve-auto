@@ -1623,6 +1623,41 @@ mod tests {
     // handlers map.  They are expected to FAIL against the current code which
     // only supports single-argument (machine-only) handler calls.
 
+    #[test]
+    fn dispatch_error_reports_machine_call_shapes() {
+        let source = r#"
+            function f(O) {
+                class M {}
+                function run(m, pc, key, cells) {
+                    var regs, index, program;
+                    regs = m.R;
+                    index = m.P;
+                    write(regs, m.C, cells);
+                    program = read(regs, index);
+                    lock[0](m.S, () => helper(m));
+                }
+                function read(regs, index) { return regs[index]; }
+                function write(regs, index, value) { regs[index] = value; }
+                function helper(m) { return m; }
+                O.vlJM8 = function(p) { return run(new M(p), 0, 238, []); };
+            }
+        "#;
+        let parsed = ParsedScript::parse("t", source).unwrap();
+        let script = parsed.script();
+        let found = find(script).unwrap();
+        let functions = functions(&found.body.statements);
+        let error = run_function(script, &functions, found.run)
+            .err()
+            .expect("member/callback-only dispatch must remain unsupported");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains(
+                "dispatch_shapes=calls:4,machine_args:1,field_args:1,direct:1,member:1,plain_targets:1,nested_functions:1"
+            ),
+            "{text}"
+        );
+    }
+
     /// Helper: builds a script with a dispatch switch and returns the parsed
     /// pieces needed to call `extract::handlers`.
     fn dispatch_source(switch_body: &str) -> String {
