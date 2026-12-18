@@ -411,10 +411,13 @@ mod tests {
             scope: Some(scope),
         };
         let outcome = run.invoke(&callable, Value::Undefined, Vec::new());
-        assert!(matches!(
-            outcome,
-            Err(stop) if matches!(*stop, Stop::Unsupported(reason) if reason == "maximum script call depth")
-        ));
+        let Err(stop) = outcome else {
+            panic!("recursive call unexpectedly returned a value");
+        };
+        match *stop {
+            Stop::Unsupported(reason) => assert_eq!(reason, "maximum script call depth"),
+            Stop::Throw(_) => panic!("recursive call threw instead of reaching the depth guard"),
+        }
     }
 }
 
