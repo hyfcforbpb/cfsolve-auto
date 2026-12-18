@@ -345,6 +345,7 @@ pub struct InstallationDiagnostics {
     pub past_end: usize,
     pub undecoded: usize,
     pub no_handler: usize,
+    pub no_handler_opcode: u8,
     pub faults: usize,
     pub too_many_paths: usize,
     pub depth_limited: usize,
@@ -371,7 +372,7 @@ impl InstallationDiagnostics {
     #[must_use]
     pub fn shape_text(&self) -> String {
         format!(
-            "install_shapes=instructions_total:{},initialization_instructions:{},target_paths:{},target_initialization:{},target_window_writes:{},target_direct_calls:{},target_known_string_calls:{},target_unresolved_values:{},unresolved_keys:{},program_bytes:{},failures_total:{},past_end:{},undecoded:{},no_handler:{},faults:{},too_many_paths:{},depth_limited:{},entry_pc:{},entry_key:{},instruction_paths:{},returning:{},next:{},unfollowed:{},throwing:{},effects:{},closures:{},calls:{},property_writes:{},entry_opcode:{},unfollowed_pc:{},unfollowed_key:{},unfollowed_kind:{},setup_kind:{}",
+            "install_shapes=instructions_total:{},initialization_instructions:{},target_paths:{},target_initialization:{},target_window_writes:{},target_direct_calls:{},target_known_string_calls:{},target_unresolved_values:{},unresolved_keys:{},program_bytes:{},failures_total:{},past_end:{},undecoded:{},no_handler:{},no_handler_opcode:{},faults:{},too_many_paths:{},depth_limited:{},entry_pc:{},entry_key:{},instruction_paths:{},returning:{},next:{},unfollowed:{},throwing:{},effects:{},closures:{},calls:{},property_writes:{},entry_opcode:{},unfollowed_pc:{},unfollowed_key:{},unfollowed_kind:{},setup_kind:{}",
             self.instructions_total,
             self.initialization_instructions,
             self.target_paths,
@@ -386,6 +387,7 @@ impl InstallationDiagnostics {
             self.past_end,
             self.undecoded,
             self.no_handler,
+            self.no_handler_opcode,
             self.faults,
             self.too_many_paths,
             self.depth_limited,
@@ -441,7 +443,12 @@ impl InstallationDiagnostics {
                     diag.undecoded += 1;
                     diag.depth_limited += usize::from(reason == "maximum script call depth");
                 }
-                Cause::NoHandler { .. } => diag.no_handler += 1,
+                Cause::NoHandler { opcode } => {
+                    diag.no_handler += 1;
+                    if diag.no_handler == 1 {
+                        diag.no_handler_opcode = *opcode;
+                    }
+                }
                 Cause::Faults { .. } => diag.faults += 1,
                 Cause::TooManyPaths { .. } => diag.too_many_paths += 1,
             }
@@ -596,7 +603,7 @@ mod tests {
         let text = diag.shape_text();
         assert_eq!(
             text,
-            "install_shapes=instructions_total:100,initialization_instructions:50,target_paths:3,target_initialization:2,target_window_writes:1,target_direct_calls:1,target_known_string_calls:0,target_unresolved_values:0,unresolved_keys:5,program_bytes:0,failures_total:0,past_end:0,undecoded:0,no_handler:0,faults:0,too_many_paths:0,depth_limited:0,entry_pc:0,entry_key:0,instruction_paths:0,returning:0,next:0,unfollowed:0,throwing:0,effects:0,closures:0,calls:0,property_writes:0,entry_opcode:0,unfollowed_pc:0,unfollowed_key:0,unfollowed_kind:0,setup_kind:0"
+            "install_shapes=instructions_total:100,initialization_instructions:50,target_paths:3,target_initialization:2,target_window_writes:1,target_direct_calls:1,target_known_string_calls:0,target_unresolved_values:0,unresolved_keys:5,program_bytes:0,failures_total:0,past_end:0,undecoded:0,no_handler:0,no_handler_opcode:0,faults:0,too_many_paths:0,depth_limited:0,entry_pc:0,entry_key:0,instruction_paths:0,returning:0,next:0,unfollowed:0,throwing:0,effects:0,closures:0,calls:0,property_writes:0,entry_opcode:0,unfollowed_pc:0,unfollowed_key:0,unfollowed_kind:0,setup_kind:0"
         );
         // No dynamic canary strings beyond the fixed field labels.
         assert!(!text.contains("myTransform"));
@@ -744,6 +751,7 @@ mod tests {
         assert_eq!(diag.past_end, 1);
         assert_eq!(diag.undecoded, 2);
         assert_eq!(diag.no_handler, 1);
+        assert_eq!(diag.no_handler_opcode, 7);
         assert_eq!(diag.faults, 1);
         assert_eq!(diag.too_many_paths, 1);
         assert_eq!(diag.depth_limited, 1);

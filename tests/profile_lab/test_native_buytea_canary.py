@@ -35,6 +35,7 @@ EXPECTED_SHAPE_FIELDS = (
     "past_end",
     "undecoded",
     "no_handler",
+    "no_handler_opcode",
     "faults",
     "too_many_paths",
     "depth_limited",
