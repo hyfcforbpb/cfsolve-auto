@@ -74,7 +74,7 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y gdb
             shopt -s globstar nullglob
-            debug_symbols=(target/**/*native*.so)
+            debug_symbols=(target/**/*native*.so bindings/python/target/**/*native*.so)
             installed_native=(.venv/lib/python3.*/site-packages/cfsolve_auto_native/_native*.so)
             printf 'debug_symbols=%s\n' "${debug_symbols[*]}"
             printf 'installed_native=%s\n' "${installed_native[*]}"
