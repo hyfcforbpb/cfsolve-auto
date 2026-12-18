@@ -496,7 +496,8 @@ pub(super) fn handlers<'a>(
     functions: &HashMap<SymbolId, &'a Function<'a>>,
     dispatch: &DispatchLoop<'a>,
 ) -> Result<HashMap<u8, Handler<'a>>> {
-    let switch = first_switch_in(dispatch.function).context("the dispatch loop has no switch")?;
+    let switch = handler_switch_in(dispatch.function)
+        .context("the dispatch loop has no handler switch")?;
     let machine = dispatch.machine();
     let is_machine = |argument: &CallArgument<'_>| {
         argument.as_expression().is_some_and(|argument| {
@@ -575,6 +576,33 @@ fn first_switch_in<'a>(function: &'a Function<'a>) -> Option<&'a SwitchStatement
         .statements
         .iter()
         .find_map(first_switch)
+}
+
+/// Finds the switch with direct handler calls, skipping an earlier opcode-decoding switch.
+fn handler_switch_in<'a>(function: &'a Function<'a>) -> Option<&'a SwitchStatement<'a>> {
+    function.body.as_deref()?.statements.iter().find_map(|statement| {
+        handler_switch(statement)
+    })
+}
+
+fn handler_switch<'a>(statement: &'a Statement<'a>) -> Option<&'a SwitchStatement<'a>> {
+    match statement {
+        Statement::SwitchStatement(switch) => switch.cases.iter().any(|case| {
+            case.consequent.iter().any(|statement| {
+                matches!(
+                    statement,
+                    Statement::ExpressionStatement(expression)
+                        if matches!(&expression.expression, Expression::CallExpression(_))
+                )
+            })
+        }).then_some(switch),
+        Statement::BlockStatement(block) => block.body.iter().find_map(handler_switch),
+        Statement::WhileStatement(looping) => handler_switch(&looping.body),
+        Statement::IfStatement(branch) => handler_switch(&branch.consequent)
+            .or_else(|| handler_switch(branch.alternate.as_ref()?)),
+        Statement::TryStatement(attempt) => attempt.block.body.iter().find_map(handler_switch),
+        _ => None,
+    }
 }
 
 /// Finds the first dispatch `switch`; both dispatch loops use the same form.
