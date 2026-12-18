@@ -488,6 +488,17 @@ mod tests {
     }
 
     #[test]
+    fn shape_text_includes_listing_control_flow_counts() {
+        let text = InstallationDiagnostics::default().shape_text();
+        assert!(
+            text.contains(
+                "entry_pc:0,entry_key:0,instruction_paths:0,returning:0,next:0,unfollowed:0,throwing:0,effects:0,closures:0,calls:0,property_writes:0"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn observe_counts_each_decode_failure_cause_without_source_text() {
         let listing = Listing {
             failures: vec![
