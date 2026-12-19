@@ -52,7 +52,7 @@ struct Entry {
     qab: u8,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Prefix {
     schema: String,
@@ -60,19 +60,36 @@ struct Prefix {
     #[serde(deserialize_with = "deserialize_fnv1a64")]
     program_fnv1a64: u64,
     program_decoded_bytes: usize,
-    entry: Position,
+    entry: PrefixEntry,
     steps: Vec<PrefixStep>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PrefixEntry {
+    pc: u32,
+    key: u8,
+}
+
+impl From<PrefixEntry> for Position {
+    fn from(entry: PrefixEntry) -> Self {
+        Position::new(entry.pc, entry.key)
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PrefixStep {
     seq: usize,
+    #[serde(default)]
+    loop: Option<String>,
     pc: u32,
     dispatch_key: u8,
     opcode: u8,
     next_pc: u32,
     next_key: u8,
+    #[serde(default)]
+    handler: Option<String>,
 }
 
 impl PrefixStep {
@@ -177,9 +194,22 @@ struct ReplaySummary {
 
 #[derive(Debug)]
 struct PrefixOutcome {
+    total: usize,
     matched: usize,
     instructions: Vec<InstructionSummary>,
     fallback: Option<FallbackSummary>,
+}
+
+impl PrefixOutcome {
+    fn compatible_instructions(&self) -> Vec<InstructionSummary> {
+        if self.instructions.is_empty() {
+            self.fallback
+                .as_ref()
+                .map_or_else(Vec::new, |fallback| fallback.instructions.clone())
+        } else {
+            self.instructions.clone()
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -190,7 +220,7 @@ struct FallbackSummary {
     failure: Option<FailureSummary>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize)]
 struct FailureSummary {
     stage: &'static str,
     pc: Option<u32>,
@@ -258,7 +288,9 @@ fn replay() -> std::result::Result<ReplaySummary, (Stage, FailureSummary)> {
         )
     });
     let instructions = if prefix.is_some() {
-        vec![]
+        prefix_outcome
+            .as_ref()
+            .map_or_else(Vec::new, PrefixOutcome::compatible_instructions)
     } else {
         walk_vm(&mut native, &program, entry, options.limit, snapshot.first_opcode)
             .map_err(|failure| instruction_failure(failure.0, failure.1, failure.2))?
@@ -414,7 +446,7 @@ fn prefix_identity_matches(prefix: &Prefix, snapshot: &Snapshot, entry: Position
     prefix.source_sha256 == snapshot.artifact.sha256
         && prefix.program_fnv1a64 == snapshot.artifact.program_fnv1a64
         && prefix.program_decoded_bytes == snapshot.artifact.program_decoded_bytes
-        && prefix.entry == entry
+        && Position::from(prefix.entry) == entry
 }
 
 fn replay_prefix(
@@ -468,6 +500,7 @@ fn replay_prefix(
                 failure,
             };
             return PrefixOutcome {
+                total: prefix.steps.len(),
                 matched: instructions.len(),
                 instructions,
                 fallback: Some(fallback),
@@ -475,6 +508,7 @@ fn replay_prefix(
         }
     }
     PrefixOutcome {
+        total: prefix.steps.len(),
         matched: instructions.len(),
         instructions,
         fallback: None,
@@ -495,8 +529,10 @@ impl ReplaySummary {
             decoded_instructions: self.decoded_instructions,
             instructions: &self.instructions,
             prefix: self.prefix.as_ref().map(|outcome| PrefixReportRef {
+                schema: "specialized-replay-result-v1",
+                status: outcome.status(),
                 matched: outcome.matched,
-                instructions: &outcome.instructions,
+                total: outcome.total,
                 fallback: outcome.fallback.as_ref(),
             }),
         }
@@ -520,9 +556,21 @@ struct ReplayJson<'a> {
 
 #[derive(Serialize)]
 struct PrefixReportRef<'a> {
+    schema: &'static str,
+    status: &'static str,
     matched: usize,
-    instructions: &'a [InstructionSummary],
+    total: usize,
     fallback: Option<&'a FallbackSummary>,
+}
+
+impl PrefixOutcome {
+    fn status(&self) -> &'static str {
+        match &self.fallback {
+            None => "full_match",
+            Some(fallback) if fallback.failure.is_some() => "fallback_failure",
+            Some(_) => "fallback",
+        }
+    }
 }
 
 fn parse_instruction_limit(argument: Option<&str>) -> std::result::Result<usize, Stage> {
@@ -833,6 +881,8 @@ mod tests {
         assert_eq!(outcome.matched, 2);
         assert!(outcome.fallback.is_none());
         assert_eq!(outcome.instructions.len(), 2);
+        assert_eq!(outcome.status(), "full_match");
+        assert_eq!(outcome.compatible_instructions().len(), 2);
     }
 
     #[test]
@@ -855,6 +905,8 @@ mod tests {
         assert_eq!(fallback.step_seq, 0);
         assert_eq!(fallback.instructions.len(), 1);
         assert_eq!(fallback.instructions[0].opcode, 43);
+        assert_eq!(outcome.status(), "fallback");
+        assert_eq!(outcome.compatible_instructions()[0].opcode, 43);
     }
 
     #[test]
@@ -927,6 +979,9 @@ mod tests {
         let fallback = outcome.fallback.unwrap();
         assert_eq!(fallback.step_seq, 1);
         assert_eq!(fallback.instructions[0].opcode, 55);
+        assert_eq!(outcome.compatible_instructions().len(), 1);
+        assert_eq!(outcome.compatible_instructions()[0].opcode, 43);
+        assert_eq!(outcome.compatible_instructions()[0].pc, 1);
     }
 
     #[test]
@@ -945,6 +1000,33 @@ mod tests {
         let fallback = outcome.fallback.unwrap();
         assert_eq!(fallback.reason, "prefix_instruction");
         assert_eq!(fallback.instructions.len(), 1);
+        assert_eq!(outcome.status(), "fallback");
+    }
+
+    #[test]
+    fn prefix_fallback_failure_has_distinct_status() {
+        let mut machine = SyntheticMachine::new(vec![]);
+        machine.fail_next = true;
+        let outcome = replay_prefix(
+            &mut machine,
+            &[0],
+            &synthetic_prefix(),
+            Position::new(1, 218),
+            1,
+        );
+        assert_eq!(outcome.status(), "fallback_failure");
+        assert!(outcome.fallback.unwrap().failure.is_some());
+        assert!(outcome.compatible_instructions().is_empty());
+    }
+
+    #[test]
+    fn prefix_json_accepts_producer_loop_and_handler_fields() {
+        let mut value = serde_json::to_value(synthetic_prefix()).unwrap();
+        value["steps"][0]["loop"] = serde_json::Value::String("pi".into());
+        value["steps"][0]["handler"] = serde_json::Value::String("IY[43]".into());
+        let prefix: Prefix = serde_json::from_value(value).expect("producer metadata fields");
+        assert_eq!(prefix.steps[0].loop.as_deref(), Some("pi"));
+        assert_eq!(prefix.steps[0].handler.as_deref(), Some("IY[43]"));
     }
 
     fn synthetic_snapshot() -> Snapshot {
@@ -966,23 +1048,27 @@ mod tests {
             source_sha256: synthetic_snapshot().artifact.sha256,
             program_fnv1a64: 0xcbf29ce484222325,
             program_decoded_bytes: 1,
-            entry: Position::new(1, 218),
+            entry: PrefixEntry { pc: 1, key: 218 },
             steps: vec![
                 PrefixStep {
                     seq: 0,
+                    loop: None,
                     pc: 1,
                     dispatch_key: 218,
                     opcode: 43,
                     next_pc: 6,
                     next_key: 210,
+                    handler: None,
                 },
                 PrefixStep {
                     seq: 1,
+                    loop: None,
                     pc: 6,
                     dispatch_key: 210,
                     opcode: 55,
                     next_pc: 11,
                     next_key: 54,
+                    handler: None,
                 },
             ],
         }

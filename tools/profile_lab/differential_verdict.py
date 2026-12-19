@@ -83,14 +83,62 @@ def _native_problem(result: dict[str, Any]) -> str | None:
     if not _is_int(result.get("entry_key")):
         return "entry_key must be an int"
     instructions = result.get("instructions")
-    if not isinstance(instructions, list) or not instructions:
-        return "instructions must be a non-empty list"
+    if not isinstance(instructions, list):
+        return "instructions must be a list"
+    if not instructions:
+        if "prefix" not in result:
+            return "instructions must be a non-empty list"
+        prefix = result["prefix"]
+        if not isinstance(prefix, dict) or prefix.get("status") != "fallback_failure" \
+                or prefix.get("matched") != 0:
+            return "empty instructions require prefix fallback_failure"
+        return _prefix_problem(prefix, 0)
     first = instructions[0]
     if not isinstance(first, dict):
         return "instructions[0] must be an object"
     for field in ("opcode", "pc", "key"):
         if not _is_int(first.get(field)):
             return f"instructions[0].{field} must be an int"
+    if "prefix" in result:
+        return _prefix_problem(result["prefix"], len(instructions))
+    return None
+
+
+def _prefix_problem(prefix: Any, instruction_count: int) -> str | None:
+    if not isinstance(prefix, dict):
+        return "prefix must be an object"
+    if prefix.get("schema") != "specialized-replay-result-v1":
+        return "prefix.schema must be specialized-replay-result-v1"
+    status = prefix.get("status")
+    if status not in {"full_match", "fallback", "fallback_failure"}:
+        return "prefix.status is invalid"
+    matched, total = prefix.get("matched"), prefix.get("total")
+    if not _is_int(matched) or not _is_int(total) or not 0 <= matched <= total:
+        return "prefix matched/total must be ordered nonnegative ints"
+    if total == 0 or matched > instruction_count:
+        return "prefix counts are inconsistent with top-level instructions"
+    fallback = prefix.get("fallback")
+    if status == "full_match":
+        if matched != total or total != instruction_count or fallback is not None:
+            return "full prefix match requires all instructions and no fallback"
+        return None
+    if matched >= total or not isinstance(fallback, dict):
+        return "prefix fallback requires a partial match and fallback object"
+    reason = fallback.get("reason")
+    if reason not in {
+        "prefix_guard", "prefix_instruction", "prefix_opcode",
+        "prefix_branch", "prefix_continuation",
+    }:
+        return "prefix fallback reason is invalid"
+    if not _is_int(fallback.get("step_seq")) or not 0 <= fallback["step_seq"] < total:
+        return "prefix fallback step_seq is invalid"
+    failure = fallback.get("failure")
+    if status == "fallback_failure":
+        if not isinstance(failure, dict) or not isinstance(failure.get("stage"), str) \
+                or not failure["stage"]:
+            return "fallback failure requires a fixed stage"
+    elif failure is not None:
+        return "successful fallback must not contain a failure"
     return None
 
 
@@ -133,8 +181,8 @@ def verdict(native_result: dict[str, Any], snapshot: dict[str, Any]) -> dict[str
     # Success path: validated ReplaySummary.
     entry_key = native_result["entry_key"]
     entry_pc = native_result["entry_pc"]
-    first = native_result["instructions"][0]
-    native_opcode = first["opcode"]
+    first = native_result["instructions"][0] if native_result["instructions"] else None
+    native_opcode = first["opcode"] if first is not None else None
 
     base.update({
         "entry_pc": entry_pc,
@@ -145,6 +193,32 @@ def verdict(native_result: dict[str, Any], snapshot: dict[str, Any]) -> dict[str
         "program_fnv1a64": native_result.get("program_fnv1a64"),
         "source_sha256": native_result.get("source_sha256"),
     })
+
+    if "prefix" in native_result:
+        prefix = native_result["prefix"]
+        base.update({
+            "prefix_status": prefix["status"],
+            "prefix_matched": prefix["matched"],
+            "prefix_total": prefix["total"],
+        })
+        if prefix["status"] == "fallback":
+            fallback = prefix["fallback"]
+            base.update({
+                "verdict": f"PREFIX_FALLBACK:{fallback['reason']}",
+                "prefix_step_seq": fallback["step_seq"],
+                "prefix_fallback_reason": fallback["reason"],
+            })
+            return base
+        if prefix["status"] == "fallback_failure":
+            fallback = prefix["fallback"]
+            stage = fallback["failure"]["stage"]
+            base.update({
+                "verdict": f"PREFIX_FALLBACK_FAILURE:{stage}",
+                "prefix_step_seq": fallback["step_seq"],
+                "prefix_fallback_reason": fallback["reason"],
+                "stage": stage,
+            })
+            return base
 
     if entry_key != expected_entry_key:
         base["verdict"] = "ENTRY_DIVERGENCE"

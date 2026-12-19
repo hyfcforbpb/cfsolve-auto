@@ -196,3 +196,138 @@ def test_malformed_native_never_matches() -> None:
     bad = _success()
     bad["instructions"] = "not-a-list"
     assert dv.verdict(bad, SNAPSHOT)["verdict"] == "NATIVE_INVALID"
+
+
+# --- versioned prefix metadata: preserve base schema, never hide fallback ---
+
+
+def _prefix_result(prefix: dict) -> dict:
+    result = _success()
+    result["prefix"] = prefix
+    return result
+
+
+def _prefix_metadata(**changes) -> dict:
+    metadata = {
+        "schema": "specialized-replay-result-v1",
+        "status": "full_match",
+        "matched": 1,
+        "total": 1,
+        "fallback": None,
+    }
+    metadata.update(changes)
+    return metadata
+
+
+def test_prefix_full_match_uses_compatible_top_level_instructions() -> None:
+    summary = dv.verdict(_prefix_result(_prefix_metadata()), SNAPSHOT)
+    assert summary["verdict"] == "MATCH"
+    assert summary["prefix_status"] == "full_match"
+    assert summary["prefix_matched"] == 1
+    assert summary["prefix_total"] == 1
+
+
+def test_prefix_successful_fallback_is_not_match() -> None:
+    metadata = _prefix_metadata(
+        status="fallback",
+        matched=0,
+        fallback={"reason": "prefix_opcode", "step_seq": 0, "failure": None},
+    )
+    summary = dv.verdict(_prefix_result(metadata), SNAPSHOT)
+    assert summary["verdict"] == "PREFIX_FALLBACK:prefix_opcode"
+    assert summary["prefix_step_seq"] == 0
+    assert summary["native_first_opcode"] == 43
+
+
+def test_prefix_successful_fallback_after_partial_match_is_not_match() -> None:
+    result = _success()
+    result["instructions"].append({
+        "index": 1, "pc": 12400, "key": 7, "opcode": 55,
+        "path_count": 1, "paths": [],
+    })
+    result["decoded_instructions"] = 2
+    result["prefix"] = _prefix_metadata(
+        status="fallback", matched=1, total=2,
+        fallback={"reason": "prefix_continuation", "step_seq": 1, "failure": None},
+    )
+    summary = dv.verdict(result, SNAPSHOT)
+    assert summary["verdict"] == "PREFIX_FALLBACK:prefix_continuation"
+    assert summary["prefix_matched"] == 1
+
+
+def test_prefix_fallback_failure_is_not_match() -> None:
+    metadata = _prefix_metadata(
+        status="fallback_failure",
+        matched=0,
+        fallback={
+            "reason": "prefix_instruction",
+            "step_seq": 0,
+            "failure": {"stage": "instruction", "cause": "undecoded"},
+        },
+    )
+    summary = dv.verdict(_prefix_result(metadata), SNAPSHOT)
+    assert summary["verdict"] == "PREFIX_FALLBACK_FAILURE:instruction"
+    assert summary["prefix_fallback_reason"] == "prefix_instruction"
+
+
+def test_prefix_fallback_failure_with_no_instructions_is_native_failure() -> None:
+    result = _success()
+    result["instructions"] = []
+    result["decoded_instructions"] = 0
+    result["prefix"] = _prefix_metadata(
+        status="fallback_failure", matched=0, total=1,
+        fallback={
+            "reason": "prefix_instruction", "step_seq": 0,
+            "failure": {"stage": "instruction", "cause": "undecoded"},
+        },
+    )
+    summary = dv.verdict(result, SNAPSHOT)
+    assert summary["verdict"] == "PREFIX_FALLBACK_FAILURE:instruction"
+    assert summary["prefix_fallback_reason"] == "prefix_instruction"
+
+
+def test_prefix_mismatch_cannot_match_even_with_matching_top_level() -> None:
+    for status in ("mismatch", "failure", "fallback", "fallback_failure"):
+        metadata = _prefix_metadata(status=status, matched=0)
+        if status.startswith("fallback"):
+            metadata["fallback"] = {"reason": "prefix_opcode", "step_seq": 0, "failure": None}
+        assert dv.verdict(_prefix_result(metadata), SNAPSHOT)["verdict"] != "MATCH"
+
+
+def test_malformed_nested_prefix_results_are_native_invalid() -> None:
+    malformed = [
+        None,
+        {},
+        _prefix_metadata(schema="specialized-replay-result-v2"),
+        _prefix_metadata(status="unknown"),
+        _prefix_metadata(matched=True),
+        _prefix_metadata(total="1"),
+        _prefix_metadata(matched=2),
+        _prefix_metadata(status="fallback", fallback=None),
+        _prefix_metadata(status="full_match", fallback={"reason": "prefix_opcode"}),
+        _prefix_metadata(status="full_match", matched=0),
+        _prefix_metadata(status="fallback", matched=1),
+        _prefix_metadata(status="fallback_failure", matched=0, fallback={
+            "reason": "prefix_instruction", "step_seq": 0, "failure": None,
+        }),
+        _prefix_metadata(status="fallback", matched=0, fallback={
+            "reason": "prefix_opcode", "step_seq": 0,
+            "failure": {"stage": "instruction"},
+        }),
+        _prefix_metadata(status="fallback", matched=0, fallback={
+            "reason": "prefix_opcode", "step_seq": 1, "failure": None,
+        }),
+    ]
+    for metadata in malformed:
+        summary = dv.verdict(_prefix_result(metadata), SNAPSHOT)
+        assert summary["verdict"] == "NATIVE_INVALID", metadata
+
+
+def test_prefix_fallback_requires_numeric_step_and_known_reason() -> None:
+    for reason, step in ((None, 0), ("prefix_opcode", "0"), ("prefix_opcode", True)):
+        metadata = _prefix_metadata(
+            status="fallback",
+            matched=0,
+            fallback={"reason": reason, "step_seq": step, "failure": None},
+        )
+        assert dv.verdict(_prefix_result(metadata), SNAPSHOT)["verdict"] == "NATIVE_INVALID"
