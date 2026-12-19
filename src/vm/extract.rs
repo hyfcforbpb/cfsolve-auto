@@ -344,6 +344,8 @@ pub(super) fn run_function<'a>(
         found: None,
         switch_found: None,
         fast_array: None,
+        conditional: 0,
+        in_try: 0,
         shapes: DispatchShapes::default(),
     };
     calls.visit_function_body(body);
@@ -387,6 +389,8 @@ struct DispatchCall<'functions, 'a> {
     found: Option<(&'a Function<'a>, &'a CallExpression<'a>)>,
     switch_found: Option<(&'a Function<'a>, &'a CallExpression<'a>)>,
     fast_array: Option<(&'a Function<'a>, &'a CallExpression<'a>)>,
+    conditional: usize,
+    in_try: usize,
     shapes: DispatchShapes,
 }
 
@@ -530,21 +534,6 @@ impl<'a> Visit<'a> for PlainTargetAnalysis<'a> {
     }
 }
 
-/// An array-dispatch call in an `if` branch, outside any `try` block, is the fast path. A
-/// guarded sibling is the slow path and must not replace it.
-fn fast_array_call(script: Script<'_>, call: &CallExpression<'_>) -> bool {
-    let mut branch = false;
-    for ancestor in script.nodes.ancestor_kinds(call.node_id.get()) {
-        match ancestor {
-            AstKind::IfStatement(_) => branch = true,
-            AstKind::TryStatement(_) => return false,
-            AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) => break,
-            _ => {}
-        }
-    }
-    branch
-}
-
 fn numeric_comparison(test: &Expression<'_>) -> bool {
     let Expression::BinaryExpression(binary) = test.without_parentheses() else {
         return false;
@@ -564,6 +553,18 @@ fn numeric_comparison(test: &Expression<'_>) -> bool {
 }
 
 impl<'a> Visit<'a> for DispatchCall<'_, 'a> {
+    fn visit_if_statement(&mut self, branch: &IfStatement<'a>) {
+        self.conditional += 1;
+        walk::walk_if_statement(self, branch);
+        self.conditional -= 1;
+    }
+
+    fn visit_try_statement(&mut self, statement: &oxc::ast::ast::TryStatement<'a>) {
+        self.in_try += 1;
+        walk::walk_try_statement(self, statement);
+        self.in_try -= 1;
+    }
+
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         self.shapes.calls += 1;
         let first = call.arguments.first().map(ast::argument_expression);
@@ -629,7 +630,7 @@ impl<'a> Visit<'a> for DispatchCall<'_, 'a> {
                 self.script.lend(call, AstKind::as_call_expression),
             );
             let array = first_switch_in(function).is_none();
-            if array && self.fast_array.is_none() && fast_array_call(self.script, call) {
+            if array && self.fast_array.is_none() && self.conditional > 0 && self.in_try == 0 {
                 self.fast_array = Some(candidate);
             }
             if !array && self.switch_found.is_none() {
@@ -2879,13 +2880,11 @@ mod tests {
 
     #[test]
     fn dispatch_call_prefers_fast_array_path_over_try_guarded_slow_path() {
-        let source = forwarding_dispatch_source(
-            "if (ready) { fast(m, regs, program); } else { try { slow(m, regs, program); } catch (e) {} }",
-        )
-        .replace(
-            "wrapper(m, regs, program);",
-            "if (ready) { fast(m, regs, program); } else { try { slow(m, regs, program); } catch (e) {} }",
-        )
+        let source = forwarding_dispatch_source("return other(m);")
+            .replace(
+                "wrapper(m, regs, program);",
+                "if (ready) { fast(m, regs, program); } else { try { slow(m, regs, program); } catch (e) {} }",
+            )
         .replace(
             "function dispatch(m, regs, program) { switch (x) { case 0: handlerA(m); break; } }",
             "var IY = [handlerA]; \
