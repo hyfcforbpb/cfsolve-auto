@@ -98,3 +98,101 @@ def test_summary_contains_no_program_or_source_text() -> None:
     # bounded summary must not echo the base64 program or any source text
     assert "AAAA" not in encoded
     assert SNAPSHOT["program_table_base64"] not in encoded
+
+
+# --- malformed snapshot -> SNAPSHOT_INVALID, never MATCH ---
+
+
+def test_snapshot_missing_first_opcode_is_invalid() -> None:
+    bad = {k: v for k, v in SNAPSHOT.items() if k != "first_opcode"}
+    summary = dv.verdict(_success(), bad)
+    assert summary["verdict"] == "SNAPSHOT_INVALID"
+
+
+def test_snapshot_non_int_first_opcode_is_invalid() -> None:
+    bad = dict(SNAPSHOT, first_opcode="43")
+    assert dv.verdict(_success(), bad)["verdict"] == "SNAPSHOT_INVALID"
+    bad_bool = dict(SNAPSHOT, first_opcode=True)
+    assert dv.verdict(_success(), bad_bool)["verdict"] == "SNAPSHOT_INVALID"
+
+
+def test_snapshot_missing_qab_is_invalid() -> None:
+    bad = dict(SNAPSHOT, gbb_entry={})
+    assert dv.verdict(_success(), bad)["verdict"] == "SNAPSHOT_INVALID"
+    bad2 = dict(SNAPSHOT, gbb_entry=None)
+    assert dv.verdict(_success(), bad2)["verdict"] == "SNAPSHOT_INVALID"
+    bad3 = dict(SNAPSHOT, gbb_entry={"qab": "218"})
+    assert dv.verdict(_success(), bad3)["verdict"] == "SNAPSHOT_INVALID"
+
+
+def test_snapshot_not_an_object_is_invalid() -> None:
+    assert dv.verdict(_success(), [])["verdict"] == "SNAPSHOT_INVALID"
+
+
+def test_malformed_snapshot_never_matches_even_with_perfect_native() -> None:
+    # native agrees on every value, but a broken oracle must not ground a match
+    bad = dict(SNAPSHOT, first_opcode=None)
+    assert dv.verdict(_success(entry_key=218, opcode=43), bad)["verdict"] == "SNAPSHOT_INVALID"
+
+
+# --- malformed native result -> NATIVE_INVALID, never MATCH ---
+
+
+def test_native_missing_entry_key_is_invalid() -> None:
+    bad = _success()
+    del bad["entry_key"]
+    assert dv.verdict(bad, SNAPSHOT)["verdict"] == "NATIVE_INVALID"
+
+
+def test_native_non_int_entry_pc_is_invalid() -> None:
+    bad = _success()
+    bad["entry_pc"] = "12345"
+    assert dv.verdict(bad, SNAPSHOT)["verdict"] == "NATIVE_INVALID"
+
+
+def test_native_empty_instructions_is_invalid() -> None:
+    bad = _success()
+    bad["instructions"] = []
+    assert dv.verdict(bad, SNAPSHOT)["verdict"] == "NATIVE_INVALID"
+
+
+def test_native_missing_instructions_is_invalid() -> None:
+    bad = _success()
+    del bad["instructions"]
+    assert dv.verdict(bad, SNAPSHOT)["verdict"] == "NATIVE_INVALID"
+
+
+def test_native_first_instruction_non_int_opcode_is_invalid() -> None:
+    bad = _success()
+    bad["instructions"][0]["opcode"] = "43"
+    assert dv.verdict(bad, SNAPSHOT)["verdict"] == "NATIVE_INVALID"
+
+
+def test_native_first_instruction_missing_pc_key_is_invalid() -> None:
+    for field in ("pc", "key"):
+        bad = _success()
+        del bad["instructions"][0][field]
+        assert dv.verdict(bad, SNAPSHOT)["verdict"] == "NATIVE_INVALID", field
+
+
+def test_native_bool_fields_are_not_valid_ints() -> None:
+    bad = _success()
+    bad["entry_key"] = True
+    assert dv.verdict(bad, SNAPSHOT)["verdict"] == "NATIVE_INVALID"
+
+
+def test_native_not_an_object_is_invalid() -> None:
+    assert dv.verdict([], SNAPSHOT)["verdict"] == "NATIVE_INVALID"
+
+
+def test_failure_stage_must_be_nonempty_string() -> None:
+    for bad_stage in ("", None, 5, True):
+        failure = {"stage": bad_stage, "pc": None, "key": None, "cause": None, "opcode": None}
+        summary = dv.verdict(failure, SNAPSHOT)
+        assert summary["verdict"] == "NATIVE_INVALID", repr(bad_stage)
+
+
+def test_malformed_native_never_matches() -> None:
+    bad = _success()
+    bad["instructions"] = "not-a-list"
+    assert dv.verdict(bad, SNAPSHOT)["verdict"] == "NATIVE_INVALID"

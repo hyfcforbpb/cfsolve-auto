@@ -30,9 +30,5 @@ const decoded = text.replace(/bb\(`([A-Za-z0-9+/=]+)`\)/g, (match, value) => {
   return JSON.stringify(decode(value));
 });
 fs.writeFileSync(output, decoded);
+// Bounded summary only: never print decoded source fragments to logs.
 console.log(JSON.stringify({ count, bytes: Buffer.byteLength(decoded) }));
-for (const term of ['.send', 'send', 'charCodeAt', 'setTimeout']) {
-  const index = decoded.indexOf(term);
-  console.log(`${term}: ${index}`);
-  if (index >= 0) console.log(decoded.slice(Math.max(0, index - 100), index + 180).replace(/\s+/g, ' '));
-}

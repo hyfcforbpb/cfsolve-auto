@@ -161,6 +161,12 @@ jobs:
             echo "\`$VERDICT\`"
           } >> "$GITHUB_STEP_SUMMARY"
           echo "$VERDICT"
+          # Fail the job on anything but an exact MATCH. The one-line verdict
+          # above is always logged; the cleanup step still runs via if:always().
+          if [ "$VERDICT" != "MATCH" ]; then
+            echo "differential did not match: $VERDICT" >&2
+            exit 1
+          fi
 
       - name: Remove runner-local raw artifacts
         if: always()

@@ -11,6 +11,16 @@ Emits exactly one verdict line on stdout and writes a bounded JSON summary.
 No program bytes, base64, source text, or raw error strings are included in
 the summary — only numeric fields, booleans, and fixed stage labels.
 
+Both inputs are validated before any comparison. A structurally malformed
+input never yields ``MATCH``:
+
+* ``SNAPSHOT_INVALID``   — the snapshot is missing a valid ``first_opcode`` int
+  or ``gbb_entry.qab`` int.
+* ``NATIVE_INVALID``     — the native result is neither a well-formed
+  ``FailureSummary`` (a non-empty string ``stage``) nor a well-formed
+  ``ReplaySummary`` (int ``entry_pc``/``entry_key`` and a non-empty
+  ``instructions`` list whose first element has int ``opcode``/``pc``/``key``).
+
 Verdicts:
 
 * ``MATCH``                — native entry key and first opcode both agree with Chrome.
@@ -20,6 +30,7 @@ Verdicts:
   integrity stages (``source_hash``, ``program_decode``, ``program_length``,
   ``program_fingerprint``) are reported verbatim so a hash/FNV mismatch is
   surfaced, never hidden.
+* ``SNAPSHOT_INVALID`` / ``NATIVE_INVALID`` — malformed input; never a match.
 """
 from __future__ import annotations
 
@@ -37,15 +48,61 @@ INTEGRITY_STAGES = frozenset({
 })
 
 
+def _is_int(value: Any) -> bool:
+    # bool is a subclass of int; exclude it so True/False are not valid PCs/keys.
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _is_failure(result: dict[str, Any]) -> bool:
     # FailureSummary has a "stage" key; ReplaySummary does not.
     return "stage" in result
 
 
+def _snapshot_problem(snapshot: dict[str, Any]) -> str | None:
+    if not isinstance(snapshot, dict):
+        return "snapshot is not an object"
+    if not _is_int(snapshot.get("first_opcode")):
+        return "snapshot.first_opcode must be an int"
+    gbb = snapshot.get("gbb_entry")
+    if not isinstance(gbb, dict) or not _is_int(gbb.get("qab")):
+        return "snapshot.gbb_entry.qab must be an int"
+    return None
+
+
+def _native_problem(result: dict[str, Any]) -> str | None:
+    if not isinstance(result, dict):
+        return "native result is not an object"
+    if _is_failure(result):
+        stage = result.get("stage")
+        if not isinstance(stage, str) or not stage:
+            return "failure stage must be a non-empty string"
+        return None
+    # ReplaySummary shape.
+    if not _is_int(result.get("entry_pc")):
+        return "entry_pc must be an int"
+    if not _is_int(result.get("entry_key")):
+        return "entry_key must be an int"
+    instructions = result.get("instructions")
+    if not isinstance(instructions, list) or not instructions:
+        return "instructions must be a non-empty list"
+    first = instructions[0]
+    if not isinstance(first, dict):
+        return "instructions[0] must be an object"
+    for field in ("opcode", "pc", "key"):
+        if not _is_int(first.get(field)):
+            return f"instructions[0].{field} must be an int"
+    return None
+
+
 def verdict(native_result: dict[str, Any], snapshot: dict[str, Any]) -> dict[str, Any]:
     """Return a bounded comparison summary with a single ``verdict`` field."""
-    expected_opcode = snapshot.get("first_opcode")
-    expected_entry_key = (snapshot.get("gbb_entry") or {}).get("qab")
+    # Validate the snapshot first; a malformed oracle cannot ground a match.
+    snapshot_problem = _snapshot_problem(snapshot)
+    if snapshot_problem is not None:
+        return {"verdict": "SNAPSHOT_INVALID", "reason": snapshot_problem}
+
+    expected_opcode = snapshot["first_opcode"]
+    expected_entry_key = snapshot["gbb_entry"]["qab"]
     first_dispatch = snapshot.get("first_dispatch")
 
     base: dict[str, Any] = {
@@ -54,8 +111,14 @@ def verdict(native_result: dict[str, Any], snapshot: dict[str, Any]) -> dict[str
         "first_dispatch": first_dispatch,
     }
 
+    # Validate the native result before interpreting it.
+    native_problem = _native_problem(native_result)
+    if native_problem is not None:
+        base.update({"verdict": "NATIVE_INVALID", "reason": native_problem})
+        return base
+
     if _is_failure(native_result):
-        stage = native_result.get("stage", "unknown")
+        stage = native_result["stage"]
         base.update({
             "verdict": f"NATIVE_FAILURE:{stage}",
             "stage": stage,
@@ -67,12 +130,11 @@ def verdict(native_result: dict[str, Any], snapshot: dict[str, Any]) -> dict[str
         })
         return base
 
-    # Success path: ReplaySummary.
-    entry_key = native_result.get("entry_key")
-    entry_pc = native_result.get("entry_pc")
-    instructions = native_result.get("instructions") or []
-    first = instructions[0] if instructions else {}
-    native_opcode = first.get("opcode")
+    # Success path: validated ReplaySummary.
+    entry_key = native_result["entry_key"]
+    entry_pc = native_result["entry_pc"]
+    first = native_result["instructions"][0]
+    native_opcode = first["opcode"]
 
     base.update({
         "entry_pc": entry_pc,
