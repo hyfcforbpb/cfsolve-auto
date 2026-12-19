@@ -134,6 +134,7 @@ jobs:
         env:
           CF_REWRITE_CMD: node .agents/differential/rewrite_command.cjs
           CF_DEBUG: "1"
+          CF_TRACE_LIMIT: "50000"
         run: |
           set +e
           reference-solver/target/release/cf-solve https://challenge.buytea.xyz/resources/js-protected --minimal --wait 60 > maintenance-output.txt 2>&1

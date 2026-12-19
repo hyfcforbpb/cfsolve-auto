@@ -43,8 +43,15 @@ const __trace = (() => {
     },
     memberCall(target, key, args, site) {
       const value = target[key];
-      record(2, target, key, kind(value), args.length, site);
+      const tableCall = typeof key === 'number' && Number.isInteger(key) && key >= 0 && key <= 255;
+      record(tableCall ? 4 : 2, target, key, tableCall ? key : kind(value), args.length, site);
       return value.apply(target, args);
+    },
+    sequenceCall(target, key, args, site) {
+      const value = target[key];
+      const tableCall = typeof key === 'number' && Number.isInteger(key) && key >= 0 && key <= 255;
+      record(tableCall ? 4 : 2, target, key, tableCall ? key : kind(value), args.length, site);
+      return value.apply(undefined, args);
     },
     memberSet(target, key, value, site) {
       record(3, target, key, kind(value), 0, site);
@@ -84,6 +91,24 @@ function rewrite(source) {
       }).join(',');
       edits.push({ start: node.start, end: node.end, text: `__trace.memberCall((${object}),(${key}),[${args}],${node.start})` });
       return;
+    }
+
+    if (node.type === 'CallExpression' && node.callee.type === 'SequenceExpression') {
+      const expressions = node.callee.expressions;
+      const member = expressions[expressions.length - 1];
+      if (member.type === 'MemberExpression' && !member.optional) {
+        const object = rewriteExpression(source.slice(member.object.start, member.object.end));
+        const key = member.computed
+          ? rewriteExpression(source.slice(member.property.start, member.property.end))
+          : JSON.stringify(member.property.name ?? member.property.value);
+        const args = node.arguments.map((arg) => {
+          const expression = arg.type === 'SpreadElement' ? arg.argument : arg;
+          const rewritten = rewriteExpression(source.slice(expression.start, expression.end));
+          return arg.type === 'SpreadElement' ? `...${rewritten}` : rewritten;
+        }).join(',');
+        edits.push({ start: node.start, end: node.end, text: ` __trace.sequenceCall((${object}),(${key}),[${args}],${node.start})` });
+        return;
+      }
     }
 
     if (node.type === 'AssignmentExpression' && node.operator === '=' && node.left.type === 'MemberExpression' && !node.left.optional) {

@@ -2,17 +2,17 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const { instrument } = require('./instrument.cjs');
 
-function execute(source) {
+function execute(source, options = {}) {
   const context = {
     console: { log() {} },
     setTimeout(callback) { callback(); },
   };
   vm.createContext(context);
-  vm.runInContext(`${instrument(source)}\n;globalThis.__traceResult = __trace;`, context, {
+  vm.runInContext(`${instrument(source, options)}\n;globalThis.__traceResult = __trace;`, context, {
     timeout: 1000,
   });
   return {
-    result: context.result,
+    result: context.result === undefined ? context.result : JSON.parse(JSON.stringify(context.result)),
     order: context.order ? Array.from(context.order) : context.order,
     events: JSON.parse(JSON.stringify(context.__traceResult.events)),
     truncated: context.__traceResult.truncated,
@@ -93,4 +93,38 @@ function execute(source) {
   assert.deepEqual(run.events.map((event) => event[1]), [2, 1, 1, 3]);
 }
 
-console.log('instrumentation semantic tests passed: 11');
+{
+  const run = execute(`
+    const table = Array.from({ length: 256 }, (_, opcode) => function () { return opcode; });
+    table[-1] = table[1.5] = table[256] = table[NaN] = function () { return -1; };
+    globalThis.result = [table[0](), table[255](), table[1.5](), table[-1](), table[256](), table[NaN]()];
+  `);
+  assert.deepEqual(run.result, [0, 255, -1, -1, -1, -1]);
+  assert.deepEqual(run.events.filter((event) => event[1] === 4).map((event) => [event[4], event[6]]), [
+    [0, 2], [255, 14],
+  ]);
+  assert.deepEqual(run.events.filter((event) => event[1] === 2).map((event) => event[4]), [7, 7, 7, 7, 7]);
+  assert.ok(run.events.every((event) => event.length === 7));
+}
+
+{
+  const run = execute('const table = [function () { return 1; }, function () { return 2; }]; const opcode = 0; globalThis.result = table[opcode](); __trace.setLimit(1); table[0](); table[1]();', { limit: 1 });
+  assert.equal(run.result, 1);
+  assert.deepEqual(run.events[0].slice(1, 2), [4]);
+  assert.equal(run.events.length, 1);
+  assert.equal(run.truncated, true);
+}
+
+{
+  const run = execute('const table = [function () { return this === undefined ? 1 : 0; }]; const opcode = 0; globalThis.result = (0, table[opcode])();');
+  assert.equal(run.result, 0);
+  assert.deepEqual(run.events.filter((event) => event[1] === 4).map((event) => [event[4], event[5], event[6]]), [[0, 0, 1]]);
+}
+
+{
+  const run = execute('const table = [function (value) { return value; }]; function invoke() { return(0, table[0])(7); } globalThis.result = invoke();');
+  assert.equal(run.result, 7);
+  assert.deepEqual(run.events.filter((event) => event[1] === 4).map((event) => event[4]), [0]);
+}
+
+console.log('instrumentation semantic tests passed: 15');

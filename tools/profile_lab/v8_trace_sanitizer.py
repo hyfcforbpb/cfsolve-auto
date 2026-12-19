@@ -15,7 +15,7 @@ from typing import Any
 
 MARKER = "__CF_TRACE__"
 MAX_EVENTS = 50000
-EVENT_KINDS = frozenset({1, 2, 3})
+EVENT_KINDS = frozenset({1, 2, 3, 4})
 VALUE_KINDS = frozenset(range(9))
 
 
@@ -29,8 +29,10 @@ def _event(value: Any) -> list[int]:
     if any(type(item) is not int or item < 0 for item in value):
         raise TraceError("event integer")
     seq, kind, target, key, result, argc, site = value
-    if kind not in EVENT_KINDS or target not in VALUE_KINDS or result not in VALUE_KINDS:
+    if kind not in EVENT_KINDS or target not in VALUE_KINDS:
         raise TraceError("event vocabulary")
+    if (kind == 4 and result > 255) or (kind != 4 and result not in VALUE_KINDS):
+        raise TraceError("event value")
     if key > 0xFFFFFFFF or argc > 64 or site > 0x7FFFFFFF:
         raise TraceError("event bounds")
     return [seq, kind, target, key, result, argc, site]
@@ -68,6 +70,8 @@ def parse_log(text: str) -> list[dict[str, Any]]:
 def summary(scripts: list[dict[str, Any]]) -> dict[str, Any]:
     kinds = Counter(event[1] for script in scripts for event in script["events"])
     flattened = [event for script in scripts for event in script["events"]]
+    table_events = [event for event in flattened if event[1] == 4]
+    table_sites = Counter(event[6] for event in table_events)
     return {
         "status": "OBSERVED",
         "scripts": len(scripts),
@@ -77,6 +81,12 @@ def summary(scripts: list[dict[str, Any]]) -> dict[str, Any]:
         "first_event": flattened[0] if flattened else None,
         "last_event": flattened[-1] if flattened else None,
         "last_events": flattened[-16:],
+        "table_first_events": table_events[:16],
+        "table_last_events": table_events[-16:],
+        "table_sites": [
+            [site, count]
+            for site, count in sorted(table_sites.items(), key=lambda item: (-item[1], item[0]))[:20]
+        ],
         "script_summaries": [
             {
                 "script_hash": script["script_hash"],
