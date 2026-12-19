@@ -20,6 +20,16 @@ on:
         required: true
         default: false
         type: boolean
+  # Reusable so an existing in-repo workflow (e.g. buytea-native-canary.yml) can
+  # invoke this differential on the SAME branch via `uses:` — workflow_dispatch
+  # alone cannot be dispatched from a non-default branch.
+  workflow_call:
+    inputs:
+      execute_authorized_differential:
+        description: "Execute the authorized real-Chrome capture and native differential"
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: read

@@ -18,6 +18,11 @@ on:
         required: false
         default: false
         type: boolean
+      native_differential:
+        description: "Run the authorized native differential via the reusable native-differential workflow on this branch"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -142,3 +147,15 @@ jobs:
           set -e
           uv run --extra dev python -m tools.profile_lab.v8_trace_sanitizer maintenance-output.txt --output v8-trace.json
           printf 'reference_exit=%s\n' "$solver_status"
+
+  native-differential:
+    name: Authorized Native Differential (reusable)
+    needs: [offline-tests]
+    if: inputs.native_differential == true
+    # Invoke the reusable differential workflow on the SAME branch/ref, so the
+    # opt-in differential can run even though workflow_dispatch alone cannot be
+    # dispatched from a non-default branch. Independent of the native canary and
+    # V8 reference legs; their defaults are unchanged.
+    uses: ./.github/workflows/native-differential.yml
+    with:
+      execute_authorized_differential: true
