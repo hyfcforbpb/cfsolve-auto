@@ -429,6 +429,7 @@ impl InstallationDiagnostics {
     /// Observes the full `listing` with a separate diagnostic frame, counting target-specific
     /// writes without altering the production installation frame. `initialization` is the set
     /// of PCs reachable from the entry (computed by [`initialization()`]).
+    #[cfg(test)]
     pub(crate) fn observe(
         listing: &Listing,
         initialization: &BTreeSet<u32>,
