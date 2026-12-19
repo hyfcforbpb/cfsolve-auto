@@ -82,7 +82,7 @@ impl From<PrefixEntry> for Position {
 struct PrefixStep {
     seq: usize,
     #[serde(default)]
-    loop: Option<String>,
+    r#loop: Option<String>,
     pc: u32,
     dispatch_key: u8,
     opcode: u8,
@@ -1025,7 +1025,7 @@ mod tests {
         value["steps"][0]["loop"] = serde_json::Value::String("pi".into());
         value["steps"][0]["handler"] = serde_json::Value::String("IY[43]".into());
         let prefix: Prefix = serde_json::from_value(value).expect("producer metadata fields");
-        assert_eq!(prefix.steps[0].loop.as_deref(), Some("pi"));
+        assert_eq!(prefix.steps[0].r#loop.as_deref(), Some("pi"));
         assert_eq!(prefix.steps[0].handler.as_deref(), Some("IY[43]"));
     }
 
@@ -1052,7 +1052,7 @@ mod tests {
             steps: vec![
                 PrefixStep {
                     seq: 0,
-                    loop: None,
+                    r#loop: None,
                     pc: 1,
                     dispatch_key: 218,
                     opcode: 43,
@@ -1062,7 +1062,7 @@ mod tests {
                 },
                 PrefixStep {
                     seq: 1,
-                    loop: None,
+                    r#loop: None,
                     pc: 6,
                     dispatch_key: 210,
                     opcode: 55,
