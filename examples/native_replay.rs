@@ -952,7 +952,7 @@ mod tests {
             artifact: Artifact {
                 sha256: "b3cc0475bb78a5026098858e9889acf666d31062d513d303314eca31d36e72f2".into(),
                 program_decoded_bytes: 1,
-                program_fnv1a64: 0xcbf29ce484222325,
+                program_fnv1a64: 0xaf63bd4c8601b7df,
             },
             program_table_base64: "AA==".into(),
             gbb_entry: Entry { qab: 218 },
