@@ -547,8 +547,8 @@ test('runtime identification: finds real dispatch by function elements + 1 arg +
       { t: 'entry', name: 'startVM', site: 1000 },
       { t: 'caller', name: 'runVM', site: 500 },
       { t: 'call', table: 'wH', opcode: 3, argc: 1, site: 200, caller: 'runVM' },
-      { t: 'call', table: 'zI', opcode: 0, argc: 1, site: 600, caller: 'runVM' },
-      { t: 'call', table: 'zI', opcode: 0, argc: 1, site: 650, caller: 'runVM' },
+      { t: 'call', table: 'zI', opcode: 0, argc: 1, site: 600, caller: 'runVM', machine: { da: { type: '[object Uint8Array]', length: 8, base64: 'cyEeFbziDVo=' } } },
+      { t: 'call', table: 'zI', opcode: 0, argc: 1, site: 650, caller: 'runVM', machine: { da: { type: '[object Uint8Array]', length: 8, base64: 'cyEeFbziDVo=' } } },
     ],
   };
   const tableElements = { zI: 'functions', wH: 'nonfunctions' };

@@ -189,3 +189,41 @@ test('binds the descriptor to the VM-caller dispatch when firstCall is from an u
   assert.equal(result.gbb[0].qab, 73);
   assert.equal(result.piEntry.tableBytes.base64, 'ESIzRA==');
 });
+
+test('falls back to machine.da when caller args have no program bytes', () => {
+  // Live variant shape: caller args are primitives (numbers/strings), no byte
+  // objects. The program bytes are stored as machine['da'] and captured at the
+  // dispatch site. This must use machine.da, not handler table bytes.
+  const trace = {
+    events: [
+      { t: 'entry', name: 'startVM', site: 1000, args: ['AA==', 'object', 'object', 'function', 'function'] },
+      { t: 'caller', name: 'runVM', site: 500, args: [1, 'object', 0, 218, 'object'] },
+      { t: 'call', table: 'wH', opcode: 3, argc: 1, site: 200, tableBytes: { type: 'Array', length: 8, base64: 'AAAA' }, elementKind: 'nonfunctions' },
+      { t: 'call', table: 'zI', opcode: 0, argc: 1, site: 600, tableBytes: { type: 'Uint8Array', length: 256, base64: 'cyEeFbzi' }, elementKind: 'functions', caller: 'runVM', machine: { da: { type: '[object Uint8Array]', length: 40877, base64: 'cyEeFbziDVo=' } } },
+    ],
+  };
+  const result = identifyDispatch(trace, { zI: 'functions', wH: 'nonfunctions' });
+  assert.equal(result.table, 'zI');
+  assert.equal(result.caller, 'runVM');
+  assert.equal(result.gbb[0].qab, 218);
+  assert.ok(result.piEntry.tableBytes, 'tableBytes must not be null');
+  assert.equal(result.piEntry.tableBytes.base64, 'cyEeFbziDVo=');
+  assert.equal(result.piEntry.tableLen, 40877);
+  // Program bytes must differ from handler table bytes (256 vs 40877)
+  assert.notEqual(result.piEntry.tableBytes.base64, trace.events[3].tableBytes.base64);
+});
+
+test('fails oracle_not_reached when no program bytes available', () => {
+  // No program bytes in caller args, entry events, or machine.da
+  const trace = {
+    events: [
+      { t: 'entry', name: 'startVM', site: 1000, args: ['AA==', 'object', 'object', 'function', 'function'] },
+      { t: 'caller', name: 'runVM', site: 500, args: [1, 'object', 0, 218, 'object'] },
+      { t: 'call', table: 'zI', opcode: 0, argc: 1, site: 600, tableBytes: { type: 'Uint8Array', length: 256, base64: 'cyEeFbzi' }, elementKind: 'functions', caller: 'runVM' },
+    ],
+  };
+  assert.throws(() => identifyDispatch(trace, { zI: 'functions' }), (error) => {
+    assert.equal(error.code, 'oracle_not_reached');
+    return true;
+  });
+});

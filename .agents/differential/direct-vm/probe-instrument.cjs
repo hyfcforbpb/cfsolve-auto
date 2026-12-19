@@ -98,13 +98,14 @@ const PROBE_RECORDER = `(function(){
     events: ev,
     toBytes: toBytes,
     elementKind: elementKind,
-    recordCall: function(table, tableObj, opcode, argc, site, caller){
+    recordCall: function(table, tableObj, opcode, argc, site, caller, machine){
       if (ev.length < cap) {
         try {
           ev.push({
             t:'call', table: table, opcode: opcode, argc: argc, site: site,
             tableBytes: toBytes(tableObj), elementKind: elementKind(tableObj),
-            caller: caller || null
+            caller: caller || null,
+            machine: machine ? { da: toBytes(machine.da) } : null
           });
         } catch(e){}
       }
@@ -170,10 +171,13 @@ function wrapDetachedCall(source, call, enclosingFnName) {
   // ACTUAL call's caller (not just any caller). The enclosing function name is
   // the innermost named function containing this dispatch call.
   const callerName = enclosingFnName || null;
+  // The first machine argument (the VM machine object) is passed to recordCall
+  // so it can capture machine['da'] (the program byte table) via toBytes.
+  const machineArg = call.node.arguments.length > 0 ? source.slice(call.node.arguments[0].start, call.node.arguments[0].end) : 'null';
   return {
     start: indexNode.start,
     end: indexNode.end,
-    text: `(window.__vmProbe.recordCall(${JSON.stringify(tableName)},${tableObjText},${indexText},${argc},${site},${JSON.stringify(callerName)}),${indexText})`,
+    text: `(window.__vmProbe.recordCall(${JSON.stringify(tableName)},${tableObjText},${indexText},${argc},${site},${JSON.stringify(callerName)},${machineArg}),${indexText})`,
   };
 }
 

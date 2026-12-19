@@ -160,6 +160,19 @@ function identifyDispatch(trace, tableElements = {}) {
         if (tableBytes) break;
       }
     }
+    // Fallback: use the machine's program field (machine['da']) captured at the
+    // dispatch site. In some variants the program bytes are not passed as direct
+    // caller args but are stored as a machine property.
+    if (!tableBytes && dispatchCall.machine && dispatchCall.machine.da) {
+      tableBytes = dispatchCall.machine.da;
+    }
+    // If no program bytes are available from any source, fail bounded.
+    if (!tableBytes) {
+      throw Object.assign(new Error('oracle_not_reached: no program bytes available from caller args, entry events, or machine.da'), {
+        code: 'oracle_not_reached',
+        detail: { tableBytes: null },
+      });
+    }
     const tableLen = tableBytes && typeof tableBytes.length === 'number' ? tableBytes.length : null;
 
     // The qab is the 4th argument (index 3) of the BOUND caller event's args,
