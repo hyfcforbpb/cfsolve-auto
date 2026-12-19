@@ -227,3 +227,28 @@ test('fails oracle_not_reached when no program bytes available', () => {
     return true;
   });
 });
+
+test('machine.da takes precedence over conflicting caller/entry args', () => {
+  // Conflicting sources: caller args have program bytes AQID, entry events have
+  // different bytes, but machine.da has the ACTUAL dispatch bytes ESIzRA==.
+  // machine.da must win, and qab must stay bound to the caller.
+  const callerProg = { type: '[object Uint8Array]', length: 3, base64: 'AQID' };
+  const entryProg = { type: '[object Uint8Array]', length: 4, base64: 'BAUG' };
+  const machineProg = { type: '[object Uint8Array]', length: 4, base64: 'ESIzRA==' };
+  const trace = {
+    events: [
+      { t: 'entry', name: 'startVM', site: 1000, args: [entryProg, 'object', 'object'] },
+      { t: 'caller', name: 'runVM', site: 500, args: [1, 'object', callerProg, 73, 'object'] },
+      { t: 'call', table: 'zI', opcode: 0, argc: 1, site: 600, tableBytes: { type: 'Uint8Array', length: 256, base64: 'cyEeFbzi' }, elementKind: 'functions', caller: 'runVM', machine: { da: machineProg } },
+    ],
+  };
+  const result = identifyDispatch(trace, { zI: 'functions' });
+  assert.equal(result.table, 'zI');
+  assert.equal(result.caller, 'runVM');
+  assert.equal(result.gbb[0].qab, 73, 'qab stays bound to the caller');
+  assert.equal(result.piEntry.tableBytes.base64, 'ESIzRA==', 'machine.da wins over caller/entry args');
+  assert.equal(result.piEntry.tableLen, 4);
+  // Must NOT use caller bytes (AQID) or entry bytes (BAUG)
+  assert.notEqual(result.piEntry.tableBytes.base64, 'AQID');
+  assert.notEqual(result.piEntry.tableBytes.base64, 'BAUG');
+});

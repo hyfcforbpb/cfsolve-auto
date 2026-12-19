@@ -152,23 +152,28 @@ function identifyDispatch(trace, tableElements = {}) {
       if (strings.length) return strings[strings.length - 1];
       return null;
     }
-    let tableBytes = boundCaller ? pickProgramFromArgs(boundCaller.args) : null;
+    // Priority 1: use the machine's program field (machine['da']) captured at the
+    // dispatch site. This is the ACTUAL program bytes used by the VM dispatch,
+    // and takes precedence over caller/entry args which may be stale or from a
+    // different invocation.
+    let tableBytes = null;
+    if (dispatchCall.machine && dispatchCall.machine.da) {
+      tableBytes = dispatchCall.machine.da;
+    }
+    // Priority 2: fall back to the bound caller's arguments.
+    if (!tableBytes && boundCaller) {
+      tableBytes = pickProgramFromArgs(boundCaller.args);
+    }
+    // Priority 3: fall back to entry events.
     if (!tableBytes) {
-      // Fallback: search entry events for the program byte table.
       for (const ev of entryEvents) {
         tableBytes = pickProgramFromArgs(ev.args);
         if (tableBytes) break;
       }
     }
-    // Fallback: use the machine's program field (machine['da']) captured at the
-    // dispatch site. In some variants the program bytes are not passed as direct
-    // caller args but are stored as a machine property.
-    if (!tableBytes && dispatchCall.machine && dispatchCall.machine.da) {
-      tableBytes = dispatchCall.machine.da;
-    }
     // If no program bytes are available from any source, fail bounded.
     if (!tableBytes) {
-      throw Object.assign(new Error('oracle_not_reached: no program bytes available from caller args, entry events, or machine.da'), {
+      throw Object.assign(new Error('oracle_not_reached: no program bytes available from machine.da, caller args, or entry events'), {
         code: 'oracle_not_reached',
         detail: { tableBytes: null },
       });

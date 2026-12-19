@@ -15,6 +15,7 @@
 
 var zI;
 var wH;
+var programBytes;
 
 class Machine {
   constructor(a, b, c, d) { this.l = a; this.S = b; this.i = c; this.da = d; }
@@ -27,6 +28,11 @@ zI = new Array();
 zI.push(wF);
 zI.push(wF);
 zI.push(function (GR) { return GR; });
+
+// The VM PROGRAM table: a Uint8Array of program bytes that the VM decodes. This
+// is the table whose bytes piEntry.tableBytes must capture (NOT the handler
+// function table). Passed as an argument to the caller.
+programBytes = new Uint8Array([0x73, 0x21, 0x1e, 0x15, 0xbc, 0xe2, 0x0d, 0x5a]);
 
 // string-constant table (ArrayExpression) with CONSTANT-index detached calls.
 function s0() {}
@@ -50,6 +56,9 @@ function runVM(pc, machine, prog, q, r) {
         if (regs[0] < 0 || regs[0] >= table.length) throw Error();
         // pi-form: non-literal prefix (a local = 0) + variable index.
         (regs[1], zI[regs[0]])(m);
+        // Advance the program so the loop terminates (the real VM advances the
+        // decode cursor; here we just push a byte to end the empty-program loop).
+        p.push(1);
       }
       return true;
     }
@@ -63,16 +72,19 @@ function runVM(pc, machine, prog, q, r) {
   }
 }
 
-// wrapper: entry references this, NOT runVM directly (indirect-entry).
+// wrapper: entry references this, NOT runVM directly (indirect-entry). Pass the
+// program byte table as the last argument so the runtime identifier can select
+// it from the caller args.
 function boot(machine, prog) {
-  return runVM(1, machine, prog, 0, []);
+  return runVM(1, machine, prog, 0, programBytes);
 }
 
-// entry: constructs the machine and references `boot` (the wrapper).
+// entry: constructs the machine and references `boot` (the wrapper). Pass an
+// EMPTY program array so the pi-form dispatch (prog.length === 0) executes.
 function startVM(programString, glob, opts, cb1, cb2) {
-  var machine = new Machine(glob, opts, {}, programString);
+  var machine = new Machine(glob, opts, {}, programBytes);
   try {
-    return boot(machine, 0);
+    return boot(machine, []);
   } finally {
     machine.l = null;
   }
