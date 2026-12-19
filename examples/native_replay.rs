@@ -1046,7 +1046,7 @@ mod tests {
         Prefix {
             schema: "specialized-replay-prefix-v1".into(),
             source_sha256: synthetic_snapshot().artifact.sha256,
-            program_fnv1a64: 0xcbf29ce484222325,
+            program_fnv1a64: 0xaf63bd4c8601b7df,
             program_decoded_bytes: 1,
             entry: PrefixEntry { pc: 1, key: 218 },
             steps: vec![
