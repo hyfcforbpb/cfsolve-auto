@@ -2885,12 +2885,14 @@ mod tests {
                 "wrapper(m, regs, program);",
                 "if (ready) { fast(m, regs, program); } else { try { slow(m, regs, program); } catch (e) {} }",
             )
-        .replace(
-            "function dispatch(m, regs, program) { switch (x) { case 0: handlerA(m); break; } }",
-            "var IY = [handlerA]; \
-             function fast(m, regs, program) { for (;;) { (0, IY[program])(m); } } \
-             function slow(m, regs, program) { for (;;) { (0, IY[program])(m); } }",
-        );
+            .replace(
+                "function dispatch(m, regs, program)",
+                "var IY = [handlerA]; function fast(m, regs, program) { for (;;) { (0, IY[program])(m); } } function slow(m, regs, program)",
+            )
+            .replace(
+                "switch (x) { case 0: handlerA(m); break; }",
+                "for (;;) { (0, IY[program])(m); }",
+            );
         let parsed = ParsedScript::parse("t", &source).unwrap();
         let script = parsed.script();
         let found = find(script).unwrap();
