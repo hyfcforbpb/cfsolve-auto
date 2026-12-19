@@ -139,21 +139,25 @@ fn trace_string_fromcharcode() {
 
 #[test]
 fn trace_function_apply() {
-    let source = "function f(fn, args) { return fn.apply(null, args); }";
+    let source = "function add(a, b) { return a + b; } function f(fn, args) { return fn.apply(null, args); }";
     let parsed = ParsedScript::parse("t", source).expect("the source parses");
     let session = Session::empty(parsed.script());
     let mut run = Run::method(&session);
     run.trace = crate::vm::interpret::trace::Trace::new(true);
 
-    let inner = session.declared("f");
+    let target = session.declared("add");
+    let callee = Callable::Script {
+        name: None,
+        function: target,
+        scope: None,
+    };
     let function = Callable::Script {
         name: None,
-        function: inner,
+        function: session.declared("f"),
         scope: None,
     };
     let args = Value::array(vec![Value::Number(1.0), Value::Number(2.0)]);
-    let apply = Callable::Builtin(crate::vm::interpret::Builtin::Apply);
-    let result = run.invoke(&apply, Value::Undefined, vec![Value::function(function), args]);
+    let result = run.invoke(&function, Value::Undefined, vec![Value::function(callee), args]);
     assert!(result.is_ok());
 
     // Should have Get event for apply and Call event
