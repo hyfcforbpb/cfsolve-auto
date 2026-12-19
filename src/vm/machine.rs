@@ -216,4 +216,44 @@ mod tests {
             Expression::Identifier(name) if name.name == "program"
         ));
     }
+
+    #[test]
+    fn definition_selects_pi_fast_path_and_executes_its_initializer() {
+        let parsed = ParsedScript::parse(
+            "t",
+            "function f(O) { \
+               class M {} \
+               var IY = [(m) => { m.answer = 23; }]; \
+               function run(m, pc, key, cells) { \
+                 var regs, index, program; \
+                 regs = m.R; index = m.P; \
+                 write(regs, m.C, cells); \
+                 program = read(regs, index); \
+                 if (program.length === 0) { pi(m, regs, program); } \
+                 else { try { pR(m, regs, program); } catch (e) {} } \
+               } \
+               function pR(m, regs, program) { \
+                 for (program = 1;;) { (0, IY[program])(m); } \
+               } \
+               function pi(m, regs, program) { \
+                 for (program = 0;;) { var zero = 0; (zero, IY[program])(m); } \
+               } \
+               function read(regs, index) { return regs[index]; } \
+               function write(regs, index, value) { regs[index] = value; } \
+               O.vlJM8 = function(p) { return run(new M(p), 0, 238, []); }; \
+             }",
+        )
+        .unwrap();
+        let definition = Definition::from_script(parsed.script())
+            .expect("pi fast path must win over the try-guarded pR slow path");
+        assert_eq!(
+            definition.run.dispatch.function.id.as_ref().unwrap().name,
+            "pi"
+        );
+        assert!(definition.dispatch.decoder.initializer.is_some());
+        assert!(matches!(
+            definition.dispatch.decoder.opcode,
+            Expression::Identifier(name) if name.name == "program"
+        ));
+    }
 }

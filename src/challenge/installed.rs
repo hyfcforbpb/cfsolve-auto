@@ -197,7 +197,9 @@ fn number(frame: &Frame<Held>, term: &Term) -> Option<f64> {
 
 /// Stable reason classes for an unfollowed instruction; raw interpreter reasons stay private.
 fn unfollowed_kind(reason: &str) -> u8 {
-    if reason.contains(", whose setup stopped: ") {
+    if reason == "{name: \"Error\"}" {
+        26
+    } else if reason.contains(", whose setup stopped: ") {
         25
     } else if reason == "maximum script call depth" {
         1
@@ -463,7 +465,8 @@ impl InstallationDiagnostics {
                     diag.faults += 1;
                     if diag.faults == 1 {
                         diag.fault_opcode = *opcode;
-                        diag.fault_kind = reasons.first().map_or(0, |reason| unfollowed_kind(reason));
+                        diag.fault_kind =
+                            reasons.first().map_or(0, |reason| unfollowed_kind(reason));
                     }
                 }
                 Cause::TooManyPaths { .. } => diag.too_many_paths += 1,
@@ -477,7 +480,11 @@ impl InstallationDiagnostics {
                 match path.exit {
                     Exit::Return => diag.returning += 1,
                     Exit::Next { .. } => diag.next += 1,
-                    Exit::Unfollowed { pc, key, ref reason } => {
+                    Exit::Unfollowed {
+                        pc,
+                        key,
+                        ref reason,
+                    } => {
                         diag.unfollowed += 1;
                         if diag.unfollowed_kind == 0 {
                             diag.unfollowed_pc = pc;
@@ -487,16 +494,19 @@ impl InstallationDiagnostics {
                         }
                         diag.depth_limited += usize::from(
                             reason == "maximum script call depth"
-                                || reason.ends_with(", whose setup stopped: maximum script call depth"),
+                                || reason
+                                    .ends_with(", whose setup stopped: maximum script call depth"),
                         );
                     }
                     Exit::Throw => diag.throwing += 1,
                 }
                 diag.effects += path.effects.len();
                 for effect in &path.effects {
-                    diag.closures += usize::from(matches!(effect, Effect::Set(_, Term::Closure { .. })));
+                    diag.closures +=
+                        usize::from(matches!(effect, Effect::Set(_, Term::Closure { .. })));
                     diag.calls += usize::from(effect.call().is_some());
-                    diag.property_writes += usize::from(matches!(effect, Effect::SetProperty { .. }));
+                    diag.property_writes +=
+                        usize::from(matches!(effect, Effect::SetProperty { .. }));
                 }
                 frame.begin();
                 frame.follow(pc, &path.effects, evaluate, |frame, effect| {
@@ -655,33 +665,45 @@ mod tests {
             pc: 10,
             key: 7,
             opcode: 3,
-            paths: vec![Path {
-                conditions: vec![],
-                effects: vec![
-                    Effect::Set(
-                        1,
-                        Term::Closure { pc: 20, key: 2, parameters: vec![], arity: 0 },
-                    ),
-                    Effect::SetProperty {
-                        object: Box::new(Term::Reg(0)),
-                        key: Box::new(Term::Const(Constant::String("x".into()))),
-                        value: Box::new(Term::Const(Constant::Number(1.0))),
-                    },
-                    Effect::Set(
-                        2,
-                        Term::Call {
-                            callee: Box::new(Term::Reg(1)),
-                            this: None,
-                            arguments: vec![],
+            paths: vec![
+                Path {
+                    conditions: vec![],
+                    effects: vec![
+                        Effect::Set(
+                            1,
+                            Term::Closure {
+                                pc: 20,
+                                key: 2,
+                                parameters: vec![],
+                                arity: 0,
+                            },
+                        ),
+                        Effect::SetProperty {
+                            object: Box::new(Term::Reg(0)),
+                            key: Box::new(Term::Const(Constant::String("x".into()))),
+                            value: Box::new(Term::Const(Constant::Number(1.0))),
                         },
-                    ),
-                ],
-                exit: Exit::Return,
-            }, Path {
-                conditions: vec![],
-                effects: vec![],
-                exit: Exit::Unfollowed { pc: 11, key: 8, reason: "array method private".into() },
-            }],
+                        Effect::Set(
+                            2,
+                            Term::Call {
+                                callee: Box::new(Term::Reg(1)),
+                                this: None,
+                                arguments: vec![],
+                            },
+                        ),
+                    ],
+                    exit: Exit::Return,
+                },
+                Path {
+                    conditions: vec![],
+                    effects: vec![],
+                    exit: Exit::Unfollowed {
+                        pc: 11,
+                        key: 8,
+                        reason: "array method private".into(),
+                    },
+                },
+            ],
         };
         let listing = Listing {
             instructions: BTreeMap::from_iter([(10, instruction)]),
@@ -731,32 +753,72 @@ mod tests {
         ] {
             assert_eq!(unfollowed_kind(reason), kind, "{reason}");
         }
-        assert_eq!(setup_kind("memberIndex, whose setup stopped: array method private"), 11);
-        assert_eq!(setup_kind("memberIndex, whose setup stopped: a declaration"), 9);
+        assert_eq!(
+            setup_kind("memberIndex, whose setup stopped: array method private"),
+            11
+        );
+        assert_eq!(
+            setup_kind("memberIndex, whose setup stopped: a declaration"),
+            9
+        );
         assert_eq!(setup_kind("array method private"), 0);
+    }
+
+    #[test]
+    fn fault_reason_classes_recognize_builtin_error_without_source_text() {
+        let reason = Term::Object(vec![(
+            "name".into(),
+            Term::Const(Constant::String("Error".into())),
+        )])
+        .to_string();
+        assert_eq!(reason, "{name: \"Error\"}");
+        assert_eq!(unfollowed_kind(&reason), 26);
+        assert_eq!(unfollowed_kind("{name: private}"), 9);
     }
 
     #[test]
     fn observe_counts_each_decode_failure_cause_without_source_text() {
         let listing = Listing {
             failures: vec![
-                Failure { pc: 0, key: 1, cause: Cause::PastEnd },
+                Failure {
+                    pc: 0,
+                    key: 1,
+                    cause: Cause::PastEnd,
+                },
                 Failure {
                     pc: 1,
                     key: 2,
-                    cause: Cause::Undecoded { reason: "maximum script call depth".into() },
+                    cause: Cause::Undecoded {
+                        reason: "maximum script call depth".into(),
+                    },
                 },
-                Failure { pc: 2, key: 3, cause: Cause::NoHandler { opcode: 7 } },
+                Failure {
+                    pc: 2,
+                    key: 3,
+                    cause: Cause::NoHandler { opcode: 7 },
+                },
                 Failure {
                     pc: 3,
                     key: 4,
-                    cause: Cause::Faults { opcode: 8, reasons: vec!["private".into()] },
+                    cause: Cause::Faults {
+                        opcode: 174,
+                        reasons: vec!["{name: \"Error\"}".into()],
+                    },
                 },
-                Failure { pc: 4, key: 5, cause: Cause::TooManyPaths { opcode: 9, limit: 64 } },
+                Failure {
+                    pc: 4,
+                    key: 5,
+                    cause: Cause::TooManyPaths {
+                        opcode: 9,
+                        limit: 64,
+                    },
+                },
                 Failure {
                     pc: 5,
                     key: 6,
-                    cause: Cause::Undecoded { reason: "other private detail".into() },
+                    cause: Cause::Undecoded {
+                        reason: "other private detail".into(),
+                    },
                 },
             ],
             ..Listing::default()
@@ -770,8 +832,8 @@ mod tests {
         assert_eq!(diag.no_handler, 1);
         assert_eq!(diag.no_handler_opcode, 7);
         assert_eq!(diag.faults, 1);
-        assert_eq!(diag.fault_opcode, 8);
-        assert_eq!(diag.fault_kind, 9);
+        assert_eq!(diag.fault_opcode, 174);
+        assert_eq!(diag.fault_kind, 26);
         assert_eq!(diag.too_many_paths, 1);
         assert_eq!(diag.depth_limited, 1);
         let text = diag.shape_text();
@@ -851,10 +913,13 @@ mod tests {
     /// Uses the production shape: `reg1 = Get(Global, "window")` which `evaluate` maps to
     /// `Held::Window`.
     fn window_setup() -> Vec<Effect> {
-        vec![set_reg(1, Term::Get(
-            Box::new(Term::Global(String::new())),
-            Box::new(string_term("window")),
-        ))]
+        vec![set_reg(
+            1,
+            Term::Get(
+                Box::new(Term::Global(String::new())),
+                Box::new(string_term("window")),
+            ),
+        )]
     }
 
     /// Helper: `SetProperty` on `window` (reg 1) with the given key and value.
@@ -876,7 +941,10 @@ mod tests {
         let init = BTreeSet::from([0u32]);
         let diag = InstallationDiagnostics::observe(&listing, &init, "target", 0);
         assert_eq!(diag.instructions_total, 2, "total instructions in listing");
-        assert_eq!(diag.initialization_instructions, 1, "only pc=0 is in initialization");
+        assert_eq!(
+            diag.initialization_instructions, 1,
+            "only pc=0 is in initialization"
+        );
     }
 
     #[test]
@@ -897,10 +965,22 @@ mod tests {
         let init = BTreeSet::from([0u32]);
         let diag = InstallationDiagnostics::observe(&listing, &init, target, 0);
         assert_eq!(diag.target_paths, 1, "one path writes to target key");
-        assert_eq!(diag.target_initialization, 1, "target write is on initialization PC");
-        assert_eq!(diag.target_window_writes, 1, "target write is a window write");
-        assert_eq!(diag.target_direct_calls, 1, "target value is directly Term::Call");
-        assert_eq!(diag.target_known_string_calls, 1, "call has one known string argument");
+        assert_eq!(
+            diag.target_initialization, 1,
+            "target write is on initialization PC"
+        );
+        assert_eq!(
+            diag.target_window_writes, 1,
+            "target write is a window write"
+        );
+        assert_eq!(
+            diag.target_direct_calls, 1,
+            "target value is directly Term::Call"
+        );
+        assert_eq!(
+            diag.target_known_string_calls, 1,
+            "call has one known string argument"
+        );
         assert_eq!(diag.target_unresolved_values, 0, "value is resolved");
     }
 
@@ -911,19 +991,31 @@ mod tests {
         // The target value is a previously stored Built, not a direct Call.
         let target = "myTransform";
         let mut effects = window_setup();
-        effects.push(set_reg(5, Term::Call {
-            callee: Box::new(Term::Global("factory".into())),
-            this: None,
-            arguments: vec![string_term("secret456")],
-        }));
+        effects.push(set_reg(
+            5,
+            Term::Call {
+                callee: Box::new(Term::Global("factory".into())),
+                this: None,
+                arguments: vec![string_term("secret456")],
+            },
+        ));
         effects.push(window_set(string_term(target), Term::Reg(5)));
         let listing = listing_with(vec![instruction_at(0, effects)], 0);
         let init = BTreeSet::from([0u32]);
         let diag = InstallationDiagnostics::observe(&listing, &init, target, 0);
         assert_eq!(diag.target_paths, 1, "one path writes to target key");
-        assert_eq!(diag.target_window_writes, 1, "target write is a window write");
-        assert_eq!(diag.target_direct_calls, 0, "value is Reg, not directly Term::Call");
-        assert_eq!(diag.target_known_string_calls, 1, "previously stored Built with known string");
+        assert_eq!(
+            diag.target_window_writes, 1,
+            "target write is a window write"
+        );
+        assert_eq!(
+            diag.target_direct_calls, 0,
+            "value is Reg, not directly Term::Call"
+        );
+        assert_eq!(
+            diag.target_known_string_calls, 1,
+            "previously stored Built with known string"
+        );
         assert_eq!(diag.target_unresolved_values, 0, "value is resolved");
     }
 
@@ -937,7 +1029,10 @@ mod tests {
         let init = BTreeSet::from([0u32]);
         let diag = InstallationDiagnostics::observe(&listing, &init, target, 0);
         assert_eq!(diag.target_paths, 1, "one path writes to target key");
-        assert_eq!(diag.target_window_writes, 1, "target write is a window write");
+        assert_eq!(
+            diag.target_window_writes, 1,
+            "target write is a window write"
+        );
         assert_eq!(diag.target_unresolved_values, 1, "value cannot be resolved");
         assert_eq!(diag.target_direct_calls, 0, "not a direct call");
         assert_eq!(diag.target_known_string_calls, 0, "not a known string call");
@@ -951,16 +1046,17 @@ mod tests {
         let listing = listing_with(
             vec![
                 instruction_at(0, window_setup()),
-                instruction_at(10, vec![
-                    window_set(
+                instruction_at(
+                    10,
+                    vec![window_set(
                         string_term(target),
                         Term::Call {
                             callee: Box::new(Term::Global("factory".into())),
                             this: None,
                             arguments: vec![string_term("secret")],
                         },
-                    ),
-                ]),
+                    )],
+                ),
             ],
             0,
         );
@@ -972,7 +1068,10 @@ mod tests {
         // target_paths counts ALL paths that write to target (even non-init).
         assert_eq!(diag.target_paths, 1, "target write exists in listing");
         // target_initialization only counts writes on initialization PCs.
-        assert_eq!(diag.target_initialization, 0, "target write is NOT on initialization PC");
+        assert_eq!(
+            diag.target_initialization, 0,
+            "target write is NOT on initialization PC"
+        );
     }
 
     #[test]
@@ -988,7 +1087,10 @@ mod tests {
         let listing = listing_with(vec![instruction_at(0, effects)], 0);
         let init = BTreeSet::from([0u32]);
         let diag = InstallationDiagnostics::observe(&listing, &init, "target", 0);
-        assert_eq!(diag.unresolved_keys, 2, "two SetProperty keys cannot be resolved");
+        assert_eq!(
+            diag.unresolved_keys, 2,
+            "two SetProperty keys cannot be resolved"
+        );
     }
 
     #[test]
@@ -1017,14 +1119,23 @@ mod tests {
         // Target key matches but value is a literal, not a call.
         let target = "myTransform";
         let mut effects = window_setup();
-        effects.push(window_set(string_term(target), string_term("just_a_string")));
+        effects.push(window_set(
+            string_term(target),
+            string_term("just_a_string"),
+        ));
         let listing = listing_with(vec![instruction_at(0, effects)], 0);
         let init = BTreeSet::from([0u32]);
         let diag = InstallationDiagnostics::observe(&listing, &init, target, 0);
         assert_eq!(diag.target_paths, 1, "one path writes to target key");
-        assert_eq!(diag.target_window_writes, 1, "target write is a window write");
+        assert_eq!(
+            diag.target_window_writes, 1,
+            "target write is a window write"
+        );
         assert_eq!(diag.target_direct_calls, 0, "literal is not a direct call");
-        assert_eq!(diag.target_known_string_calls, 0, "literal is not a known string call");
+        assert_eq!(
+            diag.target_known_string_calls, 0,
+            "literal is not a known string call"
+        );
         assert_eq!(diag.target_unresolved_values, 0, "literal is resolved");
     }
 
@@ -1047,6 +1158,9 @@ mod tests {
         assert_eq!(diag.target_paths, 0, "no path writes to target key");
         assert_eq!(diag.target_window_writes, 0, "no target window write");
         assert_eq!(diag.target_direct_calls, 0, "no target direct call");
-        assert_eq!(diag.target_known_string_calls, 0, "no target known string call");
+        assert_eq!(
+            diag.target_known_string_calls, 0,
+            "no target known string call"
+        );
     }
 }

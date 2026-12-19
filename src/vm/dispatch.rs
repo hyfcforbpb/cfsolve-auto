@@ -10,7 +10,7 @@
 use std::{ptr, slice};
 
 use anyhow::{Context, Result, bail};
-use oxc::ast::ast::{Expression, Function, Statement, VariableDeclaration};
+use oxc::ast::ast::{Expression, ForStatementInit, Function, Statement, VariableDeclaration};
 use oxc::span::GetSpan;
 use oxc::syntax::operator::BinaryOperator;
 
@@ -34,6 +34,7 @@ pub(crate) struct Decoder<'a> {
     pub(crate) function: &'a Function<'a>,
     /// The loop's local declarations, run without their initializers.
     pub(crate) declarations: Vec<&'a VariableDeclaration<'a>>,
+    pub(crate) initializer: Option<&'a ForStatementInit<'a>>,
     pub(crate) decoding: &'a [Statement<'a>],
     /// The switch discriminant, a local holding the opcode.
     pub(crate) opcode: &'a Expression<'a>,
@@ -45,6 +46,7 @@ impl Decoder<'_> {
         Routine {
             parameters: &self.function.params,
             declarations: &self.declarations,
+            initializer: self.initializer,
             statements: self.decoding,
             returns: Some(self.opcode),
             address: ptr::from_ref(self).addr(),
@@ -67,31 +69,41 @@ impl<'a> Dispatch<'a> {
             .body
             .as_deref()
             .context("the dispatch loop function has no body")?;
-        let looping = body
+        let (looping, initializer) = body
             .statements
             .iter()
             .find_map(|statement| match statement {
-                Statement::WhileStatement(looping) => Some(&looping.body),
-                Statement::ForStatement(looping) => Some(&looping.body),
+                Statement::WhileStatement(looping) => Some((&looping.body, None)),
+                Statement::ForStatement(looping) => Some((&looping.body, looping.init.as_ref())),
                 _ => None,
             })
             .context("the dispatch loop function has no loop")?;
         let statements = block_statements(looping);
 
         // Try switch-based dispatch first.
-        if let Some((at, switch)) = statements
-            .iter()
-            .enumerate()
-            .find_map(|(at, statement)| match statement {
-                Statement::SwitchStatement(switch) => Some((at, switch)),
-                _ => None,
-            })
+        if let Some((at, switch)) =
+            statements
+                .iter()
+                .enumerate()
+                .find_map(|(at, statement)| match statement {
+                    Statement::SwitchStatement(switch) => Some((at, switch)),
+                    _ => None,
+                })
         {
-            return Self::from_switch(script, dispatch, function, body, statements, at, switch);
+            return Self::from_switch(
+                script,
+                dispatch,
+                function,
+                body,
+                statements,
+                at,
+                switch,
+                initializer,
+            );
         }
 
         // Fallback: array-dispatch via computed table call `(0, IY[pc])(m)`.
-        Self::from_array(script, dispatch, function, body, statements)
+        Self::from_array(script, dispatch, function, body, statements, initializer)
     }
 
     /// Creates a Dispatch from a switch-based dispatch loop.
@@ -103,6 +115,7 @@ impl<'a> Dispatch<'a> {
         statements: &'a [Statement<'a>],
         at: usize,
         switch: &'a oxc::ast::ast::SwitchStatement<'a>,
+        initializer: Option<&'a ForStatementInit<'a>>,
     ) -> Result<Self> {
         let opcode = &switch.discriminant;
         let Expression::Identifier(opcode_name) = opcode else {
@@ -138,6 +151,7 @@ impl<'a> Dispatch<'a> {
             decoder: Decoder {
                 function,
                 declarations,
+                initializer,
                 decoding,
                 opcode,
             },
@@ -153,6 +167,7 @@ impl<'a> Dispatch<'a> {
         function: &'a Function<'a>,
         body: &'a oxc::ast::ast::FunctionBody<'a>,
         statements: &'a [Statement<'a>],
+        initializer: Option<&'a ForStatementInit<'a>>,
     ) -> Result<Self> {
         let machine = dispatch
             .machine()
@@ -183,6 +198,7 @@ impl<'a> Dispatch<'a> {
             decoder: Decoder {
                 function,
                 declarations,
+                initializer,
                 decoding: prefix,
                 opcode: descriptor.index,
             },
@@ -265,7 +281,10 @@ mod tests {
         let function = declared_dispatch(script);
         let dispatch = Dispatch::from_loop(
             script,
-            &DispatchLoop { function, arguments: vec![Argument::Machine] },
+            &DispatchLoop {
+                function,
+                arguments: vec![Argument::Machine],
+            },
         )
         .unwrap();
         assert!(matches!(dispatch.decoder.opcode, Expression::Identifier(_)));
@@ -288,7 +307,10 @@ mod tests {
         let function = declared_dispatch(script);
         let dispatch = Dispatch::from_loop(
             script,
-            &DispatchLoop { function, arguments: vec![Argument::Machine] },
+            &DispatchLoop {
+                function,
+                arguments: vec![Argument::Machine],
+            },
         )
         .unwrap();
         // The opcode should be the table index expression (pc).
@@ -308,7 +330,10 @@ mod tests {
         let function = declared_dispatch(script);
         let dispatch = Dispatch::from_loop(
             script,
-            &DispatchLoop { function, arguments: vec![Argument::Machine] },
+            &DispatchLoop {
+                function,
+                arguments: vec![Argument::Machine],
+            },
         )
         .unwrap();
         assert!(matches!(dispatch.decoder.opcode, Expression::Identifier(_)));
@@ -326,7 +351,10 @@ mod tests {
         let function = declared_dispatch(script);
         let dispatch = Dispatch::from_loop(
             script,
-            &DispatchLoop { function, arguments: vec![Argument::Machine] },
+            &DispatchLoop {
+                function,
+                arguments: vec![Argument::Machine],
+            },
         )
         .unwrap();
         assert!(matches!(dispatch.decoder.opcode, Expression::Identifier(_)));
@@ -346,9 +374,15 @@ mod tests {
         let function = declared_dispatch(script);
         let result = Dispatch::from_loop(
             script,
-            &DispatchLoop { function, arguments: vec![Argument::Machine] },
+            &DispatchLoop {
+                function,
+                arguments: vec![Argument::Machine],
+            },
         );
-        assert!(result.is_err(), "direct computed member calls must be rejected");
+        assert!(
+            result.is_err(),
+            "direct computed member calls must be rejected"
+        );
     }
 
     #[test]
@@ -363,7 +397,10 @@ mod tests {
         let function = declared_dispatch(script);
         let dispatch = Dispatch::from_loop(
             script,
-            &DispatchLoop { function, arguments: vec![Argument::Machine] },
+            &DispatchLoop {
+                function,
+                arguments: vec![Argument::Machine],
+            },
         )
         .unwrap();
         // The opcode should be the identifier "key".
@@ -386,7 +423,10 @@ mod tests {
         let function = declared_dispatch(script);
         let dispatch = Dispatch::from_loop(
             script,
-            &DispatchLoop { function, arguments: vec![Argument::Machine] },
+            &DispatchLoop {
+                function,
+                arguments: vec![Argument::Machine],
+            },
         )
         .unwrap();
         assert!(matches!(dispatch.decoder.opcode, Expression::Identifier(_)));
@@ -404,7 +444,10 @@ mod tests {
         let function = declared_dispatch(script);
         let result = Dispatch::from_loop(
             script,
-            &DispatchLoop { function, arguments: vec![Argument::Machine] },
+            &DispatchLoop {
+                function,
+                arguments: vec![Argument::Machine],
+            },
         );
         assert!(result.is_err(), "non-identifier index should fail");
     }
@@ -421,7 +464,10 @@ mod tests {
         let function = declared_dispatch(script);
         let dispatch = Dispatch::from_loop(
             script,
-            &DispatchLoop { function, arguments: vec![Argument::Machine] },
+            &DispatchLoop {
+                function,
+                arguments: vec![Argument::Machine],
+            },
         )
         .unwrap();
         // Local declarations should be preserved.
@@ -440,7 +486,10 @@ mod tests {
         let function = declared_dispatch(script);
         let result = Dispatch::from_loop(
             script,
-            &DispatchLoop { function, arguments: vec![Argument::Machine] },
+            &DispatchLoop {
+                function,
+                arguments: vec![Argument::Machine],
+            },
         );
         assert!(result.is_err(), "dispatch without loop should fail");
     }
@@ -457,7 +506,10 @@ mod tests {
         let function = declared_dispatch(script);
         let dispatch = Dispatch::from_loop(
             script,
-            &DispatchLoop { function, arguments: vec![Argument::Machine] },
+            &DispatchLoop {
+                function,
+                arguments: vec![Argument::Machine],
+            },
         )
         .unwrap();
         assert!(matches!(dispatch.decoder.opcode, Expression::Identifier(_)));
@@ -476,10 +528,15 @@ mod tests {
         let function = declared_dispatch(script);
         let dispatch = Dispatch::from_loop(
             script,
-            &DispatchLoop { function, arguments: vec![Argument::Machine] },
+            &DispatchLoop {
+                function,
+                arguments: vec![Argument::Machine],
+            },
         )
         .expect("a temporary negative index is a decoding concern, not an extraction error");
-        assert!(matches!(dispatch.decoder.opcode, Expression::Identifier(name) if name.name == "Ij"));
+        assert!(
+            matches!(dispatch.decoder.opcode, Expression::Identifier(name) if name.name == "Ij")
+        );
         assert_eq!(dispatch.decoder.decoding.len(), 1);
     }
 
@@ -495,7 +552,10 @@ mod tests {
             let function = declared_dispatch(script);
             let result = Dispatch::from_loop(
                 script,
-                &DispatchLoop { function, arguments: vec![Argument::Machine] },
+                &DispatchLoop {
+                    function,
+                    arguments: vec![Argument::Machine],
+                },
             );
             assert!(result.is_err(), "invalid dispatch site must fail: {source}");
         }
@@ -504,17 +564,65 @@ mod tests {
     #[test]
     fn array_dispatch_rejects_reassigned_or_spread_table() {
         for table in ["var IY = []; IY = [];", "var IY = [...handlers];"] {
-            let source = format!(
-                "{table} function dispatch(m, pc) {{ for (;;) {{ (0, IY[pc])(m); }} }}"
-            );
+            let source =
+                format!("{table} function dispatch(m, pc) {{ for (;;) {{ (0, IY[pc])(m); }} }}");
             let parsed = ParsedScript::parse("t", &source).unwrap();
             let script = parsed.script();
             let function = declared_dispatch(script);
             let result = Dispatch::from_loop(
                 script,
-                &DispatchLoop { function, arguments: vec![Argument::Machine] },
+                &DispatchLoop {
+                    function,
+                    arguments: vec![Argument::Machine],
+                },
             );
             assert!(result.is_err(), "invalid table must fail: {source}");
         }
+    }
+
+    #[test]
+    fn array_dispatch_accepts_local_identifier_sequence_prefix() {
+        let parsed = ParsedScript::parse(
+            "t",
+            "var IY = []; function dispatch(m, pc) { for (;;) { var zero = 0; (zero, IY[pc])(m); } }",
+        )
+        .unwrap();
+        let script = parsed.script();
+        let function = declared_dispatch(script);
+        let dispatch = Dispatch::from_loop(
+            script,
+            &DispatchLoop {
+                function,
+                arguments: vec![Argument::Machine],
+            },
+        )
+        .expect("reading a local sequence prefix has no side effects");
+        assert!(
+            matches!(dispatch.decoder.opcode, Expression::Identifier(name) if name.name == "pc")
+        );
+    }
+
+    #[test]
+    fn array_dispatch_executes_for_initializer_before_prefix() {
+        let parsed = ParsedScript::parse(
+            "t",
+            "var IY = []; function dispatch(m, pc) { for (pc = 23;;) { (0, IY[pc])(m); } }",
+        )
+        .unwrap();
+        let script = parsed.script();
+        let function = declared_dispatch(script);
+        let dispatch = Dispatch::from_loop(
+            script,
+            &DispatchLoop {
+                function,
+                arguments: vec![Argument::Machine],
+            },
+        )
+        .unwrap();
+        assert!(
+            dispatch.decoder.initializer.is_some(),
+            "for-init must run before the loop prefix"
+        );
+        assert!(dispatch.decoder.decoding.is_empty());
     }
 }

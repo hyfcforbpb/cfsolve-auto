@@ -3,7 +3,8 @@
 use std::ptr;
 
 use oxc::ast::ast::{
-    ArrowFunctionExpression, FormalParameters, Function, Statement, VariableDeclaration,
+    ArrowFunctionExpression, ForStatementInit, FormalParameters, Function, Statement,
+    VariableDeclaration,
 };
 
 use super::access::Key;
@@ -120,19 +121,16 @@ impl<'ast> Run<'ast, '_> {
         }
         if self.trace.enabled() {
             let (target, keyhash) = match callable {
-                Callable::Script { name: Some(name), .. } => {
-                    (trace::stable_hash(name), 0)
-                }
-                Callable::Builtin(builtin) => {
-                    (trace::stable_hash(builtin.path()), 0)
-                }
-                Callable::Standard(path) => {
-                    (trace::stable_hash(path), 0)
-                }
+                Callable::Script {
+                    name: Some(name), ..
+                } => (trace::stable_hash(name), 0),
+                Callable::Builtin(builtin) => (trace::stable_hash(builtin.path()), 0),
+                Callable::Standard(path) => (trace::stable_hash(path), 0),
                 _ => (0, 0),
             };
             let value = 7;
-            self.trace.call(target, keyhash, value, arguments.len() as u8);
+            self.trace
+                .call(target, keyhash, value, arguments.len() as u8);
         }
         self.call_depth += 1;
         let result = self.invoke_inner(callable, this, arguments);
@@ -454,7 +452,11 @@ fn declared(routine: Routine<'_>) -> usize {
         .declarations
         .iter()
         .map(|declaration| count(declaration));
-    statements.chain(declarations).sum()
+    let initializer = routine.initializer.map(|initializer| match initializer {
+        ForStatementInit::VariableDeclaration(declaration) => count(declaration),
+        _ => 0,
+    });
+    statements.chain(declarations).chain(initializer).sum()
 }
 
 #[cfg(test)]
@@ -478,7 +480,10 @@ mod tests {
                 .env(RECURSIVE_CHILD, "1")
                 .status()
                 .unwrap();
-            assert!(status.success(), "recursive child crashed or rejected the depth guard: {status}");
+            assert!(
+                status.success(),
+                "recursive child crashed or rejected the depth guard: {status}"
+            );
             return;
         }
         let parsed = ParsedScript::parse("t", "function recurse() { return recurse(); }").unwrap();

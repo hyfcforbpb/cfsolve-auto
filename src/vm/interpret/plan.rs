@@ -33,6 +33,8 @@ pub(crate) struct Routine<'ast> {
     pub(crate) parameters: &'ast FormalParameters<'ast>,
     /// Declarations run first without their initializers, so they only declare their names.
     pub(crate) declarations: &'ast [&'ast VariableDeclaration<'ast>],
+    /// The dispatch loop's initializer, run once before its decoding statements.
+    pub(crate) initializer: Option<&'ast ForStatementInit<'ast>>,
     pub(crate) statements: &'ast [Stmt<'ast>],
     /// What the routine returns after its statements, if they do not return.
     pub(crate) returns: Option<&'ast Expr<'ast>>,
@@ -47,6 +49,7 @@ impl<'ast> Routine<'ast> {
         Some(Self {
             parameters: &function.params,
             declarations: &[],
+            initializer: None,
             statements: &body.statements,
             returns: None,
             address: ptr::from_ref(body).addr(),
@@ -135,6 +138,14 @@ impl<'ast> FunctionPlan<'ast> {
         for declaration in routine.declarations {
             for declarator in &declaration.declarations {
                 compiler.declared(declarator);
+            }
+        }
+        if let Some(initializer) = routine.initializer {
+            match initializer {
+                ForStatementInit::VariableDeclaration(declaration) => {
+                    compiler.visit_variable_declaration(declaration);
+                }
+                init => compiler.visit_expression(init.as_expression().expect("an expression")),
             }
         }
         for statement in routine.statements {
@@ -307,6 +318,14 @@ fn captured<'a>(script: Script<'a>, routine: Routine<'a>) -> HashSet<SymbolId> {
             bindings.visit_binding_pattern(&declarator.id);
         }
     }
+    if let Some(initializer) = routine.initializer {
+        match initializer {
+            ForStatementInit::VariableDeclaration(declaration) => {
+                bindings.visit_variable_declaration(declaration);
+            }
+            init => bindings.visit_expression(init.as_expression().expect("an expression")),
+        }
+    }
     for statement in routine.statements {
         bindings.visit_statement(statement);
     }
@@ -317,6 +336,14 @@ fn captured<'a>(script: Script<'a>, routine: Routine<'a>) -> HashSet<SymbolId> {
     });
     for statement in routine.statements {
         nested.visit_statement(statement);
+    }
+    if let Some(initializer) = routine.initializer {
+        match initializer {
+            ForStatementInit::VariableDeclaration(declaration) => {
+                nested.visit_variable_declaration(declaration);
+            }
+            init => nested.visit_expression(init.as_expression().expect("an expression")),
+        }
     }
     nested.0.captured
 }
@@ -488,6 +515,21 @@ impl<'a> PlanCompiler<'a> {
         let mut plan = self.hoisted(routine.statements);
         for declaration in routine.declarations {
             plan.push(self.variables(declaration, false));
+        }
+        if let Some(initializer) = routine.initializer {
+            plan.push(match initializer {
+                ForStatementInit::VariableDeclaration(declaration)
+                    if !declaration.kind.is_using() =>
+                {
+                    self.variables(declaration, true)
+                }
+                ForStatementInit::VariableDeclaration(_) => {
+                    Statement::Expression(self.unsupported("a declaration"))
+                }
+                init => Statement::Expression(
+                    self.expression(init.as_expression().expect("an expression")),
+                ),
+            });
         }
         plan.extend(self.statements(routine.statements));
         if let Some(returned) = routine.returns {
