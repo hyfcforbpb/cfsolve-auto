@@ -47,6 +47,8 @@ Thumbs.db
 .agents/differential/**/*.raw.js
 .agents/differential/**/*.decoded.js
 .agents/differential/**/*.state.js
+.agents/differential/**/*.aststate.js
 .agents/differential/**/*.instrumented.js
+.agents/differential/**/node_modules/
 native-replay-result.json
 differential-verdict.json

@@ -1,0 +1,167 @@
+#!/usr/bin/env node
+/**
+ * ast-instrument.cjs — AST/span-based instrumentation of the BuyTea VM for
+ * opcode43 state capture, independent of obfuscated identifier names.
+ *
+ * Replaces state-instrument.cjs (exact string anchors) with structural discovery
+ * (discover.cjs) + span edits. Works on runner variants that rename functions,
+ * registers, the handler table, and the machine class.
+ *
+ * For each discovered structure we inject a hook using the *actual* identifier
+ * names found in the source:
+ *   - entry (pV):        recordPV(arguments)            at function-body start
+ *   - caller (gbb):      recordGBB(<params...>)         at function-body start
+ *   - dispatch pi:       recordPiEntry(<params...>)     at function-body start
+ *   - dispatch pi call:  wrap the register index -> recordPiDispatch(op, keyReg)
+ *   - dispatch pR:       recordPrEntry(<params...>)     at function-body start
+ *   - dispatch pR call:  wrap the register index -> recordPrDispatch(op, keyReg)
+ *
+ * The key-register argument for the dispatch hooks is the dispatch function's
+ * second parameter (f6 in the fixed artifact), discovered from its params.
+ *
+ * Output = RECORDER + edited source. If any required structure is missing,
+ * discovery throws UnsupportedAnchor (bounded, no source leak) before any edit.
+ *
+ * Usage: node ast-instrument.cjs <raw.js> -o <out.js>
+ */
+
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { discover, UnsupportedAnchor } = require('./discover.cjs');
+
+// The recorder + serializer (same runtime as state-instrument.cjs). It defines
+// window.__vmState with recordPV/recordGBB/recordPiEntry/recordPiDispatch/
+// recordPrEntry/recordPrDispatch and the snap/toBytes/machineSummary helpers.
+const RECORDER = require('./recorder.cjs');
+
+// Return the offset just past the opening `{` of a function's body.
+function bodyOpenOffset(fnNode) {
+  const body = fnNode.body;
+  if (!body || body.type !== 'BlockStatement') {
+    throw new UnsupportedAnchor('function_body', { hasBlock: !!body });
+  }
+  // body.start points at `{`; inject right after it.
+  return body.start + 1;
+}
+
+// Build the param-name list for a function (identifiers only; defaults to []).
+function paramNames(fnNode) {
+  return (fnNode.params || []).map((p) => (p.type === 'Identifier' ? p.name : null));
+}
+
+function instrument(source) {
+  const { dispatch, caller, entry } = discover(source);
+
+  const edits = [];
+  const push = (offset, text) => edits.push({ offset, text });
+
+  // --- entry (pV): recordPV(arguments) ---
+  push(bodyOpenOffset(entry.node), `try{window.__vmState.recordPV(arguments);}catch(e){}`);
+
+  // --- caller (gbb): recordGBB(<params>) ---
+  const callerParams = paramNames(caller.node);
+  push(
+    bodyOpenOffset(caller.node),
+    `try{window.__vmState.recordGBB(${callerParams.join(',')});}catch(e){}`,
+  );
+
+  // --- dispatch pi: recordPiEntry(<params>) at body start ---
+  const piParams = paramNames(dispatch.pi.node);
+  const piKeyReg = piParams[1]; // f6 in the fixed artifact
+  push(
+    bodyOpenOffset(dispatch.pi.node),
+    `try{window.__vmState.recordPiEntry(${piParams.join(',')});}catch(e){}`,
+  );
+
+  // --- dispatch pR: recordPrEntry(<params>) at body start ---
+  const pRParams = paramNames(dispatch.pR.node);
+  const pRKeyReg = pRParams[1]; // f6 in the fixed artifact
+  push(
+    bodyOpenOffset(dispatch.pR.node),
+    `try{window.__vmState.recordPrEntry(${pRParams.join(',')});}catch(e){}`,
+  );
+
+  // --- dispatch pi call: wrap the register index to record the opcode ---
+  // Original: (f7, IY[f5[0]])(fP). We replace the index expression `f5[0]`
+  // with `(window.__vmState.recordPiDispatch(f5[0], f6), f5[0])`.
+  const piIndex = dispatch.piIndexNode;
+  const piIndexText = source.slice(piIndex.start, piIndex.end);
+  edits.push({
+    start: piIndex.start,
+    end: piIndex.end,
+    text: `(window.__vmState.recordPiDispatch(${piIndexText},${piKeyReg}),${piIndexText})`,
+  });
+
+  // --- dispatch pR call: wrap the register index ---
+  const pRIndex = dispatch.pRIndexNode;
+  const pRIndexText = source.slice(pRIndex.start, pRIndex.end);
+  edits.push({
+    start: pRIndex.start,
+    end: pRIndex.end,
+    text: `(window.__vmState.recordPrDispatch(${pRIndexText},${pRKeyReg}),${pRIndexText})`,
+  });
+
+  // Apply all edits against the ORIGINAL AST offsets in a single coordinated
+  // pass. Normalize every edit to a {start, end, text} range (a body-start
+  // injection is a zero-width range start===end), then apply from the end of the
+  // file backward so earlier offsets stay valid. Mixing replacements and
+  // insertions in separate passes would shift offsets and corrupt the output.
+  const ranges = edits.map((e) =>
+    e.offset !== undefined
+      ? { start: e.offset, end: e.offset, text: e.text }
+      : { start: e.start, end: e.end, text: e.text },
+  );
+  ranges.sort((a, b) => b.start - a.start || b.end - a.end);
+
+  let out = source;
+  for (const r of ranges) {
+    out = out.slice(0, r.start) + r.text + out.slice(r.end);
+  }
+
+  const report = {
+    table: dispatch.table.name,
+    pR: dispatch.pR.name,
+    pi: dispatch.pi.name,
+    caller: caller.name,
+    entry: entry.name,
+    machineClass: entry.machineClass,
+    piKeyReg,
+    pRKeyReg,
+  };
+
+  return { code: RECORDER + out, report };
+}
+
+function main() {
+  const args = process.argv.slice(2);
+  if (args.length < 1) {
+    process.stderr.write('usage: node ast-instrument.cjs <raw.js> -o <out.js>\n');
+    process.exit(2);
+  }
+  const inPath = args[0];
+  const outIdx = args.indexOf('-o');
+  const outPath = outIdx >= 0 ? args[outIdx + 1] : inPath.replace(/\.js$/, '') + '.aststate.js';
+  const source = fs.readFileSync(inPath, 'utf8');
+  try {
+    const { code, report } = instrument(source);
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    fs.writeFileSync(outPath, code);
+    process.stderr.write(
+      `ast-instrumented -> ${outPath}\n` + JSON.stringify(report, null, 2) + '\n',
+    );
+  } catch (err) {
+    if (err && err.code === 'unsupported_anchor') {
+      // Bounded, non-source diagnostic.
+      process.stderr.write(
+        `unsupported_anchor: ${err.structure} ${JSON.stringify(err.detail)}\n`,
+      );
+      process.exit(3);
+    }
+    throw err;
+  }
+}
+
+if (require.main === module) main();
+module.exports = { instrument };

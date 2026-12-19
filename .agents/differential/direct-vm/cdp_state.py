@@ -24,11 +24,12 @@ CDP_HTTP = "127.0.0.1:9222"
 TARGET_URL = "https://challenge.buytea.xyz/resources/js-protected"
 HERE = Path(__file__).parent
 OUT_DIR = HERE / "out"
-INSTRUMENTED = HERE / "out" / "script.state.js"
-
-# Recorder-only snippet matching state-instrument.cjs RECORDER, injected on every
-# new document so window.__vmState exists before the intercepted script defines it.
-RECORDER = (HERE / "out" / "script.state.js").read_text(encoding="utf-8").split("function pV", 1)[0] if False else None
+# The state script is produced by the AST/structural instrumenter (works on
+# renamed runner variants). Build it first:
+#   node ast-instrument.cjs ../mirror/record/buytea/script.js -o out/script.aststate.js
+# For a LIVE variant, capture the served orchestrator script and run the AST
+# instrumenter on it instead (it discovers renamed identifiers structurally).
+INSTRUMENTED = HERE / "out" / "script.aststate.js"
 
 
 def http_json(path: str):

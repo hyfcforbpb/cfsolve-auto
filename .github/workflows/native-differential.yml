@@ -3,8 +3,9 @@ name: Native Differential
 # Maintenance-only, opt-in differential. Fully self-contained on the runner:
 #   1. capture the RAW orchestrator via real-Chrome CDP Fetch (response stage),
 #   2. decode it with decode_strings.cjs,
-#   3. instrument it with state-instrument.cjs,
-#   4. capture the Chrome opcode43 oracle via cdp_state.py,
+#   3. instrument it with ast-instrument.cjs (structural/span-based, discovers
+#      renamed identifiers; acorn installed via npm ci),
+#   4. capture the Chrome opcode43 oracle via cdp_state.py (serves script.aststate.js),
 #   5. project the capture into the native_replay Snapshot shape,
 #   6. run examples/native_replay.rs against the same decoded script + program,
 #   7. compare first opcode/pc/key and emit a one-line verdict.
@@ -116,13 +117,28 @@ jobs:
             "$BUYTEA_DIR/orchestrator.decoded.js"
           test -f "$BUYTEA_DIR/orchestrator.decoded.js"
 
-      - name: Instrument the decoded script for the Chrome oracle
+      - name: Install pinned AST instrumentation dependencies
         shell: bash
         run: |
-          node "$DV_DIR/state-instrument.cjs" \
+          # acorn (pinned via package-lock.json) powers discover.cjs structural
+          # discovery. Use npm ci when the lockfile is present for a reproducible
+          # install; fall back to npm install otherwise. No lifecycle scripts.
+          if [ -f "$DV_DIR/package-lock.json" ]; then
+            npm ci --prefix "$DV_DIR" --ignore-scripts --no-audit --no-fund
+          else
+            npm install --prefix "$DV_DIR" --ignore-scripts --no-audit --no-fund
+          fi
+
+      - name: Instrument the decoded script for the Chrome oracle (AST)
+        shell: bash
+        run: |
+          # Structural/span-based instrumentation (discovers renamed identifiers),
+          # replacing the old exact-string state-instrument.cjs. Emits the
+          # script.aststate.js that cdp_state.py serves via Fetch interception.
+          node "$DV_DIR/ast-instrument.cjs" \
             "$BUYTEA_DIR/orchestrator.decoded.js" \
-            -o "$DV_DIR/out/script.state.js"
-          test -f "$DV_DIR/out/script.state.js"
+            -o "$DV_DIR/out/script.aststate.js"
+          test -f "$DV_DIR/out/script.aststate.js"
 
       - name: Capture the Chrome opcode43 oracle
         shell: bash
