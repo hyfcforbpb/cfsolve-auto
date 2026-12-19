@@ -36,14 +36,36 @@ function read(p) {
   return fs.readFileSync(p, 'utf8');
 }
 
-const rawSrc = read(RAW);
-const renamedReal = read(path.join(FIXTURES, 'renamed-real.js'));
+// Fixture loading. RAW-DEPENDENT fixtures (the real decoded BuyTea artifact, a
+// renamed copy of it, and the live orchestrator capture) are secret-bearing and
+// gitignored, so they may be ABSENT on a clean checkout. They are loaded
+// conditionally and their tests are skipped when missing. SYNTHETIC fixtures
+// (hand-written, committed) are always present and their tests always run.
+function readIfPresent(p) {
+  return fs.existsSync(p) ? read(p) : null;
+}
+
+// raw-dependent (may be absent on clean checkout)
+const rawSrc = readIfPresent(RAW);
+const renamedReal = readIfPresent(path.join(FIXTURES, 'renamed-real.js'));
+const LIVE_RAW_PATH = path.join(HERE, 'out', 'live-orchestrator.raw.js');
+const liveRaw = readIfPresent(LIVE_RAW_PATH);
+
+// synthetic (committed; always run). These are required for the suite to be
+// meaningful on a clean checkout, so a missing synthetic fixture is a hard error.
 const renamedVm = read(path.join(FIXTURES, 'renamed-vm.js'));
 const inlinePrVm = read(path.join(FIXTURES, 'inline-pr-vm.js'));
-// The current live orchestrator capture (inline-pR decomposition). Present
-// locally under out/; tests are skipped gracefully if it is absent.
-const LIVE_RAW_PATH = path.join(HERE, 'out', 'live-orchestrator.raw.js');
-const liveRaw = fs.existsSync(LIVE_RAW_PATH) ? read(LIVE_RAW_PATH) : null;
+const ambiguousCaller = read(path.join(FIXTURES, 'ambiguous-caller.js'));
+const shadowedCaller = read(path.join(FIXTURES, 'shadowed-caller.js'));
+
+// Helper: run a raw-dependent test only when its fixture is present.
+function requireFixture(t, ...fixtures) {
+  if (fixtures.some((f) => f === null || f === undefined)) {
+    t.skip('raw-dependent fixture absent on clean checkout');
+    return false;
+  }
+  return true;
+}
 
 function parses(code) {
   // acorn parse via discover's parser; throws on invalid syntax.
@@ -56,7 +78,8 @@ function parses(code) {
 // 1. Discovery on the fixed decoded script
 // ---------------------------------------------------------------------------
 
-test('discovery: fixed decoded BuyTea script', () => {
+test('discovery: fixed decoded BuyTea script', (t) => {
+  if (!requireFixture(t, rawSrc)) return;
   const r = discover(rawSrc);
   assert.strictEqual(r.dispatch.table.name, 'IY');
   assert.strictEqual(r.dispatch.table.elements, 256);
@@ -74,7 +97,8 @@ test('discovery: fixed decoded BuyTea script', () => {
 // 2. Renamed-real variant (the case that broke string anchors)
 // ---------------------------------------------------------------------------
 
-test('discovery: renamed-real variant finds renamed structures', () => {
+test('discovery: renamed-real variant finds renamed structures', (t) => {
+  if (!requireFixture(t, renamedReal)) return;
   const r = discover(renamedReal);
   assert.strictEqual(r.dispatch.table.name, 'IIY');
   assert.strictEqual(r.dispatch.pR.name, 'PPR');
@@ -84,7 +108,8 @@ test('discovery: renamed-real variant finds renamed structures', () => {
   assert.strictEqual(r.entry.machineClass, 'PPN');
 });
 
-test('instrument: renamed-real variant yields valid syntax + actual names', () => {
+test('instrument: renamed-real variant yields valid syntax + actual names', (t) => {
+  if (!requireFixture(t, renamedReal)) return;
   const { code, report } = instrument(renamedReal);
   assert.ok(parses(code));
   assert.strictEqual(report.table, 'IIY');
@@ -134,7 +159,8 @@ test('instrument: synthetic fixture uses discovered local names', () => {
 // 4. Instrumentation preserves dispatch semantics on the real artifact
 // ---------------------------------------------------------------------------
 
-test('instrument: fixed script preserves detached receiver and index', () => {
+test('instrument: fixed script preserves detached receiver and index', (t) => {
+  if (!requireFixture(t, rawSrc)) return;
   const { code } = instrument(rawSrc);
   assert.ok(parses(code));
   // pi: (f7, IY[ ... f5[0] ... ])(fP) — detached receiver f7 kept, index f5[0]
@@ -201,7 +227,8 @@ test('unsupported_anchor message is bounded and source-free', () => {
 // 6. Document why the AST path exists: string anchors break on rename
 // ---------------------------------------------------------------------------
 
-test('string-anchor instrumenter fails on renamed variant (motivation)', () => {
+test('string-anchor instrumenter fails on renamed variant (motivation)', (t) => {
+  if (!requireFixture(t, renamedReal)) return;
   // The old state-instrument.cjs matches exact text `function pV(f5,f9,fP,fu,fQ){`.
   // On the renamed variant that exact text is absent, so it must throw. We assert
   // the anchor text is gone (the AST path is the fix).
@@ -248,10 +275,7 @@ test('instrument: inline-pR emits one combined body-start hook', () => {
 // ---------------------------------------------------------------------------
 
 test('discovery: live orchestrator (inline-pR, indirect entry)', (t) => {
-  if (!liveRaw) {
-    t.skip('live-orchestrator.raw.js not captured locally');
-    return;
-  }
+  if (!requireFixture(t, liveRaw)) return;
   const r = discover(liveRaw);
   assert.strictEqual(r.dispatch.table.name, 'gA');
   assert.strictEqual(r.dispatch.table.elements, 256);
@@ -268,10 +292,7 @@ test('discovery: live orchestrator (inline-pR, indirect entry)', (t) => {
 });
 
 test('instrument: live orchestrator yields a valid state script', (t) => {
-  if (!liveRaw) {
-    t.skip('live-orchestrator.raw.js not captured locally');
-    return;
-  }
+  if (!requireFixture(t, liveRaw)) return;
   const { code, report } = instrument(liveRaw);
   assert.ok(parses(code));
   assert.strictEqual(report.inlinePR, true);
@@ -288,4 +309,94 @@ test('instrument: live orchestrator yields a valid state script', (t) => {
   assert.ok(code.includes('recordPiEntry(FX,Fl,Fg,FJ)'));
   assert.ok(code.includes('recordPiDispatch(FZ,FX)'));
   assert.ok(code.includes('recordPrDispatch(a_[21745^(22845^(35995^~-33112))],Y7)'));
+});
+
+// ---------------------------------------------------------------------------
+// 9. Ambiguity must fail bounded (never silently pick first)
+// ---------------------------------------------------------------------------
+
+test('ambiguous caller candidates fail bounded caller_ambiguous', () => {
+  assert.throws(
+    () => discover(ambiguousCaller),
+    (err) => {
+      assert.strictEqual(err.code, 'unsupported_anchor');
+      assert.strictEqual(err.structure, 'caller_ambiguous');
+      // detail is numeric/non-source only
+      assert.strictEqual(typeof err.detail.candidates, 'number');
+      assert.ok(err.detail.candidates >= 2, 'reports the ambiguous candidate count');
+      // message must not leak source identifiers
+      assert.ok(!err.message.includes('callerA'));
+      assert.ok(!err.message.includes('callerB'));
+      return true;
+    },
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 10. Scope/binding validation: shadowed caller name fails bounded entry_scope
+// ---------------------------------------------------------------------------
+
+test('shadowed (duplicate) caller name fails bounded entry_scope', () => {
+  assert.throws(
+    () => discover(shadowedCaller),
+    (err) => {
+      assert.strictEqual(err.code, 'unsupported_anchor');
+      assert.strictEqual(err.structure, 'entry_scope');
+      assert.strictEqual(err.detail.reason, 'caller_not_unique');
+      // message must not leak the shadowed source identifier
+      assert.ok(!err.message.includes('runVM'));
+      return true;
+    },
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 11. cdp_state.py stdout sanitization (counts/booleans/hash only)
+// ---------------------------------------------------------------------------
+
+test('cdp_state.py stdout summary is sanitized (no VM state snapshots)', () => {
+  const src = read(path.join(HERE, 'cdp_state.py'));
+  // The summary block must not print raw pV/gbb/keyReg/base64/dispatch snapshots.
+  // Extract the summary construction region.
+  const summaryStart = src.indexOf('summary = {');
+  assert.ok(summaryStart > 0, 'summary block present');
+  const summaryBlock = src.slice(summaryStart, src.indexOf('print(json.dumps(summary', summaryStart));
+  // Allowed sanitized fields
+  for (const field of ['intercepted', 'captured', 'state_sha256']) {
+    assert.ok(summaryBlock.includes(field), `sanitized field ${field} present`);
+  }
+  // Forbidden raw-state fields in the summary (these would leak VM state)
+  for (const forbidden of ['"pV"', '"gbb"', 'keyReg', 'base64', 'piDispatch":', 'pRDispatch":']) {
+    assert.ok(!summaryBlock.includes(forbidden), `summary must not include ${forbidden}`);
+  }
+  // The raw state still goes to the local file, not stdout.
+  assert.ok(src.includes('chrome-state.json'), 'raw state written to local file');
+});
+
+// ---------------------------------------------------------------------------
+// 12. Clean-checkout behavior: raw-dependent tests skip, synthetic always run
+// ---------------------------------------------------------------------------
+
+test('requireFixture skips only when its fixture is absent', (t) => {
+  // Synthetic fixtures are present, so requireFixture returns true (does not skip).
+  const fakeT = { skipped: false, skip() { this.skipped = true; } };
+  const present = requireFixture(fakeT, renamedVm, inlinePrVm);
+  assert.strictEqual(present, true);
+  assert.strictEqual(fakeT.skipped, false, 'does not skip when fixtures present');
+
+  // A null fixture (simulating a clean checkout) triggers a skip and returns false.
+  const fakeT2 = { skipped: false, skip() { this.skipped = true; } };
+  const absent = requireFixture(fakeT2, null);
+  assert.strictEqual(absent, false);
+  assert.strictEqual(fakeT2.skipped, true, 'skips when fixture absent');
+});
+
+test('synthetic fixtures are always present and loadable', () => {
+  // These are committed synthetic fixtures; they must load and discover on any
+  // checkout (no dependence on the secret real artifact).
+  for (const [name, src] of [['renamed-vm', renamedVm], ['inline-pr-vm', inlinePrVm]]) {
+    assert.ok(typeof src === 'string' && src.length > 0, `${name} loads`);
+    const r = discover(src);
+    assert.ok(r.dispatch.table.name.length > 0, `${name} discovers a handler table`);
+  }
 });

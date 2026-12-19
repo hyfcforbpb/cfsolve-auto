@@ -165,20 +165,39 @@ def main():
     }
     (OUT_DIR / "chrome-state.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
 
-    # Compact console summary (no giant base64 in stdout).
-    if state:
-        summary = {
-            "intercepted": intercepted["count"],
-            "pV": state.get("pV"),
-            "gbb": state.get("gbb"),
-            "piEntry_present": state.get("piEntry") is not None,
-            "piDispatch": state.get("piDispatch"),
-            "pREntry_present": state.get("pREntry") is not None,
-            "pRDispatch": state.get("pRDispatch"),
-        }
-        print(json.dumps(summary, indent=2))
-    else:
-        print(json.dumps({"intercepted": intercepted["count"], "state": None}, indent=2))
+    # Stdout is SANITIZED: counts, booleans, and a content hash only. The raw
+    # state (pV/gbb args, key registers, program base64, dispatch snapshots)
+    # stays in the local chrome-state.json file and is NEVER printed to stdout.
+    # This keeps the console output free of secret-bearing VM state while still
+    # letting the workflow verify capture success and align on a hash.
+    import hashlib
+
+    state_bytes = json.dumps(state, sort_keys=True).encode("utf-8") if state else b""
+    state_sha256 = hashlib.sha256(state_bytes).hexdigest() if state else None
+
+    def _count_events(obj):
+        # Count total numeric opcode/dispatch events without exposing them.
+        if not isinstance(obj, dict):
+            return 0
+        n = 0
+        for key in ("gbb",):
+            v = obj.get(key)
+            if isinstance(v, list):
+                n += len(v)
+        return n
+
+    summary = {
+        "intercepted": intercepted["count"],
+        "captured": state is not None,
+        "reached_pi_entry": bool(state and state.get("piEntry")),
+        "reached_pR_entry": bool(state and state.get("pREntry")),
+        "reached_pi_dispatch": bool(state and state.get("piDispatch")),
+        "reached_pR_dispatch": bool(state and state.get("pRDispatch")),
+        "gbb_call_count": _count_events(state) if state else 0,
+        "state_sha256": state_sha256,
+        "raw_file": "out/chrome-state.json",
+    }
+    print(json.dumps(summary, indent=2))
 
 
 if __name__ == "__main__":

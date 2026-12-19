@@ -345,12 +345,25 @@ function discoverCaller(ast, dispatch) {
   if (candidates.length === 0) {
     throw new UnsupportedAnchor('caller', { pRName, piName, piArity, candidates: 0 });
   }
-  // Prefer candidates that have the length guard; among those, exactly one is
-  // expected. If several remain, prefer the guarded one(s) and take the first,
-  // but record the candidate count for diagnostics.
+  // Prefer candidates that have the length guard. If exactly one guarded
+  // candidate remains, it is the caller. If the guard does not disambiguate
+  // (zero or more than one guarded candidate, or more than one unguarded
+  // candidate when none are guarded), the caller is AMBIGUOUS and we must fail
+  // closed with a bounded unsupported_anchor — never silently pick the first.
   const withGuard = candidates.filter((c) => c.hasLengthZero);
-  const pool = withGuard.length ? withGuard : candidates;
-  const chosen = pool[0];
+  let chosen;
+  if (withGuard.length === 1) {
+    chosen = withGuard[0];
+  } else if (withGuard.length === 0 && candidates.length === 1) {
+    chosen = candidates[0];
+  } else {
+    throw new UnsupportedAnchor('caller_ambiguous', {
+      pRName,
+      piName,
+      candidates: candidates.length,
+      guarded: withGuard.length,
+    });
+  }
   return {
     name: chosen.name,
     node: chosen.node,
@@ -362,41 +375,79 @@ function discoverCaller(ast, dispatch) {
   };
 }
 
+// Build a declaration-identity map for the whole AST: for each top-level
+// function/class/variable name, how many times it is declared and as what. A
+// name is UNIQUELY RESOLVABLE only when it is declared exactly once as a
+// FunctionDeclaration or ClassDeclaration. Names declared more than once (the
+// decoded script has duplicate `pR`/`pi` declarations) or as variables are
+// treated as SHADOWED/AMBIGUOUS and are rejected from the reference closure, so
+// the closure follows declaration identity rather than bare identifier names.
+function buildDeclarationMap(ast) {
+  const decls = new Map(); // name -> { functions: n, classes: n, variables: n }
+  const bump = (name, kind) => {
+    if (!decls.has(name)) decls.set(name, { functions: 0, classes: 0, variables: 0 });
+    decls.get(name)[kind] += 1;
+  };
+  walk(ast, (n) => {
+    if (n.type === 'FunctionDeclaration' && n.id) bump(n.id.name, 'functions');
+    else if (n.type === 'ClassDeclaration' && n.id) bump(n.id.name, 'classes');
+    else if (n.type === 'VariableDeclarator' && n.id && n.id.type === 'Identifier') {
+      bump(n.id.name, 'variables');
+    }
+  });
+  return decls;
+}
+
+// A name resolves to a single callable declaration iff it is declared exactly
+// once as a function or class. Duplicate function/class declarations (the
+// decoded script has `pR`/`pi` declared twice) are AMBIGUOUS and rejected. A
+// single class that is ALSO assigned to a variable (e.g. `var pN = class pN{}`)
+// is NOT shadowing — the class declaration remains authoritative for `new`, so
+// variable declarations do not disqualify a name here.
+function uniquelyResolvable(decls, name) {
+  const d = decls.get(name);
+  if (!d) return false;
+  const callable = d.functions + d.classes;
+  return callable === 1;
+}
+
 // Discover the entry (pV): a function containing `new <Class>(...)` and a
 // reference to the caller (gbb). The entry never names the caller directly — it
 // invokes it through a wrapper (H2 -> gP -> K_ in the live variant), an arrow
-// continuation, or a Q()/e() argument. We therefore accept a reference to the
-// caller OR to any function that (transitively, up to a small depth) references
-// the caller. The machine class is the NewExpression callee.
+// continuation, or a Q()/e() argument. We accept a reference to the caller OR to
+// any function that (transitively, up to a small depth) references the caller,
+// but ONLY through uniquely-resolvable declaration identities (shadowed or
+// duplicate names are rejected). The machine class is the NewExpression callee
+// and must be a uniquely-resolvable ClassDeclaration.
 function discoverEntry(ast, caller) {
   const callerName = caller.name;
+  const decls = buildDeclarationMap(ast);
+
+  // The caller itself must be uniquely resolvable, otherwise the reference
+  // closure cannot be trusted to follow declaration identity.
+  if (!uniquelyResolvable(decls, callerName)) {
+    throw new UnsupportedAnchor('entry_scope', { callerName, reason: 'caller_not_unique' });
+  }
+
   const fnNodes = [];
   walk(ast, (node) => {
     if (node.type === 'FunctionDeclaration' && node.id) fnNodes.push(node);
   });
 
-  // Map each function name -> set of function names it references (limited to
-  // declared functions to keep the set small and source-free).
-  const declaredNames = new Set(fnNodes.map((f) => f.id.name));
-  // The machine is constructed with `new <Class>(...)` where <Class> is a real
-  // ClassDeclaration (the pN lock-wrapper). Restricting to class declarations
-  // disambiguates the entry from other `new`-ing functions that reach the caller.
-  const classNames = new Set();
-  walk(ast, (n) => {
-    if (n.type === 'ClassDeclaration' && n.id) classNames.add(n.id.name);
-  });
+  // Map each function name -> set of uniquely-resolvable function/class names it
+  // references. Shadowed/duplicate names are excluded from the reference set.
   const refsOf = new Map();
   for (const fn of fnNodes) {
     const refs = new Set();
     walk(fn.body, (n) => {
-      if (n.type === 'Identifier' && declaredNames.has(n.name)) refs.add(n.name);
+      if (n.type === 'Identifier' && uniquelyResolvable(decls, n.name)) refs.add(n.name);
     });
     refsOf.set(fn.id.name, refs);
   }
 
   // Compute the set of functions that can reach the caller within `maxDepth`
-  // wrapper hops (including the caller itself). This is the "entry may reference
-  // any of these" set.
+  // wrapper hops (including the caller itself), following only uniquely
+  // resolvable references.
   const maxDepth = 3;
   let reachable = new Set([callerName]);
   for (let d = 0; d < maxDepth; d++) {
@@ -414,7 +465,12 @@ function discoverEntry(ast, caller) {
     let machineClass = null;
     let newNode = null;
     walk(fn.body, (n) => {
-      if (n.type === 'NewExpression' && isIdentifier(n.callee) && classNames.has(n.callee.name)) {
+      if (
+        n.type === 'NewExpression' &&
+        isIdentifier(n.callee) &&
+        decls.get(n.callee.name) &&
+        decls.get(n.callee.name).classes === 1
+      ) {
         if (!machineClass) {
           machineClass = n.callee.name;
           newNode = n;
@@ -424,7 +480,7 @@ function discoverEntry(ast, caller) {
     if (!machineClass) continue;
     // does this function reference any function that can reach the caller?
     const refs = refsOf.get(fn.id.name) || new Set();
-    let reachesCaller = reachable.has(fn.id.name) && fn.id.name !== callerName ? false : false;
+    let reachesCaller = false;
     for (const r of refs) {
       if (reachable.has(r)) {
         reachesCaller = true;
