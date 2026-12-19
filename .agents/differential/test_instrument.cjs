@@ -127,4 +127,27 @@ function execute(source, options = {}) {
   assert.deepEqual(run.events.filter((event) => event[1] === 4).map((event) => event[4]), [0]);
 }
 
-console.log('instrumentation semantic tests passed: 15');
+{
+  const run = execute(`
+    const log = [];
+    function side(value) { log.push(value); }
+    function f() { log.push(this === globalThis ? 'global' : 'undefined'); }
+    (side('prefix'), { m: f }.m)();
+    globalThis.result = log;
+  `);
+  assert.deepEqual(run.result, ['prefix', 'global']);
+}
+
+{
+  const run = execute(`
+    const log = [];
+    function loose() { log.push(this === globalThis); }
+    function strict() { 'use strict'; log.push(this === undefined); }
+    (0, { m: loose }.m)();
+    (0, { m: strict }.m)();
+    globalThis.result = log;
+  `);
+  assert.deepEqual(run.result, [true, true]);
+}
+
+console.log('instrumentation semantic tests passed: 17');

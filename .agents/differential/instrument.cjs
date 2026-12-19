@@ -106,7 +106,10 @@ function rewrite(source) {
           const rewritten = rewriteExpression(source.slice(expression.start, expression.end));
           return arg.type === 'SpreadElement' ? `...${rewritten}` : rewritten;
         }).join(',');
-        edits.push({ start: node.start, end: node.end, text: ` __trace.sequenceCall((${object}),(${key}),[${args}],${node.start})` });
+        const prefix = expressions.slice(0, -1).map((expression) =>
+          rewriteExpression(source.slice(expression.start, expression.end))
+        ).join(',');
+        edits.push({ start: node.start, end: node.end, text: `(${prefix},__trace.sequenceCall((${object}),(${key}),[${args}],${node.start}))` });
         return;
       }
     }
