@@ -3,6 +3,7 @@
   "private": true,
   "type": "commonjs",
   "dependencies": {
-    "acorn": "^8.15.0"
+    "acorn": "^8.15.0",
+    "eslint-scope": "8.2.0"
   }
 }

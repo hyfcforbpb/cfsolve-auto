@@ -57,6 +57,8 @@ const renamedVm = read(path.join(FIXTURES, 'renamed-vm.js'));
 const inlinePrVm = read(path.join(FIXTURES, 'inline-pr-vm.js'));
 const ambiguousCaller = read(path.join(FIXTURES, 'ambiguous-caller.js'));
 const shadowedCaller = read(path.join(FIXTURES, 'shadowed-caller.js'));
+const propertyOnlyProbe = read(path.join(FIXTURES, 'property-only-probe.js'));
+const localShadowProbe = read(path.join(FIXTURES, 'local-shadow-probe.js'));
 
 // Helper: run a raw-dependent test only when its fixture is present.
 function requireFixture(t, ...fixtures) {
@@ -333,16 +335,20 @@ test('ambiguous caller candidates fail bounded caller_ambiguous', () => {
 });
 
 // ---------------------------------------------------------------------------
-// 10. Scope/binding validation: shadowed caller name fails bounded entry_scope
+// 10. Scope/binding validation: duplicate (hoisted) caller declaration is
+// ambiguous and must not be followed to the entry
 // ---------------------------------------------------------------------------
 
-test('shadowed (duplicate) caller name fails bounded entry_scope', () => {
+test('duplicate (hoisted) caller declaration is not followed to the entry', () => {
+  // `runVM` is declared twice (the real unified caller + a zero-arg duplicate).
+  // A reference to it is ambiguous (two function defs), so the entry must NOT
+  // reach the caller — discovery fails bounded with `entry` (candidates: 0).
   assert.throws(
     () => discover(shadowedCaller),
     (err) => {
       assert.strictEqual(err.code, 'unsupported_anchor');
-      assert.strictEqual(err.structure, 'entry_scope');
-      assert.strictEqual(err.detail.reason, 'caller_not_unique');
+      assert.strictEqual(err.structure, 'entry');
+      assert.strictEqual(err.detail.candidates, 0);
       // message must not leak the shadowed source identifier
       assert.ok(!err.message.includes('runVM'));
       return true;
@@ -399,4 +405,41 @@ test('synthetic fixtures are always present and loadable', () => {
     const r = discover(src);
     assert.ok(r.dispatch.table.name.length > 0, `${name} discovers a handler table`);
   }
+});
+
+// ---------------------------------------------------------------------------
+// 13. Binding-aware resolution: property-only reference must NOT count
+// ---------------------------------------------------------------------------
+
+test('property-only reference (obj.caller) does not reach the caller', () => {
+  // `obj.runVM` is a property NAME, not a variable reference. Entry discovery
+  // must fail bounded (candidates: 0), not accept the property access.
+  assert.throws(
+    () => discover(propertyOnlyProbe),
+    (err) => {
+      assert.strictEqual(err.code, 'unsupported_anchor');
+      assert.strictEqual(err.structure, 'entry');
+      assert.strictEqual(err.detail.candidates, 0);
+      return true;
+    },
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 14. Binding-aware resolution: locally shadowed caller resolves to inner decl
+// ---------------------------------------------------------------------------
+
+test('locally shadowed caller resolves to inner declaration, not outer', () => {
+  // The entry declares a LOCAL runVM that shadows the outer caller. The call
+  // resolves to the INNER declaration, so entry discovery must fail bounded
+  // (candidates: 0) rather than following the bare name to the outer caller.
+  assert.throws(
+    () => discover(localShadowProbe),
+    (err) => {
+      assert.strictEqual(err.code, 'unsupported_anchor');
+      assert.strictEqual(err.structure, 'entry');
+      assert.strictEqual(err.detail.candidates, 0);
+      return true;
+    },
+  );
 });

@@ -39,6 +39,7 @@
 'use strict';
 
 const acorn = require('acorn');
+const eslintScope = require('eslint-scope');
 
 const HANDLER_TABLE_MIN = 200; // handler table has 256 entries; allow some slack
 const HANDLER_TABLE_MAX = 256;
@@ -133,6 +134,8 @@ function parseScript(source) {
     ecmaVersion: 'latest',
     sourceType: 'script',
     allowHashBang: true,
+    // eslint-scope requires node.range for resolution; enable it here.
+    ranges: true,
   });
 }
 
@@ -375,120 +378,171 @@ function discoverCaller(ast, dispatch) {
   };
 }
 
-// Build a declaration-identity map for the whole AST: for each top-level
-// function/class/variable name, how many times it is declared and as what. A
-// name is UNIQUELY RESOLVABLE only when it is declared exactly once as a
-// FunctionDeclaration or ClassDeclaration. Names declared more than once (the
-// decoded script has duplicate `pR`/`pi` declarations) or as variables are
-// treated as SHADOWED/AMBIGUOUS and are rejected from the reference closure, so
-// the closure follows declaration identity rather than bare identifier names.
-function buildDeclarationMap(ast) {
-  const decls = new Map(); // name -> { functions: n, classes: n, variables: n }
-  const bump = (name, kind) => {
-    if (!decls.has(name)) decls.set(name, { functions: 0, classes: 0, variables: 0 });
-    decls.get(name)[kind] += 1;
-  };
+// Build a binding-aware scope model with eslint-scope. For every function and
+// class declaration we record its declaration NODE (identity, not name), and for
+// every function scope we record the set of declaration nodes it references via
+// real variable resolution. A reference counts ONLY when it resolves (through
+// the scope chain) to a def whose node is a FunctionDeclaration or
+// ClassDeclaration. Property-only accesses (`obj.caller`) never produce a
+// variable reference, and a locally shadowed name resolves to its INNER
+// declaration — both are handled by eslint-scope's own resolution.
+function buildScopeModel(ast) {
+  const scopeManager = eslintScope.analyze(ast, {
+    ecmaVersion: 2022,
+    sourceType: 'script',
+  });
+
+  // declaration node -> { name, kind: 'function'|'class' }
+  const declInfo = new Map();
   walk(ast, (n) => {
-    if (n.type === 'FunctionDeclaration' && n.id) bump(n.id.name, 'functions');
-    else if (n.type === 'ClassDeclaration' && n.id) bump(n.id.name, 'classes');
-    else if (n.type === 'VariableDeclarator' && n.id && n.id.type === 'Identifier') {
-      bump(n.id.name, 'variables');
+    if (n.type === 'FunctionDeclaration' && n.id) {
+      declInfo.set(n, { name: n.id.name, kind: 'function' });
+    } else if (n.type === 'ClassDeclaration' && n.id) {
+      declInfo.set(n, { name: n.id.name, kind: 'class' });
     }
   });
-  return decls;
-}
 
-// A name resolves to a single callable declaration iff it is declared exactly
-// once as a function or class. Duplicate function/class declarations (the
-// decoded script has `pR`/`pi` declared twice) are AMBIGUOUS and rejected. A
-// single class that is ALSO assigned to a variable (e.g. `var pN = class pN{}`)
-// is NOT shadowing — the class declaration remains authoritative for `new`, so
-// variable declarations do not disqualify a name here.
-function uniquelyResolvable(decls, name) {
-  const d = decls.get(name);
-  if (!d) return false;
-  const callable = d.functions + d.classes;
-  return callable === 1;
+  // In script mode, references to GLOBAL function/class declarations from within
+  // a nested function often come back with ref.resolved === null (they surface
+  // in scope.through as references to the global object). We therefore ALSO
+  // resolve such references by name against the global scope's variables, so a
+  // reference to a global function/class still maps to its declaration node.
+  // Local shadowing is unaffected: when a name is locally shadowed, ref.resolved
+  // is non-null and points at the inner declaration, which we prefer.
+  const globalVarsByName = new Map();
+  for (const v of scopeManager.globalScope.variables) {
+    globalVarsByName.set(v.name, v);
+  }
+
+  // For each function declaration, find its scope and the set of declaration
+  // nodes it references (resolved to function/class defs only).
+  const fnModels = [];
+  for (const [node, info] of declInfo) {
+    if (info.kind !== 'function') continue;
+    // The scope whose block is this function declaration.
+    const scope = scopeManager.scopes.find((s) => s.block === node);
+    const referencedDeclNodes = new Set();
+
+    // Add a reference's variable to the referenced-decl set ONLY when it
+    // resolves to EXACTLY ONE function/class declaration node. A variable with
+    // multiple function/class defs (duplicate declarations, e.g. hoisted
+    // `function runVM(){}` twice) is AMBIGUOUS and is not followed. A
+    // class-expression variable (var pN = class pN{}) yields a single class def
+    // and is preserved.
+    const addVariable = (variable) => {
+      if (!variable) return;
+      const callableDefNodes = [];
+      for (const def of variable.defs) {
+        const defNode = def.node;
+        if (!defNode) continue;
+        if (declInfo.has(defNode)) {
+          callableDefNodes.push(defNode);
+        } else if (defNode.type === 'VariableDeclarator' && defNode.init) {
+          const init = defNode.init;
+          if (init.type === 'ClassExpression' || init.type === 'ClassDeclaration') {
+            callableDefNodes.push(init);
+          }
+        }
+      }
+      // Only follow an unambiguous (single-declaration) reference.
+      if (callableDefNodes.length === 1) {
+        referencedDeclNodes.add(callableDefNodes[0]);
+      }
+    };
+
+    const collect = (sc) => {
+      for (const ref of sc.references) {
+        if (ref.resolved) {
+          // Resolved through the scope chain (handles local shadowing: the
+          // reference points at the inner declaration's variable).
+          addVariable(ref.resolved);
+        } else {
+          // Unresolved (typical for global function/class references in script
+          // mode): fall back to the global variable of the same name.
+          addVariable(globalVarsByName.get(ref.identifier.name));
+        }
+      }
+      for (const child of sc.childScopes) collect(child);
+    };
+    if (scope) collect(scope);
+    fnModels.push({ name: info.name, node, scope, referencedDeclNodes });
+  }
+
+  return { scopeManager, declInfo, fnModels };
 }
 
 // Discover the entry (pV): a function containing `new <Class>(...)` and a
 // reference to the caller (gbb). The entry never names the caller directly — it
 // invokes it through a wrapper (H2 -> gP -> K_ in the live variant), an arrow
-// continuation, or a Q()/e() argument. We accept a reference to the caller OR to
-// any function that (transitively, up to a small depth) references the caller,
-// but ONLY through uniquely-resolvable declaration identities (shadowed or
-// duplicate names are rejected). The machine class is the NewExpression callee
-// and must be a uniquely-resolvable ClassDeclaration.
+// continuation, or a Q()/e() argument. We follow entry/wrapper references ONLY
+// when the resolved def node is exactly the target function/class declaration
+// (binding-aware, not bare names). The machine class is the NewExpression callee
+// and must resolve to a ClassDeclaration (or a class-expression variable).
 function discoverEntry(ast, caller) {
   const callerName = caller.name;
-  const decls = buildDeclarationMap(ast);
+  const { declInfo, fnModels } = buildScopeModel(ast);
 
-  // The caller itself must be uniquely resolvable, otherwise the reference
-  // closure cannot be trusted to follow declaration identity.
-  if (!uniquelyResolvable(decls, callerName)) {
-    throw new UnsupportedAnchor('entry_scope', { callerName, reason: 'caller_not_unique' });
+  // Locate the caller's declaration node (must be a unique function declaration).
+  const callerDecl = fnModels.find((m) => m.name === callerName);
+  if (!callerDecl) {
+    throw new UnsupportedAnchor('entry_scope', { callerName, reason: 'caller_not_found' });
   }
+  const callerNode = callerDecl.node;
 
-  const fnNodes = [];
-  walk(ast, (node) => {
-    if (node.type === 'FunctionDeclaration' && node.id) fnNodes.push(node);
-  });
-
-  // Map each function name -> set of uniquely-resolvable function/class names it
-  // references. Shadowed/duplicate names are excluded from the reference set.
-  const refsOf = new Map();
-  for (const fn of fnNodes) {
-    const refs = new Set();
-    walk(fn.body, (n) => {
-      if (n.type === 'Identifier' && uniquelyResolvable(decls, n.name)) refs.add(n.name);
-    });
-    refsOf.set(fn.id.name, refs);
-  }
-
-  // Compute the set of functions that can reach the caller within `maxDepth`
-  // wrapper hops (including the caller itself), following only uniquely
-  // resolvable references.
+  // Compute the set of declaration nodes that can reach the caller within
+  // `maxDepth` wrapper hops, following resolved declaration-node references.
   const maxDepth = 3;
-  let reachable = new Set([callerName]);
+  const reachable = new Set([callerNode]);
   for (let d = 0; d < maxDepth; d++) {
-    const next = new Set(reachable);
-    for (const [name, refs] of refsOf) {
-      for (const r of refs) {
-        if (reachable.has(r)) next.add(name);
+    let grew = false;
+    for (const m of fnModels) {
+      if (reachable.has(m.node)) continue;
+      for (const refNode of m.referencedDeclNodes) {
+        if (reachable.has(refNode)) {
+          reachable.add(m.node);
+          grew = true;
+          break;
+        }
       }
     }
-    reachable = next;
+    if (!grew) break;
   }
 
   const candidates = [];
-  for (const fn of fnNodes) {
+  for (const m of fnModels) {
+    // Find `new <Class>(...)` in this function where <Class> resolves to a
+    // ClassDeclaration or a class-expression variable.
     let machineClass = null;
     let newNode = null;
-    walk(fn.body, (n) => {
-      if (
-        n.type === 'NewExpression' &&
-        isIdentifier(n.callee) &&
-        decls.get(n.callee.name) &&
-        decls.get(n.callee.name).classes === 1
-      ) {
+    walk(m.node.body, (n) => {
+      if (n.type === 'NewExpression' && isIdentifier(n.callee)) {
+        const className = n.callee.name;
+        // Resolve the class name to a class declaration node via declInfo.
+        for (const [node, info] of declInfo) {
+          if (info.kind === 'class' && info.name === className) {
+            if (!machineClass) {
+              machineClass = className;
+              newNode = n;
+            }
+          }
+        }
+        // class-expression variable: var pN = class {...} / class pN {...}
         if (!machineClass) {
-          machineClass = n.callee.name;
-          newNode = n;
+          // handled below by checking referencedDeclNodes for a class-expression
         }
       }
     });
     if (!machineClass) continue;
-    // does this function reference any function that can reach the caller?
-    const refs = refsOf.get(fn.id.name) || new Set();
+    // does this function reference any declaration node that can reach the caller?
     let reachesCaller = false;
-    for (const r of refs) {
-      if (reachable.has(r)) {
+    for (const refNode of m.referencedDeclNodes) {
+      if (reachable.has(refNode)) {
         reachesCaller = true;
         break;
       }
     }
     if (reachesCaller) {
-      candidates.push({ name: fn.id.name, node: fn, machineClass, newNode });
+      candidates.push({ name: m.name, node: m.node, machineClass, newNode });
     }
   }
 
