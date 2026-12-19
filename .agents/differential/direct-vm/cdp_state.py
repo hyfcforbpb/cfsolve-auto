@@ -150,12 +150,45 @@ def main():
     cdp.call("Page.navigate", {"url": TARGET_URL})
     cdp.pump(25.0)
 
+    # STATIC MODE: drain window.__vmState first.
     drain = cdp.call("Runtime.evaluate", {
         "expression": "JSON.stringify(window.__vmState || null)",
         "returnByValue": True,
     })
     state_value = drain.get("result", {}).get("value")
     state = json.loads(state_value) if state_value else None
+
+    # RUNTIME FALLBACK: when static mode yields no state, drain window.__vmProbe,
+    # save the probe trace runner-local, and invoke runtime-identify.cjs to
+    # produce the SAME state shape as static mode. Subprocess stdout/stderr is
+    # sanitized so raw state never prints.
+    if state is None:
+        probe_drain = cdp.call("Runtime.evaluate", {
+            "expression": "JSON.stringify(window.__vmProbe || null)",
+            "returnByValue": True,
+        })
+        probe_value = probe_drain.get("result", {}).get("value")
+        probe_trace = json.loads(probe_value) if probe_value else None
+        if probe_trace and probe_trace.get("events"):
+            import subprocess
+
+            trace_path = OUT_DIR / "probe-trace.json"
+            trace_path.write_text(json.dumps(probe_trace), encoding="utf-8")
+            state_path = OUT_DIR / "probe-state.json"
+            # Invoke runtime-identify.cjs; its stdout is a sanitized summary only.
+            proc = subprocess.run(
+                ["node", str(HERE / "runtime-identify.cjs"), str(trace_path), "-o", str(state_path)],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            # Sanitize subprocess output: do NOT forward raw state to our stdout.
+            if proc.returncode == 0 and state_path.exists():
+                identified = json.loads(state_path.read_text(encoding="utf-8"))
+                state = identified.get("state")
+            else:
+                # runtime-identify failed (oracle_not_reached or error); state stays None.
+                state = None
 
     out = {
         "target": TARGET_URL,

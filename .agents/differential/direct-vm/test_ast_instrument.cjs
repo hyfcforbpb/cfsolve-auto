@@ -66,6 +66,9 @@ const dynamicPiOnly = read(path.join(FIXTURES, 'dynamic-pi-only.js'));
 // Synthetic DUAL pure-pi candidate tables: the real handler table (function
 // elements + 1 machine arg) vs a decoy (non-function elements + 3 args).
 const dualPiCandidate = read(path.join(FIXTURES, 'dual-pi-candidate.js'));
+// Synthetic arrayTables:0 case: handler table built with new Array() + push (no
+// ArrayExpression), forcing the RUNTIME fallback.
+const arrayTables0 = read(path.join(FIXTURES, 'arraytables0.js'));
 
 // Helper: run a raw-dependent test only when its fixture is present.
 function requireFixture(t, ...fixtures) {
@@ -516,4 +519,135 @@ test('instrument: dual pure-pi candidate yields valid state syntax', () => {
   assert.ok(code.includes('recordPV(arguments)'));
   assert.ok(code.includes('recordGBB(pc,machine,prog,q,r)'));
   assert.ok(code.includes('recordPiEntry(m,keyReg,prog,table)'));
+});
+
+// ---------------------------------------------------------------------------
+// 17. RUNTIME fallback for arrayTables:0 (no static ArrayExpression handler table)
+// ---------------------------------------------------------------------------
+
+test('runtime fallback: arrayTables:0 triggers probe instrumentation, not failure', () => {
+  // The arraytables0 fixture builds the handler table with new Array() + push,
+  // so static discovery finds ZERO array tables. The main instrument() must fall
+  // back to the RUNTIME probe instrumenter (not throw handler_table_dispatch).
+  const { code, report } = instrument(arrayTables0);
+  assert.ok(parses(code));
+  assert.strictEqual(report.runtimeFallback, true);
+  assert.ok(report.callCount > 0, 'probe hooks injected');
+  // The probe wraps detached computed calls with recordCall and adds entry/caller
+  // candidate hooks.
+  assert.ok(code.includes('recordCall('));
+  assert.ok(code.includes('recordEntry('));
+  assert.ok(code.includes('recordCaller('));
+});
+
+test('runtime identification: finds real dispatch by function elements + 1 arg + VM caller', () => {
+  const { identifyDispatch } = require('./runtime-identify.cjs');
+  const trace = {
+    events: [
+      { t: 'entry', name: 'startVM', site: 1000 },
+      { t: 'caller', name: 'runVM', site: 500 },
+      { t: 'call', table: 'wH', opcode: 3, argc: 1, site: 200 },
+      { t: 'call', table: 'zI', opcode: 0, argc: 1, site: 600 },
+      { t: 'call', table: 'zI', opcode: 0, argc: 1, site: 650 },
+    ],
+  };
+  const tableElements = { zI: 'functions', wH: 'nonfunctions' };
+  const d = identifyDispatch(trace, tableElements);
+  assert.strictEqual(d.table, 'zI');
+  assert.strictEqual(d.argc, 1);
+  assert.strictEqual(d.caller, 'runVM');
+});
+
+test('runtime identification: fails bounded oracle_not_reached when no dispatch matches', () => {
+  const { identifyDispatch } = require('./runtime-identify.cjs');
+  const trace = {
+    events: [
+      { t: 'caller', name: 'runVM', site: 500 },
+      { t: 'call', table: 'wH', opcode: 3, argc: 1, site: 200 },
+      { t: 'call', table: 'zI', opcode: 0, argc: 3, site: 600 },
+    ],
+  };
+  const tableElements = { zI: 'functions', wH: 'nonfunctions' };
+  assert.throws(
+    () => identifyDispatch(trace, tableElements),
+    (err) => {
+      assert.strictEqual(err.code, 'oracle_not_reached');
+      return true;
+    },
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 18. End-to-end: runtime fallback produces the SAME state shape as static mode
+// ---------------------------------------------------------------------------
+
+test('end-to-end: runtime fallback produces projector-consumable state shape', () => {
+  const { identifyDispatch } = require('./runtime-identify.cjs');
+  // Simulate an enhanced runtime trace with captured table object and caller/entry args
+  const trace = {
+    events: [
+      { t: 'entry', name: 'startVM', site: 1000, args: ['AA==', 'object', 'object', 'function', 'function'] },
+      { t: 'caller', name: 'runVM', site: 500, args: [1, 'object', 0, 218, 'object'] },
+      { t: 'call', table: 'wH', opcode: 3, argc: 1, site: 200, tableBytes: { type: 'Array', length: 8, base64: 'AAAA' }, elementKind: 'nonfunctions' },
+      { t: 'call', table: 'zI', opcode: 0, argc: 1, site: 600, tableBytes: { type: 'Uint8Array', length: 40877, base64: 'cyEeFbzi' }, elementKind: 'functions' },
+      { t: 'call', table: 'zI', opcode: 0, argc: 1, site: 650, tableBytes: { type: 'Uint8Array', length: 40877, base64: 'cyEeFbzi' }, elementKind: 'functions' },
+    ],
+  };
+  const d = identifyDispatch(trace, {});
+  // The result must have the SAME state shape as static mode, so the projector
+  // can consume it: piEntry.tableBytes/tableLen, piDispatch.opcode, gbb[0].qab.
+  assert.ok(d.piEntry, 'piEntry present');
+  assert.ok(d.piEntry.tableBytes, 'piEntry.tableBytes present');
+  assert.strictEqual(d.piEntry.tableLen, 40877);
+  assert.strictEqual(d.piEntry.tableBytes.base64, 'cyEeFbzi');
+  assert.strictEqual(d.piDispatch.opcode, 0);
+  assert.ok(Array.isArray(d.gbb) && d.gbb.length > 0, 'gbb present');
+  assert.strictEqual(d.gbb[0].qab, 218);
+  assert.ok(d.pV && Array.isArray(d.pV.args), 'pV.args present');
+});
+
+// ---------------------------------------------------------------------------
+// 19. cdp_state/runtime-identify integration: fallback drain + CLI state shape
+// ---------------------------------------------------------------------------
+
+test('integration: runtime-identify CLI produces static-mode state shape from probe trace', () => {
+  const { execFileSync } = require('node:child_process');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const os = require('node:os');
+
+  // Write a synthetic probe trace to a temp file.
+  const trace = {
+    events: [
+      { t: 'entry', name: 'startVM', site: 1000, args: ['AA==', 'object', 'object', 'function', 'function'] },
+      { t: 'caller', name: 'runVM', site: 500, args: [1, 'object', 0, 218, 'object'] },
+      { t: 'call', table: 'wH', opcode: 3, argc: 1, site: 200, tableBytes: { type: 'Array', length: 8, base64: 'AAAA' }, elementKind: 'nonfunctions' },
+      { t: 'call', table: 'zI', opcode: 0, argc: 1, site: 600, tableBytes: { type: 'Uint8Array', length: 40877, base64: 'cyEeFbzi' }, elementKind: 'functions' },
+    ],
+  };
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm-probe-'));
+  const tracePath = path.join(tmpDir, 'trace.json');
+  const statePath = path.join(tmpDir, 'state.json');
+  fs.writeFileSync(tracePath, JSON.stringify(trace));
+
+  // Invoke the runtime-identify CLI (same as cdp_state.py's fallback drain).
+  const stdout = execFileSync('node', [
+    path.join(HERE, 'runtime-identify.cjs'), tracePath, '-o', statePath,
+  ], { encoding: 'utf8', timeout: 30000 });
+
+  // The CLI's stdout is a SANITIZED summary (counts/booleans/hash), not raw state.
+  const summary = JSON.parse(stdout);
+  assert.strictEqual(summary.identified, true);
+  assert.ok(summary.state_sha256, 'sanitized state hash present');
+  assert.ok(!stdout.includes('cyEeFbzi'), 'no raw base64 in stdout');
+
+  // The state file has the SAME shape as static mode.
+  const out = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+  const state = out.state;
+  assert.ok(state, 'state present');
+  assert.strictEqual(state.piEntry.tableLen, 40877);
+  assert.strictEqual(state.piEntry.tableBytes.base64, 'cyEeFbzi');
+  assert.strictEqual(state.piDispatch.opcode, 0);
+  assert.strictEqual(state.gbb[0].qab, 218);
+  assert.ok(state.pV && Array.isArray(state.pV.args), 'pV.args present');
 });

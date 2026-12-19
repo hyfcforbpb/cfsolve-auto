@@ -52,7 +52,26 @@ function paramNames(fnNode) {
 }
 
 function instrument(source) {
-  const { dispatch, caller, entry } = discover(source);
+  // STATIC-FIRST: try the structural discovery. When it fails (e.g. `arrayTables:
+  // 0`, or a handler table built with `new Array()` / `.push()` and thus no
+  // ArrayExpression), fall back to the RUNTIME probe instrumenter, which wraps
+  // every detached computed call so the real dispatch can be identified at
+  // runtime by function elements + single machine arg + actual VM caller.
+  let discovered;
+  try {
+    discovered = discover(source);
+  } catch (err) {
+    if (err && err.code === 'unsupported_anchor' && err.structure === 'handler_table_dispatch') {
+      // RUNTIME FALLBACK: instrument all detached computed calls + entry/caller
+      // candidates and identify the dispatch at runtime (see probe-instrument.cjs
+      // and runtime-identify.cjs). This is the only path for arrayTables:0.
+      const { instrument: probeInstrument } = require('./probe-instrument.cjs');
+      const { code, callCount } = probeInstrument(source);
+      return { code, report: { runtimeFallback: true, callCount } };
+    }
+    throw err;
+  }
+  const { dispatch, caller, entry } = discovered;
 
   const edits = [];
   const push = (offset, text) => edits.push({ offset, text });

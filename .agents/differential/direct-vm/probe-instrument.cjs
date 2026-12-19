@@ -1,0 +1,289 @@
+#!/usr/bin/env node
+/**
+ * probe-instrument.cjs — RUNTIME fallback instrumentation for when static table
+ * discovery fails (e.g. `arrayTables: 0`, or a handler table built with
+ * `new Array()` / `.push()` / element writes and thus no ArrayExpression).
+ *
+ * Instead of failing before execution, this wraps EVERY detached-sequence
+ * computed call `(prefix..., TABLE[index])(args)` with a probe that records the
+ * target table name, the opcode (index), the argument count, and the call site
+ * offset. It also wraps candidate entry functions (those containing
+ * `new <Class>(...)`) and candidate caller functions (those with a length guard)
+ * so the runtime identifier can confirm the actual VM caller.
+ *
+ * The probe is bounded and never throws, so it cannot perturb the challenge. The
+ * resulting script is executed in a real browser (CDP) and the trace is analyzed
+ * by runtime-identify.cjs to find the real dispatch by function elements +
+ * single machine arg + actual VM caller. If no piDispatch is observed, the
+ * workflow fails bounded `oracle_not_reached`.
+ *
+ * Usage: node probe-instrument.cjs <raw.js> -o <out.js>
+ */
+
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { parseScript, matchDetachedTableCall } = require('./discover.cjs');
+
+// The probe recorder. It defines window.__vmProbe with recordCall/recordEntry/
+// recordCaller and a bounded event log. It ALSO captures the actual table object
+// (with bounded toBytes for byte tables and function-element detection) and the
+// caller/entry arguments (with bounded toBytes), so the runtime identifier can
+// produce the SAME state shape as static mode (piEntry.tableBytes/tableLen,
+// piDispatch.opcode, gbb[0].qab). Never throws.
+const PROBE_RECORDER = `(function(){
+  if (window.__vmProbe) return;
+  var ev = [];
+  var cap = 200000;
+
+  // Bounded, cross-realm-safe byte serializer. Returns {type,length,base64} for
+  // byte sources (typed arrays, arrays, strings, ArrayBuffer), else null.
+  function isTyped(x){
+    try {
+      if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView && ArrayBuffer.isView(x)) {
+        return !(x instanceof DataView);
+      }
+    } catch(e){}
+    var tag = Object.prototype.toString.call(x);
+    return /(Uint8Array|Int8Array|Uint16Array|Int16Array|Uint32Array|Int32Array|Float32Array|Float64Array|Uint8ClampedArray)/.test(tag);
+  }
+  function b64(bytes){
+    var s = '';
+    for (var i=0;i<bytes.length;i++) s += String.fromCharCode(bytes[i] & 255);
+    try { return btoa(s); } catch(e){ return null; }
+  }
+  function toBytes(x){
+    try {
+      if (x == null) return null;
+      if (isTyped(x)) {
+        var u = (Object.prototype.toString.call(x) === '[object Uint8Array]') ? x : new Uint8Array(x.buffer, x.byteOffset, x.byteLength);
+        return { type: Object.prototype.toString.call(x), length: x.length, byteLength: x.byteLength, base64: b64(u) };
+      }
+      if (Array.isArray(x)) {
+        var arr = new Uint8Array(x.length);
+        for (var i=0;i<x.length;i++) arr[i] = (x[i] & 255) || 0;
+        return { type: 'Array', length: x.length, base64: b64(arr), sample: x.slice(0,16) };
+      }
+      if (typeof x === 'string') {
+        var u2 = new Uint8Array(x.length);
+        for (var j=0;j<x.length;j++) u2[j] = x.charCodeAt(j) & 255;
+        return { type: 'string', length: x.length, base64: b64(u2), sample: x.slice(0,32) };
+      }
+      if (Object.prototype.toString.call(x) === '[object ArrayBuffer]') {
+        var u3 = new Uint8Array(x);
+        return { type: 'ArrayBuffer', length: x.byteLength, base64: b64(u3) };
+      }
+    } catch(e){}
+    return null;
+  }
+
+  // Detect whether a table object is a table of FUNCTIONS (its elements are
+  // functions) vs arbitrary values. Returns 'functions' | 'nonfunctions' | 'unknown'.
+  function elementKind(table){
+    try {
+      if (!table || typeof table.length !== 'number') return 'unknown';
+      var n = Math.min(table.length, 8);
+      if (n === 0) return 'unknown';
+      var fnCount = 0;
+      for (var i=0;i<n;i++){
+        var el = table[i];
+        if (typeof el === 'function') fnCount++;
+      }
+      return fnCount > 0 ? 'functions' : 'nonfunctions';
+    } catch(e){ return 'unknown'; }
+  }
+
+  window.__vmProbe = {
+    events: ev,
+    toBytes: toBytes,
+    elementKind: elementKind,
+    recordCall: function(table, tableObj, opcode, argc, site){
+      if (ev.length < cap) {
+        try {
+          ev.push({
+            t:'call', table: table, opcode: opcode, argc: argc, site: site,
+            tableBytes: toBytes(tableObj), elementKind: elementKind(tableObj)
+          });
+        } catch(e){}
+      }
+      return opcode;
+    },
+    recordEntry: function(name, site, args){
+      if (ev.length < cap) {
+        try {
+          var argSnaps = [];
+          if (args) { for (var i=0;i<args.length && i<8;i++) argSnaps.push(toBytes(args[i]) || (typeof args[i])); }
+          ev.push({ t:'entry', name: name, site: site, args: argSnaps });
+        } catch(e){}
+      }
+    },
+    recordCaller: function(name, site, args){
+      if (ev.length < cap) {
+        try {
+          var argSnaps = [];
+          if (args) { for (var i=0;i<args.length && i<8;i++) argSnaps.push(toBytes(args[i]) || (typeof args[i])); }
+          ev.push({ t:'caller', name: name, site: site, args: argSnaps });
+        } catch(e){}
+      }
+    }
+  };
+})();
+`;
+
+// Wrap a detached-sequence computed call with the probe. We replace the index
+// expression `index` with `(window.__vmProbe.recordCall(<tableName>, <tableObj>, <index>, <argc>, <site>), <index>)`.
+// The table name is passed as a string literal, the table OBJECT is passed as the
+// identifier expression (so the probe can serialize its bytes and detect function
+// elements), the opcode is the index expression (evaluated once), and the call's
+// argument count is a literal. The detached receiver and index value are preserved.
+function wrapDetachedCall(source, call) {
+  const indexNode = call.indexNode;
+  const indexText = source.slice(indexNode.start, indexNode.end);
+  const tableName = call.tableName;
+  const tableObjText = source.slice(call.tableObject.start, call.tableObject.end);
+  const argc = call.node.arguments.length;
+  const site = call.node.start;
+  return {
+    start: indexNode.start,
+    end: indexNode.end,
+    text: `(window.__vmProbe.recordCall(${JSON.stringify(tableName)},${tableObjText},${indexText},${argc},${site}),${indexText})`,
+  };
+}
+
+// Find candidate entry functions (containing `new <Class>(...)`) and caller
+// functions (with a length guard) and inject entry/caller probes at body start.
+function candidateHooks(source, ast) {
+  const hooks = [];
+  function walk(node, fnStack) {
+    if (!node || typeof node.type !== 'string') return;
+    if (node.type === 'FunctionDeclaration' && node.id) {
+      fnStack = fnStack.concat([{ name: node.id.name, node }]);
+    }
+    for (const key of Object.keys(node)) {
+      if (['start', 'end', 'type', 'loc', 'range'].includes(key)) continue;
+      const value = node[key];
+      if (Array.isArray(value)) {
+        for (const child of value) if (child && typeof child.type === 'string') walk(child, fnStack);
+      } else if (value && typeof value.type === 'string') {
+        walk(value, fnStack);
+      }
+    }
+  }
+  // Collect function declarations with new <Class> (entry candidates) and length
+  // guard (caller candidates).
+  const fns = [];
+  (function collect(n) {
+    if (!n || typeof n.type !== 'string') return;
+    if (n.type === 'FunctionDeclaration' && n.id) fns.push(n);
+    for (const k of Object.keys(n)) {
+      if (['start', 'end', 'type', 'loc', 'range'].includes(k)) continue;
+      const v = n[k];
+      if (Array.isArray(v)) v.forEach((c) => c && c.type && collect(c));
+      else if (v && v.type) collect(v);
+    }
+  })(ast);
+
+  for (const fn of fns) {
+    let hasNew = false;
+    let hasLengthGuard = false;
+    (function scan(n) {
+      if (!n || typeof n.type !== 'string') return;
+      if (n.type === 'NewExpression' && n.callee.type === 'Identifier') hasNew = true;
+      if (
+        n.type === 'BinaryExpression' &&
+        (n.operator === '===' || n.operator === '==') &&
+        ((n.right.type === 'Literal' && n.right.value === 0) ||
+          (n.left.type === 'Literal' && n.left.value === 0) ||
+          n.right.type === 'Identifier' ||
+          n.left.type === 'Identifier')
+      ) {
+        const member =
+          n.left.type === 'MemberExpression' ? n.left :
+          n.right.type === 'MemberExpression' ? n.right : null;
+        if (member) {
+          if (!member.computed && member.property.name === 'length') hasLengthGuard = true;
+          if (member.computed) hasLengthGuard = true;
+        }
+      }
+      for (const k of Object.keys(n)) {
+        if (['start', 'end', 'type', 'loc', 'range'].includes(k)) continue;
+        const v = n[k];
+        if (Array.isArray(v)) v.forEach((c) => c && c.type && scan(c));
+        else if (v && v.type) scan(v);
+      }
+    })(fn.body);
+    if (hasNew) {
+      hooks.push({
+        offset: fn.body.start + 1,
+        text: `try{window.__vmProbe.recordEntry(${JSON.stringify(fn.id.name)},${fn.start},arguments);}catch(e){}`,
+      });
+    }
+    if (hasLengthGuard) {
+      hooks.push({
+        offset: fn.body.start + 1,
+        text: `try{window.__vmProbe.recordCaller(${JSON.stringify(fn.id.name)},${fn.start},arguments);}catch(e){}`,
+      });
+    }
+  }
+  return hooks;
+}
+
+function instrument(source) {
+  const ast = parseScript(source);
+
+  // Collect all detached-sequence computed calls and wrap them with the probe.
+  const edits = [];
+  (function walk(n) {
+    if (!n || typeof n.type !== 'string') return;
+    const match = matchDetachedTableCall(n);
+    if (match) {
+      edits.push(wrapDetachedCall(source, match));
+    }
+    for (const key of Object.keys(n)) {
+      if (['start', 'end', 'type', 'loc', 'range'].includes(key)) continue;
+      const value = n[key];
+      if (Array.isArray(value)) {
+        for (const child of value) if (child && typeof child.type === 'string') walk(child);
+      } else if (value && typeof value.type === 'string') {
+        walk(value);
+      }
+    }
+  })(ast);
+
+  // Add entry/caller candidate hooks.
+  const hooks = candidateHooks(source, ast);
+  for (const h of hooks) {
+    edits.push({ start: h.offset, end: h.offset, text: h.text });
+  }
+
+  // Apply all edits against the ORIGINAL AST offsets in a single coordinated
+  // descending pass (zero-width insertions and range replacements together).
+  const ranges = edits.map((e) => ({ start: e.start, end: e.end, text: e.text }));
+  ranges.sort((a, b) => b.start - a.start || b.end - a.end);
+  let out = source;
+  for (const r of ranges) {
+    out = out.slice(0, r.start) + r.text + out.slice(r.end);
+  }
+
+  return { code: PROBE_RECORDER + out, callCount: edits.length };
+}
+
+function main() {
+  const args = process.argv.slice(2);
+  if (args.length < 1) {
+    process.stderr.write('usage: node probe-instrument.cjs <raw.js> -o <out.js>\n');
+    process.exit(2);
+  }
+  const inPath = args[0];
+  const outIdx = args.indexOf('-o');
+  const outPath = outIdx >= 0 ? args[outIdx + 1] : inPath.replace(/\.js$/, '') + '.probe.js';
+  const source = fs.readFileSync(inPath, 'utf8');
+  const { code, callCount } = instrument(source);
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  fs.writeFileSync(outPath, code);
+  process.stderr.write(`probe-instrumented ${callCount} hooks -> ${outPath}\n`);
+}
+
+if (require.main === module) main();
+module.exports = { instrument, PROBE_RECORDER };
