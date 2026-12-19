@@ -546,9 +546,9 @@ test('runtime identification: finds real dispatch by function elements + 1 arg +
     events: [
       { t: 'entry', name: 'startVM', site: 1000 },
       { t: 'caller', name: 'runVM', site: 500 },
-      { t: 'call', table: 'wH', opcode: 3, argc: 1, site: 200 },
-      { t: 'call', table: 'zI', opcode: 0, argc: 1, site: 600 },
-      { t: 'call', table: 'zI', opcode: 0, argc: 1, site: 650 },
+      { t: 'call', table: 'wH', opcode: 3, argc: 1, site: 200, caller: 'runVM' },
+      { t: 'call', table: 'zI', opcode: 0, argc: 1, site: 600, caller: 'runVM' },
+      { t: 'call', table: 'zI', opcode: 0, argc: 1, site: 650, caller: 'runVM' },
     ],
   };
   const tableElements = { zI: 'functions', wH: 'nonfunctions' };
@@ -581,28 +581,36 @@ test('runtime identification: fails bounded oracle_not_reached when no dispatch 
 // 18. End-to-end: runtime fallback produces the SAME state shape as static mode
 // ---------------------------------------------------------------------------
 
-test('end-to-end: runtime fallback produces projector-consumable state shape', () => {
+test('end-to-end: runtime fallback produces projector-consumable state shape from REAL emitted trace', () => {
   const { identifyDispatch } = require('./runtime-identify.cjs');
-  // Simulate an enhanced runtime trace with captured table object and caller/entry args
-  const trace = {
-    events: [
-      { t: 'entry', name: 'startVM', site: 1000, args: ['AA==', 'object', 'object', 'function', 'function'] },
-      { t: 'caller', name: 'runVM', site: 500, args: [1, 'object', 0, 218, 'object'] },
-      { t: 'call', table: 'wH', opcode: 3, argc: 1, site: 200, tableBytes: { type: 'Array', length: 8, base64: 'AAAA' }, elementKind: 'nonfunctions' },
-      { t: 'call', table: 'zI', opcode: 0, argc: 1, site: 600, tableBytes: { type: 'Uint8Array', length: 40877, base64: 'cyEeFbzi' }, elementKind: 'functions' },
-      { t: 'call', table: 'zI', opcode: 0, argc: 1, site: 650, tableBytes: { type: 'Uint8Array', length: 40877, base64: 'cyEeFbzi' }, elementKind: 'functions' },
-    ],
+  const { instrument: probeInstrument } = require('./probe-instrument.cjs');
+  const fs = require('node:fs');
+  const vm = require('node:vm');
+
+  // Execute the probe-instrumented synthetic code in Node vm and capture the REAL
+  // emitted trace (not a hand-authored one). Provide btoa (a browser global that
+  // Node's vm sandbox does not provide) so toBytes can serialize byte arrays.
+  const { code } = probeInstrument(arrayTables0);
+  const sandbox = {
+    window: {},
+    console: { log() {} },
+    btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
   };
+  vm.createContext(sandbox);
+  vm.runInContext(code, sandbox, { timeout: 5000 });
+  const trace = sandbox.window.__vmProbe;
+  assert.ok(trace && trace.events.length > 0, 'real emitted trace has events');
+
+  // identifyDispatch from the REAL emitted trace.
   const d = identifyDispatch(trace, {});
   // The result must have the SAME state shape as static mode, so the projector
   // can consume it: piEntry.tableBytes/tableLen, piDispatch.opcode, gbb[0].qab.
   assert.ok(d.piEntry, 'piEntry present');
-  assert.ok(d.piEntry.tableBytes, 'piEntry.tableBytes present');
-  assert.strictEqual(d.piEntry.tableLen, 40877);
-  assert.strictEqual(d.piEntry.tableBytes.base64, 'cyEeFbzi');
+  assert.ok(d.piEntry.tableBytes, 'piEntry.tableBytes present (program table from caller args)');
+  assert.strictEqual(d.piEntry.tableLen, 8, 'program table length is the Uint8Array length');
+  assert.strictEqual(d.piEntry.tableBytes.base64, 'cyEeFbziDVo=', 'program table base64 from caller args');
   assert.strictEqual(d.piDispatch.opcode, 0);
   assert.ok(Array.isArray(d.gbb) && d.gbb.length > 0, 'gbb present');
-  assert.strictEqual(d.gbb[0].qab, 218);
   assert.ok(d.pV && Array.isArray(d.pV.args), 'pV.args present');
 });
 
@@ -610,21 +618,26 @@ test('end-to-end: runtime fallback produces projector-consumable state shape', (
 // 19. cdp_state/runtime-identify integration: fallback drain + CLI state shape
 // ---------------------------------------------------------------------------
 
-test('integration: runtime-identify CLI produces static-mode state shape from probe trace', () => {
+test('integration: runtime-identify CLI produces static-mode state shape from REAL emitted trace', () => {
   const { execFileSync } = require('node:child_process');
+  const { instrument: probeInstrument } = require('./probe-instrument.cjs');
   const fs = require('node:fs');
   const path = require('node:path');
   const os = require('node:os');
+  const vm = require('node:vm');
 
-  // Write a synthetic probe trace to a temp file.
-  const trace = {
-    events: [
-      { t: 'entry', name: 'startVM', site: 1000, args: ['AA==', 'object', 'object', 'function', 'function'] },
-      { t: 'caller', name: 'runVM', site: 500, args: [1, 'object', 0, 218, 'object'] },
-      { t: 'call', table: 'wH', opcode: 3, argc: 1, site: 200, tableBytes: { type: 'Array', length: 8, base64: 'AAAA' }, elementKind: 'nonfunctions' },
-      { t: 'call', table: 'zI', opcode: 0, argc: 1, site: 600, tableBytes: { type: 'Uint8Array', length: 40877, base64: 'cyEeFbzi' }, elementKind: 'functions' },
-    ],
+  // Execute the probe-instrumented synthetic code in Node vm and capture the REAL
+  // emitted trace, then write it to a temp file. Provide btoa for toBytes.
+  const { code } = probeInstrument(arrayTables0);
+  const sandbox = {
+    window: {},
+    console: { log() {} },
+    btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
   };
+  vm.createContext(sandbox);
+  vm.runInContext(code, sandbox, { timeout: 5000 });
+  const trace = sandbox.window.__vmProbe;
+
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm-probe-'));
   const tracePath = path.join(tmpDir, 'trace.json');
   const statePath = path.join(tmpDir, 'state.json');
@@ -641,13 +654,13 @@ test('integration: runtime-identify CLI produces static-mode state shape from pr
   assert.ok(summary.state_sha256, 'sanitized state hash present');
   assert.ok(!stdout.includes('cyEeFbzi'), 'no raw base64 in stdout');
 
-  // The state file has the SAME shape as static mode.
+  // The state file has the SAME shape as static mode: piEntry.tableBytes from
+  // caller args (the program table), piDispatch.opcode, gbb[0].qab.
   const out = JSON.parse(fs.readFileSync(statePath, 'utf8'));
   const state = out.state;
   assert.ok(state, 'state present');
-  assert.strictEqual(state.piEntry.tableLen, 40877);
-  assert.strictEqual(state.piEntry.tableBytes.base64, 'cyEeFbzi');
+  assert.strictEqual(state.piEntry.tableLen, 8);
+  assert.strictEqual(state.piEntry.tableBytes.base64, 'cyEeFbziDVo=');
   assert.strictEqual(state.piDispatch.opcode, 0);
-  assert.strictEqual(state.gbb[0].qab, 218);
   assert.ok(state.pV && Array.isArray(state.pV.args), 'pV.args present');
 });

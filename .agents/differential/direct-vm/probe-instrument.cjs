@@ -98,12 +98,13 @@ const PROBE_RECORDER = `(function(){
     events: ev,
     toBytes: toBytes,
     elementKind: elementKind,
-    recordCall: function(table, tableObj, opcode, argc, site){
+    recordCall: function(table, tableObj, opcode, argc, site, caller){
       if (ev.length < cap) {
         try {
           ev.push({
             t:'call', table: table, opcode: opcode, argc: argc, site: site,
-            tableBytes: toBytes(tableObj), elementKind: elementKind(tableObj)
+            tableBytes: toBytes(tableObj), elementKind: elementKind(tableObj),
+            caller: caller || null
           });
         } catch(e){}
       }
@@ -113,7 +114,19 @@ const PROBE_RECORDER = `(function(){
       if (ev.length < cap) {
         try {
           var argSnaps = [];
-          if (args) { for (var i=0;i<args.length && i<8;i++) argSnaps.push(toBytes(args[i]) || (typeof args[i])); }
+          if (args) {
+            for (var i=0;i<args.length && i<8;i++) {
+              var a = args[i];
+              // Preserve numeric/boolean scalars as-is (do NOT toBytes them into
+              // {type:'number'}). Only byte sources get toBytes; everything else
+              // falls back to its typeof string.
+              if (typeof a === 'number' || typeof a === 'boolean') {
+                argSnaps.push(a);
+              } else {
+                argSnaps.push(toBytes(a) || (typeof a));
+              }
+            }
+          }
           ev.push({ t:'entry', name: name, site: site, args: argSnaps });
         } catch(e){}
       }
@@ -122,7 +135,16 @@ const PROBE_RECORDER = `(function(){
       if (ev.length < cap) {
         try {
           var argSnaps = [];
-          if (args) { for (var i=0;i<args.length && i<8;i++) argSnaps.push(toBytes(args[i]) || (typeof args[i])); }
+          if (args) {
+            for (var i=0;i<args.length && i<8;i++) {
+              var a = args[i];
+              if (typeof a === 'number' || typeof a === 'boolean') {
+                argSnaps.push(a);
+              } else {
+                argSnaps.push(toBytes(a) || (typeof a));
+              }
+            }
+          }
           ev.push({ t:'caller', name: name, site: site, args: argSnaps });
         } catch(e){}
       }
@@ -137,17 +159,21 @@ const PROBE_RECORDER = `(function(){
 // identifier expression (so the probe can serialize its bytes and detect function
 // elements), the opcode is the index expression (evaluated once), and the call's
 // argument count is a literal. The detached receiver and index value are preserved.
-function wrapDetachedCall(source, call) {
+function wrapDetachedCall(source, call, enclosingFnName) {
   const indexNode = call.indexNode;
   const indexText = source.slice(indexNode.start, indexNode.end);
   const tableName = call.tableName;
   const tableObjText = source.slice(call.tableObject.start, call.tableObject.end);
   const argc = call.node.arguments.length;
   const site = call.node.start;
+  // Carry the lexical caller name/lineage so identifyDispatch can match the
+  // ACTUAL call's caller (not just any caller). The enclosing function name is
+  // the innermost named function containing this dispatch call.
+  const callerName = enclosingFnName || null;
   return {
     start: indexNode.start,
     end: indexNode.end,
-    text: `(window.__vmProbe.recordCall(${JSON.stringify(tableName)},${tableObjText},${indexText},${argc},${site}),${indexText})`,
+    text: `(window.__vmProbe.recordCall(${JSON.stringify(tableName)},${tableObjText},${indexText},${argc},${site},${JSON.stringify(callerName)}),${indexText})`,
   };
 }
 
@@ -232,24 +258,31 @@ function candidateHooks(source, ast) {
 function instrument(source) {
   const ast = parseScript(source);
 
-  // Collect all detached-sequence computed calls and wrap them with the probe.
+  // Collect all detached-sequence computed calls and wrap them with the probe,
+  // tracking the innermost named enclosing function for caller lineage.
   const edits = [];
-  (function walk(n) {
+  (function walk(n, fnName) {
     if (!n || typeof n.type !== 'string') return;
+    let currentFn = fnName;
+    if (n.type === 'FunctionDeclaration' && n.id) {
+      currentFn = n.id.name;
+    } else if (n.type === 'FunctionExpression' && n.id) {
+      currentFn = n.id.name;
+    }
     const match = matchDetachedTableCall(n);
     if (match) {
-      edits.push(wrapDetachedCall(source, match));
+      edits.push(wrapDetachedCall(source, match, currentFn));
     }
     for (const key of Object.keys(n)) {
       if (['start', 'end', 'type', 'loc', 'range'].includes(key)) continue;
       const value = n[key];
       if (Array.isArray(value)) {
-        for (const child of value) if (child && typeof child.type === 'string') walk(child);
+        for (const child of value) if (child && typeof child.type === 'string') walk(child, currentFn);
       } else if (value && typeof value.type === 'string') {
-        walk(value);
+        walk(value, currentFn);
       }
     }
-  })(ast);
+  })(ast, null);
 
   // Add entry/caller candidate hooks.
   const hooks = candidateHooks(source, ast);
