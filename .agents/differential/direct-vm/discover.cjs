@@ -139,6 +139,35 @@ function parseScript(source) {
   });
 }
 
+// Collect the NAMES of every array-assigned variable (var x = [...] or x = [...]),
+// regardless of element count. The VM handler table may be DYNAMICALLY
+// CONSTRUCTED (e.g. `zI=[wF]` starts as a 1-element array and is extended to 256
+// handlers at runtime), so we cannot require a large static ArrayExpression when
+// identifying the handler table by its dispatch shape. The string-constant table
+// is distinguished by its CONSTANT indices, not by its size.
+function findAllArrayTableNames(ast) {
+  const names = new Set();
+  walk(ast, (node) => {
+    if (
+      node.type === 'VariableDeclarator' &&
+      isIdentifier(node.id) &&
+      node.init &&
+      node.init.type === 'ArrayExpression'
+    ) {
+      names.add(node.id.name);
+    }
+    if (
+      node.type === 'AssignmentExpression' &&
+      node.operator === '=' &&
+      isIdentifier(node.left) &&
+      node.right.type === 'ArrayExpression'
+    ) {
+      names.add(node.left.name);
+    }
+  });
+  return names;
+}
+
 // Collect candidate handler tables: large array assignments (var x = [...] or
 // x = [...]) with element count in [HANDLER_TABLE_MIN, HANDLER_TABLE_MAX].
 function findArrayTables(ast) {
@@ -206,15 +235,30 @@ function findDispatchCalls(ast) {
 // discoverCaller reconcile them.
 function discoverDispatch(ast) {
   const tables = findArrayTables(ast);
-  const tableNames = new Set(tables.map((t) => t.name));
+  // Identify candidate handler tables by ANY array assignment (including
+  // dynamically-constructed tables that start small), not only large static
+  // arrays. The string table is excluded by its CONSTANT indices below.
+  const allArrayNames = findAllArrayTableNames(ast);
   const calls = findDispatchCalls(ast);
 
-  // Step 1: identify the handler table via a detached call with a register/
-  // variable index (MemberExpression or Identifier), distinguishing it from the
-  // constant-indexed string table.
-  const handlerMarkers = calls.filter(
-    (c) => tableNames.has(c.tableName) && isVariableIndex(c.indexNode),
-  );
+  // Step 1: identify the handler table. The most reliable marker is the pR-form
+  // dispatch: a detached-sequence call with a LITERAL-0 prefix and a VARIABLE
+  // index, `(0, TABLE[reg])(m)`. This uniquely identifies the VM handler table
+  // and excludes the builtin/global table (BV) and the string-constant table
+  // (whose indices are Literal/BinaryExpression constants). When NO pR-form
+  // exists (some variants dispatch only via the pi-form), fall back to a
+  // variable-index detached call on any array-assigned table.
+  const isVariableIdx = (c) => isVariableIndex(c.indexNode);
+  const isPRForm = (c) =>
+    c.prefixNodes.length === 1 && isNumericLiteral(c.prefixNodes[0], 0) && isVariableIdx(c);
+
+  let handlerMarkers = calls.filter((c) => allArrayNames.has(c.tableName) && isPRForm(c));
+  let usedFallback = false;
+  if (handlerMarkers.length === 0) {
+    // Fallback: no pR-form dispatch — identify by variable index alone.
+    usedFallback = true;
+    handlerMarkers = calls.filter((c) => allArrayNames.has(c.tableName) && isVariableIdx(c));
+  }
 
   if (handlerMarkers.length === 0) {
     throw new UnsupportedAnchor('handler_table_dispatch', {
@@ -231,7 +275,15 @@ function discoverDispatch(ast) {
     });
   }
   const tableName = handlerTableNames[0];
-  const table = tables.find((t) => t.name === tableName);
+  // The table may be dynamically constructed (not a large static ArrayExpression),
+  // so its static element count may be unknown. Fall back to a descriptor that
+  // records the name without a static element count.
+  const table = tables.find((t) => t.name === tableName) || {
+    name: tableName,
+    node: null,
+    elements: null,
+    kind: 'dynamic',
+  };
 
   // Step 2: collect every detached call on the handler table and split by prefix.
   const onHandler = calls.filter((c) => c.tableName === tableName);
@@ -248,7 +300,12 @@ function discoverDispatch(ast) {
     }
   }
 
-  if (pRForm.length === 0 || piForm.length === 0) {
+  // The pi-form dispatch is REQUIRED; the pR-form is OPTIONAL. Some variants
+  // dispatch ONLY via the pi-form (a dynamically-constructed handler table with
+  // no literal-0-prefix pR dispatch anywhere). We fail closed only when the pi
+  // form is absent — a missing pR form (pRForm.length === 0) is allowed and
+  // yields a null pR dispatcher.
+  if (piForm.length === 0) {
     throw new UnsupportedAnchor('dispatch_forms', {
       table: tableName,
       pRForm: pRForm.length,
@@ -256,28 +313,49 @@ function discoverDispatch(ast) {
     });
   }
 
-  // Each form must resolve to a single enclosing dispatch function.
+  // Each present form must resolve to a single enclosing dispatch function. Some
+  // variants dispatch from MULTIPLE sites: a dominant dispatcher (an anonymous
+  // FunctionExpression in the main VM loop, holding most calls) plus trivial
+  // helpers (one-off calls). We group by function NODE (identity, not name — the
+  // main dispatcher may be anonymous) and select the function holding the
+  // MAJORITY of the form's dispatch calls. A tie for the majority is ambiguous
+  // and fails closed.
   function singleFunction(calls, label) {
-    const fns = [...new Set(calls.map((c) => c.enclosingFunction && c.enclosingFunction.name))];
-    if (fns.length !== 1 || !fns[0]) {
+    const byNode = new Map(); // node -> { name, node, count, firstCall }
+    for (const c of calls) {
+      const fn = c.enclosingFunction;
+      if (!fn || !fn.node) continue;
+      if (!byNode.has(fn.node)) {
+        byNode.set(fn.node, { name: fn.name, node: fn.node, count: 0, firstCall: c });
+      }
+      byNode.get(fn.node).count += 1;
+    }
+    if (byNode.size === 0) {
+      throw new UnsupportedAnchor(`dispatch_function_${label}`, { functions: 0 });
+    }
+    // Pick the function with the most dispatch calls; fail on a tie.
+    const sorted = [...byNode.values()].sort((a, b) => b.count - a.count);
+    if (sorted.length > 1 && sorted[0].count === sorted[1].count) {
       throw new UnsupportedAnchor(`dispatch_function_${label}`, {
-        functions: fns.length,
-        named: fns.filter(Boolean).length,
+        functions: sorted.length,
+        topCount: sorted[0].count,
       });
     }
-    return { name: fns[0], node: calls[0].enclosingFunction.node, call: calls[0] };
+    const chosen = sorted[0];
+    return { name: chosen.name, node: chosen.node, call: chosen.firstCall };
   }
 
-  const pR = singleFunction(pRForm, 'pR');
+  // pR is optional (pi-only variants have no pR dispatcher).
+  const pR = pRForm.length ? singleFunction(pRForm, 'pR') : null;
   const pi = singleFunction(piForm, 'pi');
 
   return {
     table: { name: tableName, node: table.node, elements: table.elements, kind: table.kind },
-    pR, // { name, node, call } — node may === caller.node (inline-pR)
+    pR, // { name, node, call } | null (pi-only)
     pi,
-    pRIndexNode: pR.call.indexNode,
+    pRIndexNode: pR ? pR.call.indexNode : null,
     piIndexNode: pi.call.indexNode,
-    pRMachineArg: pR.call.node.arguments[0] || null,
+    pRMachineArg: pR ? pR.call.node.arguments[0] || null : null,
     piMachineArg: pi.call.node.arguments[0] || null,
   };
 }
@@ -295,7 +373,9 @@ function discoverDispatch(ast) {
 // `pi(...)` call + length guard). We therefore do NOT exclude the pR dispatcher
 // from being the caller; we only require the pi-call + arity + pR reference.
 function discoverCaller(ast, dispatch) {
-  const pRName = dispatch.pR.name;
+  // pR is optional (pi-only variants have no pR dispatcher). When pR is absent,
+  // the caller is identified by the pi call + length guard alone.
+  const pRName = dispatch.pR ? dispatch.pR.name : null;
   const piName = dispatch.pi.name;
   const piArity = dispatch.pi.node.params ? dispatch.pi.node.params.length : null;
 
@@ -303,6 +383,48 @@ function discoverCaller(ast, dispatch) {
   walk(ast, (node) => {
     if (node.type === 'FunctionDeclaration' && node.id) fnNodes.push(node);
   });
+
+  // ANONYMOUS pi dispatcher (a FunctionExpression used as an object method or
+  // callback, e.g. the pi-only variant): there is no bare `pi(...)` call to match
+  // by name. The caller is the function that LEXICALLY CONTAINS the anonymous pi
+  // FunctionExpression (its innermost enclosing FunctionDeclaration). We verify
+  // it has the length guard and return it directly.
+  if (piName === null && dispatch.pi.node) {
+    const piNode = dispatch.pi.node;
+    const parent = fnNodes
+      .filter((fn) => fn.start < piNode.start && fn.body.end > piNode.end)
+      .sort((a, b) => b.start - a.start)[0];
+    if (parent) {
+      let hasLengthZero = false;
+      walk(parent.body, (n) => {
+        if (
+          n.type === 'BinaryExpression' &&
+          (n.operator === '===' || n.operator === '==') &&
+          ((n.right.type === 'Literal' && n.right.value === 0) ||
+            (n.left.type === 'Literal' && n.left.value === 0) ||
+            n.right.type === 'Identifier' ||
+            n.left.type === 'Identifier')
+        ) {
+          const member =
+            n.left.type === 'MemberExpression' ? n.left :
+            n.right.type === 'MemberExpression' ? n.right : null;
+          if (member) {
+            if (!member.computed && member.property.name === 'length') hasLengthZero = true;
+            if (member.computed) hasLengthZero = true;
+          }
+        }
+      });
+      return {
+        name: parent.id.name,
+        node: parent,
+        hasLengthZero,
+        candidateCount: 1,
+        guardedCount: hasLengthZero ? 1 : 0,
+        inlinePR: false,
+      };
+    }
+    throw new UnsupportedAnchor('caller', { piName: null, reason: 'anonymous_pi_no_parent' });
+  }
 
   const candidates = [];
   for (const fn of fnNodes) {
@@ -312,8 +434,9 @@ function discoverCaller(ast, dispatch) {
     walk(fn.body, (n) => {
       // pR is passed through a wrapper (Q(..., pR, ...)) OR inlined (the function
       // IS the pR dispatcher). Count a bare reference to the pR name; if the pR
-      // dispatcher is this function itself, that also counts.
-      if (isIdentifier(n, pRName)) refsPR = true;
+      // dispatcher is this function itself, that also counts. (Skipped when pR
+      // is absent — pi-only.)
+      if (pRName && isIdentifier(n, pRName)) refsPR = true;
       // direct pi(...) call — record its arity
       if (n.type === 'CallExpression' && isIdentifier(n.callee, piName)) {
         piCallArity = n.arguments.length;
@@ -338,9 +461,13 @@ function discoverCaller(ast, dispatch) {
       }
     });
     // If this function IS the pR dispatcher, it inherently "references" pR.
-    const isPRDispatcher = fn.id.name === pRName;
+    const isPRDispatcher = pRName && fn.id.name === pRName;
     const arityMatches = piArity === null || piCallArity === null || piCallArity === piArity;
-    if ((refsPR || isPRDispatcher) && piCallArity !== null && arityMatches) {
+    // When pR is absent (pi-only), we only require the pi call + arity; when pR
+    // is present we additionally require a pR reference (or being the pR
+    // dispatcher) to avoid matching an unrelated function.
+    const pRRequirementMet = pRName ? (refsPR || isPRDispatcher) : true;
+    if (pRRequirementMet && piCallArity !== null && arityMatches) {
       candidates.push({ name: fn.id.name, node: fn, hasLengthZero, piCallArity, isPRDispatcher });
     }
   }
@@ -373,8 +500,9 @@ function discoverCaller(ast, dispatch) {
     hasLengthZero: chosen.hasLengthZero,
     candidateCount: candidates.length,
     guardedCount: withGuard.length,
-    // true when the caller is also the pR dispatcher (inline-pR unified machine)
-    inlinePR: chosen.node === dispatch.pR.node,
+    // true when the caller is also the pR dispatcher (inline-pR unified machine).
+    // Always false for pi-only variants (no pR dispatcher).
+    inlinePR: dispatch.pR ? chosen.node === dispatch.pR.node : false,
   };
 }
 
@@ -576,6 +704,7 @@ module.exports = {
   // exported for tests
   matchDetachedTableCall,
   findArrayTables,
+  findAllArrayTableNames,
   findDispatchCalls,
   isVariableIndex,
 };
