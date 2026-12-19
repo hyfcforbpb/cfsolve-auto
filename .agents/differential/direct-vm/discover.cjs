@@ -273,12 +273,65 @@ function discoverDispatch(ast) {
   } else {
     // No table has both forms — fall back to a table with ONLY the pi-form
     // (pi-only variant). Exclude any table that ALSO has a pR form (a different
-    // dispatch family), keeping only pure-pi tables.
+    // dispatch family), keeping only pure-pi tables. When SEVERAL pure-pi tables
+    // remain, disambiguate by VM-SPECIFIC SEMANTICS, not by first match:
+    //   - the handler table's dispatch calls pass exactly ONE machine argument
+    //     `(loc, TABLE[reg])(machine)`, and
+    //   - the handler table is a table of FUNCTIONS (its elements are function
+    //     expressions/identifiers, not arbitrary values).
     const piOnly = [...tablesWithPi].filter((t) => !tablesWithPR.has(t));
     if (piOnly.length === 1) {
       tableName = piOnly[0];
     } else if (piOnly.length > 1) {
-      throw new UnsupportedAnchor('handler_table', { candidateTables: piOnly.length, form: 'pi-only' });
+      // Helper: find a table's array-assignment node by name, regardless of size
+      // (the handler table may be small or dynamically constructed, so it is not
+      // necessarily in the 200-256 element findArrayTables list).
+      const arrayNodeByName = (name) => {
+        let found = null;
+        walk(ast, (n) => {
+          if (found) return;
+          if (
+            n.type === 'VariableDeclarator' &&
+            isIdentifier(n.id, name) &&
+            n.init &&
+            n.init.type === 'ArrayExpression'
+          ) {
+            found = n.init;
+          } else if (
+            n.type === 'AssignmentExpression' &&
+            n.operator === '=' &&
+            isIdentifier(n.left, name) &&
+            n.right.type === 'ArrayExpression'
+          ) {
+            found = n.right;
+          }
+        });
+        return found;
+      };
+      const scored = piOnly.map((name) => {
+        const tCalls = onArray.filter((c) => c.tableName === name && isPiForm(c));
+        const oneArg = tCalls.every((c) => c.node.arguments.length === 1);
+        const arrayNode = arrayNodeByName(name);
+        const hasFnElements = arrayNode && arrayNode.elements.some(
+          (el) => el && (el.type === 'FunctionExpression' || el.type === 'ArrowFunctionExpression' || el.type === 'Identifier'),
+        );
+        return { name, oneArg, hasFnElements: !!hasFnElements, callCount: tCalls.length };
+      });
+      // Prefer a table with 1-arg dispatch AND function elements.
+      const real = scored.filter((s) => s.oneArg && s.hasFnElements);
+      if (real.length === 1) {
+        tableName = real[0].name;
+      } else if (real.length > 1) {
+        throw new UnsupportedAnchor('handler_table', { candidateTables: real.length, form: 'pi-only-multi-real' });
+      } else {
+        // No structural discriminator exists — fail closed rather than guess.
+        throw new UnsupportedAnchor('handler_table', {
+          candidateTables: piOnly.length,
+          form: 'pi-only',
+          oneArg: scored.filter((s) => s.oneArg).length,
+          withFnElements: scored.filter((s) => s.hasFnElements).length,
+        });
+      }
     } else {
       throw new UnsupportedAnchor('handler_table_dispatch', {
         arrayTables: tables.length,
@@ -325,32 +378,69 @@ function discoverDispatch(ast) {
     });
   }
 
+  // Detect a function's dispatch-loop guard: does it loop while the program is
+  // EMPTY (`prog.length === 0`, the pi-form) or NON-EMPTY (`prog.length !== 0`,
+  // the pR-form)? Returns 'pi' | 'pR' | null. This is a VM-specific semantic
+  // that distinguishes the pi dispatcher from the pR dispatcher when the call
+  // prefix alone is ambiguous (e.g. both use a local `= 0` prefix).
+  function loopGuard(fnNode) {
+    let guard = null;
+    walk(fnNode.body, (n) => {
+      if (n.type !== 'BinaryExpression') return;
+      const isEq = n.operator === '===' || n.operator === '==';
+      const isNeq = n.operator === '!==' || n.operator === '!=';
+      if (!isEq && !isNeq) return;
+      const member =
+        n.left.type === 'MemberExpression' ? n.left :
+        n.right.type === 'MemberExpression' ? n.right : null;
+      if (!member) return;
+      const isLength = (!member.computed && member.property.name === 'length') || member.computed;
+      if (!isLength) return;
+      const zeroLit =
+        (n.right.type === 'Literal' && n.right.value === 0) ||
+        (n.left.type === 'Literal' && n.left.value === 0) ||
+        n.right.type === 'Identifier' || n.left.type === 'Identifier';
+      if (!zeroLit) return;
+      if (isEq) guard = 'pi';
+      else if (isNeq) guard = 'pR';
+    });
+    return guard;
+  }
+
   // Each present form must resolve to a single enclosing dispatch function. Some
   // variants dispatch from MULTIPLE sites: a dominant dispatcher (an anonymous
   // FunctionExpression in the main VM loop, holding most calls) plus trivial
   // helpers (one-off calls). We group by function NODE (identity, not name — the
   // main dispatcher may be anonymous) and select the function holding the
-  // MAJORITY of the form's dispatch calls. A tie for the majority is ambiguous
-  // and fails closed.
+  // MAJORITY of the form's dispatch calls. A tie for the majority is broken by
+  // the VM-specific loop guard (the pi dispatcher loops while the program is
+  // empty); a remaining tie fails closed.
   function singleFunction(calls, label) {
-    const byNode = new Map(); // node -> { name, node, count, firstCall }
+    const byNode = new Map(); // node -> { name, node, count, firstCall, guard }
     for (const c of calls) {
       const fn = c.enclosingFunction;
       if (!fn || !fn.node) continue;
       if (!byNode.has(fn.node)) {
-        byNode.set(fn.node, { name: fn.name, node: fn.node, count: 0, firstCall: c });
+        byNode.set(fn.node, { name: fn.name, node: fn.node, count: 0, firstCall: c, guard: loopGuard(fn.node) });
       }
       byNode.get(fn.node).count += 1;
     }
     if (byNode.size === 0) {
       throw new UnsupportedAnchor(`dispatch_function_${label}`, { functions: 0 });
     }
-    // Pick the function with the most dispatch calls; fail on a tie.
+    // Pick the function with the most dispatch calls.
     const sorted = [...byNode.values()].sort((a, b) => b.count - a.count);
     if (sorted.length > 1 && sorted[0].count === sorted[1].count) {
+      // Tie for the majority: break it by the VM-specific loop guard. The pi
+      // dispatcher loops while the program is EMPTY (`prog.length === 0`).
+      const withGuard = sorted.filter((m) => m.guard === 'pi');
+      if (withGuard.length === 1) {
+        return { name: withGuard[0].name, node: withGuard[0].node, call: withGuard[0].firstCall };
+      }
       throw new UnsupportedAnchor(`dispatch_function_${label}`, {
         functions: sorted.length,
         topCount: sorted[0].count,
+        withGuard: withGuard.length,
       });
     }
     const chosen = sorted[0];
@@ -452,6 +542,17 @@ function discoverCaller(ast, dispatch) {
       // direct pi(...) call — record its arity
       if (n.type === 'CallExpression' && isIdentifier(n.callee, piName)) {
         piCallArity = n.arguments.length;
+      }
+      // pi passed as an ARGUMENT to a wrapper (i(560008, LH, ...)): the wrapper
+      // invokes the dispatcher indirectly. The caller is the function containing
+      // this wrapper call. The number of arguments AFTER the dispatcher name
+      // should match the dispatcher's arity.
+      if (n.type === 'CallExpression' && piName) {
+        const argIdx = n.arguments.findIndex((a) => isIdentifier(a, piName));
+        if (argIdx >= 0) {
+          // arguments after the dispatcher name are the dispatcher's call args
+          piCallArity = n.arguments.length - argIdx - 1;
+        }
       }
       // length guard, both `.length === 0` and computed `x[len] === 0` forms
       if (

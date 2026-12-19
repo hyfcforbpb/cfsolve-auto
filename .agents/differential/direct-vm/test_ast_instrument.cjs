@@ -63,6 +63,9 @@ const localShadowProbe = read(path.join(FIXTURES, 'local-shadow-probe.js'));
 // (zI=[wF], 1-element initial array), an anonymous pi dispatcher, and a
 // builtin-table decoy (bv) that must not be misselected. Committed (synthetic).
 const dynamicPiOnly = read(path.join(FIXTURES, 'dynamic-pi-only.js'));
+// Synthetic DUAL pure-pi candidate tables: the real handler table (function
+// elements + 1 machine arg) vs a decoy (non-function elements + 3 args).
+const dualPiCandidate = read(path.join(FIXTURES, 'dual-pi-candidate.js'));
 
 // Helper: run a raw-dependent test only when its fixture is present.
 function requireFixture(t, ...fixtures) {
@@ -485,4 +488,32 @@ test('instrument: pi-only variant yields valid state syntax with no pR hooks', (
   // function ...), but no `window.__vmState.recordPrEntry(...)` call is injected.
   assert.ok(!code.includes('window.__vmState.recordPrEntry('), 'no recordPrEntry call site for pi-only');
   assert.ok(!code.includes('window.__vmState.recordPrDispatch('), 'no recordPrDispatch call site for pi-only');
+});
+
+// ---------------------------------------------------------------------------
+// 16. Dual pure-pi candidates: distinguish the real handler table by VM semantics
+// ---------------------------------------------------------------------------
+
+test('discovery: dual pure-pi candidates resolved by VM semantics (not first match)', () => {
+  const r = discover(dualPiCandidate);
+  // The REAL handler table is wU (function elements + 1 machine arg), NOT the
+  // decoy Ci (non-function elements + 3 args). Resolved by VM-specific semantics,
+  // not by loosening ambiguity or arbitrary first match.
+  assert.strictEqual(r.dispatch.table.name, 'wU');
+  // The pi dispatcher is the function with the pi-form loop guard (prog.length===0)
+  assert.strictEqual(r.dispatch.pi.name, 'piDispatch');
+  // caller is the gbb that invokes the dispatcher through the wrapper i(...)
+  assert.strictEqual(r.caller.name, 'runVM');
+  assert.strictEqual(r.entry.name, 'startVM');
+  assert.strictEqual(r.entry.machineClass, 'Machine');
+});
+
+test('instrument: dual pure-pi candidate yields valid state syntax', () => {
+  const { code, report } = instrument(dualPiCandidate);
+  assert.ok(parses(code));
+  assert.strictEqual(report.table, 'wU');
+  // only the existing hooks are injected (entry, caller, pi entry, pi dispatch)
+  assert.ok(code.includes('recordPV(arguments)'));
+  assert.ok(code.includes('recordGBB(pc,machine,prog,q,r)'));
+  assert.ok(code.includes('recordPiEntry(m,keyReg,prog,table)'));
 });
