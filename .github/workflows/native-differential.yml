@@ -100,27 +100,14 @@ jobs:
           shared-key: differential-rust
           cache-on-failure: false
 
-      # ── Parallel: native build + Chrome capture in the SAME job ──────────
-      # The native replay binary build (cargo test + cargo build --release) is
-      # independent of the Chrome CDP capture pipeline.  We launch the Rust
-      # build as a background process, then run the Chrome capture pipeline
-      # in the foreground.  A final "wait" step ensures both succeed before
-      # the differential verdict runs.  Raw snapshots never leave this job —
-      # no artifacts cross job boundaries.
+      # Native build and Chrome capture share one runner, but no cross-step
+      # background cargo process is used. This keeps failure cleanup deterministic.
 
-      - name: Start native build in background
+      - name: Build and unit-test native replay example
         shell: bash
         run: |
-          # Launch cargo test + build as a background process.  The PID file
-          # lets the wait step join on it later.  cargo test compiles the
-          # example in test mode; cargo build --release reuses dependency
-          # artifacts for the release binary — no double compilation.
-          ( cargo test --example native_replay --locked && \
-            cargo build --release --example native_replay --locked && \
-            echo "native build complete" > /tmp/native-build-status.txt || \
-            echo "native build FAILED" > /tmp/native-build-status.txt ) &
-          echo $! > /tmp/native-build.pid
-          echo "Native build started as PID $(cat /tmp/native-build.pid)"
+          cargo test --example native_replay --locked && \
+            cargo build --release --example native_replay --locked
 
       - name: Launch headed Chromium with CDP under xvfb
         shell: bash
@@ -199,21 +186,9 @@ jobs:
             "$BUYTEA_DIR/orchestrator.decoded.js" \
             --output "$DV_DIR/out/opcode43-snapshot.json"
 
-      - name: Wait for native build and run replay
+      - name: Run native replay against the same decoded script and program
         shell: bash
         run: |
-          # Join on the background native build.  Fail closed if it failed.
-          BUILD_PID="$(cat /tmp/native-build.pid)"
-          echo "Waiting for native build PID $BUILD_PID ..."
-          wait "$BUILD_PID" || true
-          BUILD_STATUS="$(cat /tmp/native-build-status.txt 2>/dev/null || echo 'native build FAILED')"
-          echo "$BUILD_STATUS"
-          if [ "$BUILD_STATUS" != "native build complete" ]; then
-            echo "::error::Native build did not succeed" >&2
-            exit 1
-          fi
-          rm -f /tmp/native-build-status.txt /tmp/native-build.pid
-
           set +e
           cargo run --release --example native_replay --locked -- \
             "$BUYTEA_DIR/orchestrator.decoded.js" \
@@ -249,6 +224,7 @@ jobs:
         if: always()
         shell: bash
         run: |
+          pkill -f '/tmp/cdp-differential-profile' || true
           rm -f native-replay-result.json differential-verdict.json
           rm -f "$BUYTEA_DIR/orchestrator.raw.js" "$BUYTEA_DIR/orchestrator.decoded.js"
           rm -rf "$DV_DIR/out"

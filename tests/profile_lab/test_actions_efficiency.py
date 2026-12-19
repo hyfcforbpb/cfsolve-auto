@@ -120,24 +120,22 @@ class TestNpmCaching:
         assert "package-lock.json" in text
 
 
-# ── Native build parallelization ─────────────────────────────────────────────
+# ── Native build lifecycle ───────────────────────────────────────────────────
 
 
-class TestNativeBuildParallelization:
-    """Native build must run in background while Chrome capture runs."""
+class TestNativeBuildLifecycle:
+    """Native build must not leak a background process across steps."""
 
-    def test_background_build_pattern(self) -> None:
+    def test_no_background_cargo_process(self) -> None:
         text = _read(NATIVE_DIFF_YML)
-        assert "Start native build in background" in text
-        assert "/tmp/native-build.pid" in text
-        assert "/tmp/native-build-status.txt" in text
+        assert "Start native build in background" not in text
+        assert "/tmp/native-build.pid" not in text
+        assert 'wait "$BUILD_PID"' not in text
 
-    def test_wait_for_build_before_replay(self) -> None:
+    def test_build_precedes_replay(self) -> None:
         text = _read(NATIVE_DIFF_YML)
-        assert "Wait for native build and run replay" in text
-        # The wait step must check build status
-        assert "native build complete" in text
-        assert "native build FAILED" in text
+        assert "Build and unit-test native replay example" in text
+        assert "Run native replay against the same decoded script and program" in text
 
     def test_build_and_capture_same_job(self) -> None:
         """Build and capture must be in the SAME job, not separate jobs."""
@@ -150,9 +148,9 @@ class TestNativeBuildParallelization:
         )
         assert job_match is not None
         job_text = job_match.group(1)
-        assert "Start native build in background" in job_text
+        assert "Build and unit-test native replay example" in job_text
         assert "Capture the raw orchestrator" in job_text
-        assert "Wait for native build and run replay" in job_text
+        assert "Run native replay against the same decoded script and program" in job_text
 
     def test_no_artifact_upload_of_raw_data(self) -> None:
         """Raw snapshots must never cross job boundaries via artifacts."""
@@ -174,10 +172,10 @@ class TestBuildReuse:
         assert "cargo test --example native_replay --locked &&" in text
         assert "cargo build --release --example native_replay --locked" in text
 
-    def test_no_separate_build_step(self) -> None:
-        """There must NOT be a separate 'Build and unit-test' step."""
+    def test_single_build_step(self) -> None:
+        """The example has exactly one build step."""
         text = _read(NATIVE_DIFF_YML)
-        assert "Build and unit-test the native replay example" not in text
+        assert text.count("Build and unit-test native replay example") == 1
 
 
 # ── Fail-closed behavior preserved ───────────────────────────────────────────
