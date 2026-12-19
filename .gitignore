@@ -36,3 +36,17 @@ Thumbs.db
 
 # Superpowers scratch workspace (ledger, review packages)
 .superpowers/
+
+# --- Maintenance differential artifacts (raw/decoded/instrumented scripts, captures) ---
+# The maintenance *scripts* under .agents are committed; the raw challenge
+# material and generated captures they produce are secret-bearing and must stay
+# runner-local. Never commit raw orchestrator, decoded/instrumented scripts,
+# snapshot JSON, or capture output.
+.agents/current-buytea/orchestrator*.js
+.agents/differential/**/out/
+.agents/differential/**/*.raw.js
+.agents/differential/**/*.decoded.js
+.agents/differential/**/*.state.js
+.agents/differential/**/*.instrumented.js
+native-replay-result.json
+differential-verdict.json

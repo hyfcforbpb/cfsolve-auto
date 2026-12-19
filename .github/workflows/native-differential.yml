@@ -1,0 +1,172 @@
+name: Native Differential
+
+# Maintenance-only, opt-in differential. Fully self-contained on the runner:
+#   1. capture the RAW orchestrator via real-Chrome CDP Fetch (response stage),
+#   2. decode it with decode_strings.cjs,
+#   3. instrument it with state-instrument.cjs,
+#   4. capture the Chrome opcode43 oracle via cdp_state.py,
+#   5. project the capture into the native_replay Snapshot shape,
+#   6. run examples/native_replay.rs against the same decoded script + program,
+#   7. compare first opcode/pc/key and emit a one-line verdict.
+# Only the maintenance *scripts* are committed. Every raw/decoded/instrumented
+# script, snapshot, and capture is generated runner-local and deleted in the
+# cleanup step. Nothing raw is uploaded or committed.
+
+on:
+  workflow_dispatch:
+    inputs:
+      execute_authorized_differential:
+        description: "Execute the authorized real-Chrome capture and native differential"
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-differential
+  cancel-in-progress: false
+
+env:
+  DV_DIR: .agents/differential/direct-vm
+  BUYTEA_DIR: .agents/current-buytea
+
+jobs:
+  offline-tests:
+    name: Offline Differential Contracts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5
+      - name: Run offline projector and verdict tests
+        run: uv run --extra dev pytest tests/profile_lab/test_opcode43_projector.py tests/profile_lab/test_differential_verdict.py tests/profile_lab/test_cdp_capture_raw.py -v
+
+  chrome-and-native-differential:
+    name: Authorized Chrome + Native Differential
+    runs-on: ubuntu-latest
+    needs: [offline-tests]
+    if: inputs.execute_authorized_differential == true
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5
+
+      - name: Install browser, display, and native build prerequisites
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb cmake clang libclang-dev
+          uv sync --extra dev
+          uv pip install --python ".venv/bin/python" playwright==1.66.0 websocket-client==1.9.0
+          uv run playwright install --with-deps chromium
+          rustup toolchain install
+
+      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6  # v2.7.8
+        with:
+          cache-on-failure: false
+
+      - name: Launch headed Chromium with CDP under xvfb
+        shell: bash
+        run: |
+          CHROME_PATH="$(uv run python - <<'PY'
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as p:
+              print(p.chromium.executable_path)
+          PY
+          )"
+          test -x "$CHROME_PATH"
+          xvfb-run -a -s "-screen 0 1280x1024x24" "$CHROME_PATH" \
+            --remote-debugging-port=9222 \
+            --no-sandbox \
+            --user-data-dir=/tmp/cdp-differential-profile \
+            about:blank &
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:9222/json/version >/dev/null 2>&1; then
+              echo "CDP ready"; exit 0
+            fi
+            sleep 1
+          done
+          echo "CDP endpoint did not come up" >&2
+          exit 1
+
+      - name: Capture the raw orchestrator runner-local
+        shell: bash
+        run: |
+          mkdir -p "$DV_DIR/out" "$BUYTEA_DIR"
+          uv run python "$DV_DIR/cdp_capture_raw.py" \
+            --output "$BUYTEA_DIR/orchestrator.raw.js"
+          test -f "$BUYTEA_DIR/orchestrator.raw.js"
+
+      - name: Decode the raw orchestrator
+        shell: bash
+        run: |
+          node "$BUYTEA_DIR/decode_strings.cjs" \
+            "$BUYTEA_DIR/orchestrator.raw.js" \
+            "$BUYTEA_DIR/orchestrator.decoded.js"
+          test -f "$BUYTEA_DIR/orchestrator.decoded.js"
+
+      - name: Instrument the decoded script for the Chrome oracle
+        shell: bash
+        run: |
+          node "$DV_DIR/state-instrument.cjs" \
+            "$BUYTEA_DIR/orchestrator.decoded.js" \
+            -o "$DV_DIR/out/script.state.js"
+          test -f "$DV_DIR/out/script.state.js"
+
+      - name: Capture the Chrome opcode43 oracle
+        shell: bash
+        run: |
+          uv run python "$DV_DIR/cdp_state.py"
+          test -f "$DV_DIR/out/chrome-state.json"
+
+      - name: Project the raw capture into the native_replay snapshot shape
+        shell: bash
+        run: |
+          uv run python -m tools.profile_lab.opcode43_projector \
+            "$DV_DIR/out/chrome-state.json" \
+            "$BUYTEA_DIR/orchestrator.decoded.js" \
+            --output "$DV_DIR/out/opcode43-snapshot.json"
+
+      - name: Build and unit-test the native replay example
+        shell: bash
+        run: |
+          cargo test --example native_replay --locked
+          cargo build --release --example native_replay --locked
+
+      - name: Run native replay against the same decoded script and program
+        shell: bash
+        run: |
+          set +e
+          cargo run --release --example native_replay --locked -- \
+            "$BUYTEA_DIR/orchestrator.decoded.js" \
+            "$DV_DIR/out/opcode43-snapshot.json" \
+            > native-replay-result.json
+          replay_status=$?
+          set -e
+          echo "native_replay exit=$replay_status"
+          test -f native-replay-result.json
+
+      - name: Compute the differential verdict
+        shell: bash
+        run: |
+          VERDICT="$(uv run python -m tools.profile_lab.differential_verdict \
+            native-replay-result.json \
+            "$DV_DIR/out/opcode43-snapshot.json" \
+            --summary differential-verdict.json)"
+          echo "verdict=$VERDICT"
+          {
+            echo "## Native differential verdict"
+            echo ""
+            echo "\`$VERDICT\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "$VERDICT"
+
+      - name: Remove runner-local raw artifacts
+        if: always()
+        shell: bash
+        run: |
+          rm -f native-replay-result.json differential-verdict.json
+          rm -f "$BUYTEA_DIR/orchestrator.raw.js" "$BUYTEA_DIR/orchestrator.decoded.js"
+          rm -rf "$DV_DIR/out"
+          rm -rf /tmp/cdp-differential-profile

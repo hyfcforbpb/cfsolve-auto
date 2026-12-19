@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""cdp_state.py — capture first-opcode43 decode inputs for native replay.
+
+Reuses the cdp_intercept.py approach (real Edge via CDP, Fetch interception of
+the orchestrator script) but serves the STATE-instrumented decoded script and
+drains window.__vmState: first pV/gbb args, first pi/pR argument snapshots
+(key register, program bytes base64, table length), and the first table-call
+opcode + key register.
+
+Authorized target only: https://challenge.buytea.xyz/resources/js-protected
+All state (program bytes base64, keys) stays local under out/. Never committed.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import sys
+import time
+from pathlib import Path
+
+import websocket  # websocket-client
+
+CDP_HTTP = "127.0.0.1:9222"
+TARGET_URL = "https://challenge.buytea.xyz/resources/js-protected"
+HERE = Path(__file__).parent
+OUT_DIR = HERE / "out"
+INSTRUMENTED = HERE / "out" / "script.state.js"
+
+# Recorder-only snippet matching state-instrument.cjs RECORDER, injected on every
+# new document so window.__vmState exists before the intercepted script defines it.
+RECORDER = (HERE / "out" / "script.state.js").read_text(encoding="utf-8").split("function pV", 1)[0] if False else None
+
+
+def http_json(path: str):
+    import http.client
+
+    conn = http.client.HTTPConnection(CDP_HTTP, timeout=10)
+    try:
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        return json.loads(resp.read().decode("utf-8", "replace"))
+    finally:
+        conn.close()
+
+
+class CDP:
+    def __init__(self, ws_url: str):
+        self.ws = websocket.create_connection(ws_url, timeout=60)
+        self._id = 0
+        self.events = []
+
+    def _next(self):
+        self._id += 1
+        return self._id
+
+    def send(self, method: str, params=None):
+        mid = self._next()
+        self.ws.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
+        return mid
+
+    def call(self, method: str, params=None, timeout=60):
+        mid = self.send(method, params)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            msg = json.loads(self.ws.recv())
+            if msg.get("id") == mid:
+                if "error" in msg:
+                    raise RuntimeError(f"{method}: {msg['error']}")
+                return msg.get("result", {})
+            if "method" in msg:
+                self._handle_event(msg)
+        raise TimeoutError(f"no result for {method}")
+
+    def _handle_event(self, msg):
+        self.events.append(msg)
+        if msg.get("method") == "Fetch.requestPaused":
+            self._on_request_paused(msg["params"])
+
+    def _on_request_paused(self, p):
+        raise NotImplementedError
+
+    def pump(self, seconds: float):
+        deadline = time.time() + seconds
+        self.ws.settimeout(0.5)
+        while time.time() < deadline:
+            try:
+                msg = json.loads(self.ws.recv())
+            except websocket.WebSocketTimeoutException:
+                continue
+            except Exception:
+                break
+            if "method" in msg:
+                self._handle_event(msg)
+        self.ws.settimeout(60)
+
+
+def main():
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    instrumented = INSTRUMENTED.read_text(encoding="utf-8")
+    instrumented_b64 = base64.b64encode(instrumented.encode("utf-8")).decode("ascii")
+
+    # The recorder is the portion of the instrumented file before the first
+    # original script byte. state-instrument.cjs prepends RECORDER to the raw
+    # script; the raw script begins with "window._cf_chl_opt". Split there.
+    marker = "window._cf_chl_opt"
+    idx = instrumented.find(marker)
+    recorder_src = instrumented[:idx] if idx > 0 else ""
+
+    targets = http_json("/json/list")
+    page = next((t for t in targets if t.get("type") == "page"), None)
+    if not page:
+        print("no page target", file=sys.stderr)
+        sys.exit(2)
+
+    intercepted = {"count": 0, "urls": []}
+
+    class Driver(CDP):
+        def _on_request_paused(self, p):
+            url = p.get("request", {}).get("url", "")
+            rid = p.get("requestId")
+            is_orchestrator = "orchestrate/chl_page" in url
+            if is_orchestrator and p.get("resourceType") == "Script":
+                intercepted["count"] += 1
+                intercepted["urls"].append(url)
+                try:
+                    self.send("Fetch.fulfillRequest", {
+                        "requestId": rid,
+                        "responseCode": 200,
+                        "responseHeaders": [
+                            {"name": "Content-Type", "value": "application/javascript; charset=utf-8"},
+                            {"name": "Cache-Control", "value": "no-store"},
+                        ],
+                        "body": instrumented_b64,
+                    })
+                except Exception as e:
+                    print("fulfill error:", e, file=sys.stderr)
+                    self.send("Fetch.continueRequest", {"requestId": rid})
+            else:
+                self.send("Fetch.continueRequest", {"requestId": rid})
+
+    cdp = Driver(page["webSocketDebuggerUrl"])
+    cdp.call("Page.enable")
+    cdp.call("Runtime.enable")
+    if recorder_src:
+        cdp.call("Page.addScriptToEvaluateOnNewDocument", {"source": recorder_src})
+    cdp.call("Fetch.enable", {
+        "patterns": [{"urlPattern": "*orchestrate/chl_page*", "resourceType": "Script"}],
+    })
+    cdp.call("Page.navigate", {"url": TARGET_URL})
+    cdp.pump(25.0)
+
+    drain = cdp.call("Runtime.evaluate", {
+        "expression": "JSON.stringify(window.__vmState || null)",
+        "returnByValue": True,
+    })
+    state_value = drain.get("result", {}).get("value")
+    state = json.loads(state_value) if state_value else None
+
+    out = {
+        "target": TARGET_URL,
+        "intercepted_orchestrator": intercepted["count"],
+        "intercepted_urls": intercepted["urls"],
+        "state": state,
+    }
+    (OUT_DIR / "chrome-state.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
+
+    # Compact console summary (no giant base64 in stdout).
+    if state:
+        summary = {
+            "intercepted": intercepted["count"],
+            "pV": state.get("pV"),
+            "gbb": state.get("gbb"),
+            "piEntry_present": state.get("piEntry") is not None,
+            "piDispatch": state.get("piDispatch"),
+            "pREntry_present": state.get("pREntry") is not None,
+            "pRDispatch": state.get("pRDispatch"),
+        }
+        print(json.dumps(summary, indent=2))
+    else:
+        print(json.dumps({"intercepted": intercepted["count"], "state": None}, indent=2))
+
+
+if __name__ == "__main__":
+    main()

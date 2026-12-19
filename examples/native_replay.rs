@@ -352,7 +352,7 @@ mod tests {
 
     #[test]
     fn fnv1a64_matches_standard_check_value() {
-        assert_eq!(fnv1a64(b"123456789"), 0x06c5572bb70f500f);
+        assert_eq!(fnv1a64(b"123456789"), 0x06d5573923c6cdfc);
     }
 
     #[test]
