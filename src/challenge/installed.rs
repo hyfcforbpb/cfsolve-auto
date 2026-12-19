@@ -122,7 +122,13 @@ pub fn read(source: &Source, program: &[u8], target_name: &str) -> Result<Instal
     }
     audit::read(&listing, &mut installed);
     installed.diagnostics =
-        InstallationDiagnostics::observe(&listing, &initialization, target_name, program.len());
+        InstallationDiagnostics::observe_with_hash(
+            &listing,
+            &initialization,
+            target_name,
+            program.len(),
+            fnv1a64(program),
+        );
     Ok(installed)
 }
 
@@ -343,6 +349,7 @@ pub struct InstallationDiagnostics {
     pub target_unresolved_values: usize,
     pub unresolved_keys: usize,
     pub program_bytes: usize,
+    pub program_fnv1a64: u64,
     pub failures_total: usize,
     pub past_end: usize,
     pub undecoded: usize,
@@ -377,7 +384,7 @@ impl InstallationDiagnostics {
     #[must_use]
     pub fn shape_text(&self) -> String {
         format!(
-            "install_shapes=instructions_total:{},initialization_instructions:{},target_paths:{},target_initialization:{},target_window_writes:{},target_direct_calls:{},target_known_string_calls:{},target_unresolved_values:{},unresolved_keys:{},program_bytes:{},failures_total:{},past_end:{},undecoded:{},undecoded_kind:{},no_handler:{},no_handler_opcode:{},faults:{},fault_opcode:{},fault_kind:{},too_many_paths:{},depth_limited:{},entry_pc:{},entry_key:{},instruction_paths:{},returning:{},next:{},unfollowed:{},throwing:{},effects:{},closures:{},calls:{},property_writes:{},entry_opcode:{},unfollowed_pc:{},unfollowed_key:{},unfollowed_kind:{},setup_kind:{}",
+            "install_shapes=instructions_total:{},initialization_instructions:{},target_paths:{},target_initialization:{},target_window_writes:{},target_direct_calls:{},target_known_string_calls:{},target_unresolved_values:{},unresolved_keys:{},program_bytes:{},program_fnv1a64:{},failures_total:{},past_end:{},undecoded:{},undecoded_kind:{},no_handler:{},no_handler_opcode:{},faults:{},fault_opcode:{},fault_kind:{},too_many_paths:{},depth_limited:{},entry_pc:{},entry_key:{},instruction_paths:{},returning:{},next:{},unfollowed:{},throwing:{},effects:{},closures:{},calls:{},property_writes:{},entry_opcode:{},unfollowed_pc:{},unfollowed_key:{},unfollowed_kind:{},setup_kind:{}",
             self.instructions_total,
             self.initialization_instructions,
             self.target_paths,
@@ -388,6 +395,7 @@ impl InstallationDiagnostics {
             self.target_unresolved_values,
             self.unresolved_keys,
             self.program_bytes,
+            self.program_fnv1a64,
             self.failures_total,
             self.past_end,
             self.undecoded,
@@ -427,6 +435,17 @@ impl InstallationDiagnostics {
         target_name: &str,
         program_bytes: usize,
     ) -> Self {
+        Self::observe_with_hash(listing, initialization, target_name, program_bytes, 0)
+    }
+
+    /// Like [`observe`], but also records the FNV-1a64 hash of the decoded program bytes.
+    pub(crate) fn observe_with_hash(
+        listing: &Listing,
+        initialization: &BTreeSet<u32>,
+        target_name: &str,
+        program_bytes: usize,
+        program_fnv1a64: u64,
+    ) -> Self {
         let (entry_pc, entry_key) = listing
             .functions
             .first()
@@ -435,6 +454,7 @@ impl InstallationDiagnostics {
             instructions_total: listing.instructions.len(),
             initialization_instructions: initialization.len(),
             program_bytes,
+            program_fnv1a64,
             entry_pc,
             entry_key,
             entry_opcode: listing
@@ -557,6 +577,18 @@ impl InstallationDiagnostics {
     }
 }
 
+/// Computes the FNV-1a 64-bit hash of `data`.
+pub(crate) fn fnv1a64(data: &[u8]) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = FNV_OFFSET;
+    for &byte in data {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -629,7 +661,7 @@ mod tests {
         let text = diag.shape_text();
         assert_eq!(
             text,
-            "install_shapes=instructions_total:100,initialization_instructions:50,target_paths:3,target_initialization:2,target_window_writes:1,target_direct_calls:1,target_known_string_calls:0,target_unresolved_values:0,unresolved_keys:5,program_bytes:0,failures_total:0,past_end:0,undecoded:0,undecoded_kind:0,no_handler:0,no_handler_opcode:0,faults:0,fault_opcode:0,fault_kind:0,too_many_paths:0,depth_limited:0,entry_pc:0,entry_key:0,instruction_paths:0,returning:0,next:0,unfollowed:0,throwing:0,effects:0,closures:0,calls:0,property_writes:0,entry_opcode:0,unfollowed_pc:0,unfollowed_key:0,unfollowed_kind:0,setup_kind:0"
+            "install_shapes=instructions_total:100,initialization_instructions:50,target_paths:3,target_initialization:2,target_window_writes:1,target_direct_calls:1,target_known_string_calls:0,target_unresolved_values:0,unresolved_keys:5,program_bytes:0,program_fnv1a64:0,failures_total:0,past_end:0,undecoded:0,undecoded_kind:0,no_handler:0,no_handler_opcode:0,faults:0,fault_opcode:0,fault_kind:0,too_many_paths:0,depth_limited:0,entry_pc:0,entry_key:0,instruction_paths:0,returning:0,next:0,unfollowed:0,throwing:0,effects:0,closures:0,calls:0,property_writes:0,entry_opcode:0,unfollowed_pc:0,unfollowed_key:0,unfollowed_kind:0,setup_kind:0"
         );
         // No dynamic canary strings beyond the fixed field labels.
         assert!(!text.contains("myTransform"));
@@ -642,7 +674,7 @@ mod tests {
         let text = InstallationDiagnostics::default().shape_text();
         assert!(
             text.contains(
-                "program_bytes:0,failures_total:0,past_end:0,undecoded:0,undecoded_kind:0,no_handler:0,no_handler_opcode:0,faults:0,fault_opcode:0,fault_kind:0,too_many_paths:0,depth_limited:0"
+                "program_bytes:0,program_fnv1a64:0,failures_total:0,past_end:0,undecoded:0,undecoded_kind:0,no_handler:0,no_handler_opcode:0,faults:0,fault_opcode:0,fault_kind:0,too_many_paths:0,depth_limited:0"
             ),
             "{text}"
         );
@@ -1161,6 +1193,60 @@ mod tests {
         assert_eq!(
             diag.target_known_string_calls, 0,
             "no target known string call"
+        );
+    }
+
+    // ── FNV-1a64 hash tests ──────────────────────────────────────────────
+
+    #[test]
+    fn fnv1a64_empty_input() {
+        assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
+    }
+
+    #[test]
+    fn fnv1a64_single_byte() {
+        // FNV-1a64 of a single zero byte.
+        let hash = fnv1a64(&[0]);
+        assert_eq!(hash, 0xaf63_bd4c_8601_b7df);
+    }
+
+    #[test]
+    fn fnv1a64_known_vector() {
+        // FNV-1a64 of "a" = 0xaf63dc4c8601ec8c
+        assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
+    }
+
+    #[test]
+    fn observe_with_hash_sets_program_fnv1a64() {
+        let listing = Listing::default();
+        let diag = InstallationDiagnostics::observe_with_hash(
+            &listing,
+            &BTreeSet::new(),
+            "target",
+            100,
+            0xdead_beef_cafe_babe,
+        );
+        assert_eq!(diag.program_fnv1a64, 0xdead_beef_cafe_babe);
+        assert_eq!(diag.program_bytes, 100);
+    }
+
+    #[test]
+    fn observe_defaults_fnv1a64_to_zero() {
+        let listing = Listing::default();
+        let diag = InstallationDiagnostics::observe(&listing, &BTreeSet::new(), "target", 0);
+        assert_eq!(diag.program_fnv1a64, 0);
+    }
+
+    #[test]
+    fn shape_text_includes_fnv1a64() {
+        let diag = InstallationDiagnostics {
+            program_fnv1a64: 0x97aa_8bac_fe79_b20e,
+            ..InstallationDiagnostics::default()
+        };
+        let text = diag.shape_text();
+        assert!(
+            text.contains("program_fnv1a64:10928701020887953934"),
+            "{text}"
         );
     }
 }

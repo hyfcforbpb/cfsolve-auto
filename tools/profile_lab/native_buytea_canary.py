@@ -40,6 +40,7 @@ SHAPE_FIELDS = (
     "target_unresolved_values",
     "unresolved_keys",
     "program_bytes",
+    "program_fnv1a64",
     "failures_total",
     "past_end",
     "undecoded",

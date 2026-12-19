@@ -31,6 +31,7 @@ EXPECTED_SHAPE_FIELDS = (
     "target_unresolved_values",
     "unresolved_keys",
     "program_bytes",
+    "program_fnv1a64",
     "failures_total",
     "past_end",
     "undecoded",
@@ -219,6 +220,22 @@ class TestInstallShapesParser:
         canary = _import_canary()
         assert canary.parse_install_shapes("") is None
         assert canary.parse_install_shapes(None) is None
+
+    def test_fnv1a64_field_parsed(self) -> None:
+        """program_fnv1a64 is parsed as a large integer."""
+        canary = _import_canary()
+        text = _shapes_text(program_fnv1a64=10928701020887953934)
+        result = canary.parse_install_shapes(f"install_shapes={text}")
+        assert result is not None
+        assert result["program_fnv1a64"] == 10928701020887953934
+
+    def test_fnv1a64_zero_default(self) -> None:
+        """Default _shapes_text includes program_fnv1a64:0."""
+        canary = _import_canary()
+        text = _shapes_text()
+        result = canary.parse_install_shapes(f"install_shapes={text}")
+        assert result is not None
+        assert result["program_fnv1a64"] == 0
 
 
 # ── Sanitization ────────────────────────────────────────────────────────────
@@ -513,6 +530,19 @@ class TestInstallShapesInFailure:
         )
         serialized = json.dumps(result)
         assert "secret_name" not in serialized
+
+    def test_fnv1a64_in_failure_output(self) -> None:
+        """program_fnv1a64 appears in failure install_shapes."""
+        canary = _import_canary()
+        shapes = _shapes_text(program_fnv1a64=10928701020887953934)
+        native = _fake_native(
+            from_json_exc=RuntimeError(f"key not found install_shapes={shapes}"),
+        )
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=10,
+        )
+        assert result["status"] == "FAILED"
+        assert result["install_shapes"]["program_fnv1a64"] == 10928701020887953934
 
 
 # ── CLI --execute with dependency injection ──────────────────────────────────
