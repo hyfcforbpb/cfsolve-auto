@@ -900,7 +900,7 @@ mod tests {
         );
         assert_eq!(machine.calls, vec![(1, 218), (1, 218)]);
         assert_eq!(outcome.matched, 0);
-        let fallback = outcome.fallback.expect("normal VM fallback");
+        let fallback = outcome.fallback.as_ref().expect("normal VM fallback");
         assert_eq!(fallback.reason, "prefix_opcode");
         assert_eq!(fallback.step_seq, 0);
         assert_eq!(fallback.instructions.len(), 1);
@@ -976,7 +976,7 @@ mod tests {
         assert_eq!(machine.calls, vec![(1, 218), (6, 210), (6, 210)]);
         assert_eq!(outcome.matched, 1);
         assert_eq!(outcome.instructions.len(), 1);
-        let fallback = outcome.fallback.unwrap();
+        let fallback = outcome.fallback.as_ref().unwrap();
         assert_eq!(fallback.step_seq, 1);
         assert_eq!(fallback.instructions[0].opcode, 55);
         assert_eq!(outcome.compatible_instructions().len(), 1);
@@ -997,7 +997,7 @@ mod tests {
         );
         assert_eq!(machine.calls, vec![(1, 218), (1, 218)]);
         assert_eq!(outcome.matched, 0);
-        let fallback = outcome.fallback.unwrap();
+        let fallback = outcome.fallback.as_ref().unwrap();
         assert_eq!(fallback.reason, "prefix_instruction");
         assert_eq!(fallback.instructions.len(), 1);
         assert_eq!(outcome.status(), "fallback");
@@ -1015,7 +1015,7 @@ mod tests {
             1,
         );
         assert_eq!(outcome.status(), "fallback_failure");
-        assert!(outcome.fallback.unwrap().failure.is_some());
+        assert!(outcome.fallback.as_ref().unwrap().failure.is_some());
         assert!(outcome.compatible_instructions().is_empty());
     }
 
