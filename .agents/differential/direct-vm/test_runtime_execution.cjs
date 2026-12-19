@@ -97,3 +97,95 @@ test('rejects ambiguous function tables dispatched by the VM caller', () => {
   const { trace } = execute(source);
   expectRejected(trace, 'two valid handler tables must fail bounded rather than pick first');
 });
+
+test('accepts a dynamic handler table that grows from length 1 to 256', () => {
+  // The FIRST dispatch observes the table at length 1; the table then grows to
+  // 256 handlers before the second dispatch. The lone-candidate guard must use
+  // the MAXIMUM observed table length, not the first call's length, so a growing
+  // table is accepted. (Under a firstCall.length<=1 guard this would reject.)
+  const source = [
+    'var handlers = new Array();',
+    'var program = new Uint8Array([17, 34, 51, 68]);',
+    'var executionLog = [];',
+    'function Machine(key) { this.key = key; }',
+    'handlers.push(function (machine) { executionLog.push("h:" + machine.key); });',
+    'function runVM(pc, machine, bytes, qab, extra) {',
+    '  if (bytes.length === 0) return "empty";',
+    '  (pc, handlers[0])(machine);',
+    '  for (var i = 1; i < 256; i++) handlers.push(function (m) {});',
+    '  (pc, handlers[0])(machine);',
+    '  return qab;',
+    '}',
+    'function startVM(input, options) {',
+    '  var machine = new Machine(input.key);',
+    '  return runVM(1, machine, program, 73, options);',
+    '}',
+    'window.executionResult = startVM({ key: "real-vm" }, {});',
+  ].join('\n');
+  const { trace } = execute(source);
+  const calls = trace.events.filter((e) => e.t === 'call' && e.table === 'handlers');
+  assert.equal(calls.length, 2, 'two dispatches on the growing table');
+  assert.equal(calls[0].tableBytes.length, 1, 'first dispatch observes length 1');
+  assert.equal(calls[1].tableBytes.length, 256, 'second dispatch observes length 256');
+  const result = identifyDispatch(trace);
+  assert.equal(result.table, 'handlers');
+  assert.equal(result.caller, 'runVM');
+  assert.equal(result.gbb[0].qab, 73);
+  assert.equal(result.piEntry.tableBytes.base64, 'ESIzRA==');
+  assert.equal(result.piEntry.tableLen, 4);
+});
+
+test('binds caller, qab, and program bytes to the caller event nearest the selected dispatch', () => {
+  // Two runVM invocations, each recording a caller event with a DIFFERENT qab and
+  // DIFFERENT program bytes. The selected dispatch is preceded by the SECOND
+  // caller event, so it must bind to qab=22 and the second program byte table —
+  // not the first caller event (qab=11). Hand-authored trace (no tableBytes on
+  // the handler call, so the lone-candidate length guard does not reject).
+  const progA = { type: '[object Uint8Array]', length: 4, byteLength: 4, base64: 'ESIzRA==' };
+  const progB = { type: '[object Uint8Array]', length: 8, byteLength: 8, base64: 'cyEeFbziDVo=' };
+  const trace = {
+    events: [
+      { t: 'entry', name: 'startVM', site: 1000, args: ['object', 'object'] },
+      // First runVM invocation: qab=11, program=progA.
+      { t: 'caller', name: 'runVM', site: 500, args: [1, 'object', progA, 11, 'object'] },
+      // Second runVM invocation: qab=22, program=progB.
+      { t: 'caller', name: 'runVM', site: 500, args: [1, 'object', progB, 22, 'object'] },
+      // The selected dispatch (nearest preceding caller is the SECOND one).
+      { t: 'call', table: 'handlers', opcode: 0, argc: 1, site: 600, caller: 'runVM', elementKind: 'functions' },
+    ],
+  };
+  const result = identifyDispatch(trace, { handlers: 'functions' });
+  assert.equal(result.table, 'handlers');
+  assert.equal(result.caller, 'runVM');
+  assert.equal(result.gbb[0].qab, 22, 'qab binds to the nearest preceding caller, not the first');
+  assert.equal(result.piEntry.tableBytes.base64, 'cyEeFbziDVo=', 'program bytes bind to the same caller invocation');
+  assert.equal(result.piEntry.tableLen, 8);
+});
+
+test('binds the descriptor to the VM-caller dispatch when firstCall is from an unrelated caller', () => {
+  // The same table is dispatched first by an unrelated caller (not a VM caller),
+  // then by runVM (a VM caller). inVmCaller is `some`, so the table qualifies;
+  // the descriptor (opcode/site/caller) and qab/program must bind to the VM-
+  // caller dispatch, not the unrelated firstCall. A decoy table dispatched only
+  // outside the VM caller provides function-table contrast.
+  const prog = { type: '[object Uint8Array]', length: 4, byteLength: 4, base64: 'ESIzRA==' };
+  const trace = {
+    events: [
+      { t: 'entry', name: 'startVM', site: 1000, args: ['object', 'object'] },
+      // decoy dispatched only by an unrelated caller (no length guard).
+      { t: 'call', table: 'decoy', opcode: 0, argc: 1, site: 200, caller: 'unrelated', elementKind: 'functions' },
+      // handlers dispatched FIRST by an unrelated caller...
+      { t: 'call', table: 'handlers', opcode: 5, argc: 1, site: 300, caller: 'unrelated', elementKind: 'functions' },
+      // ...then by runVM (a VM caller) — this is the dispatch we must bind to.
+      { t: 'caller', name: 'runVM', site: 500, args: [1, 'object', prog, 73, 'object'] },
+      { t: 'call', table: 'handlers', opcode: 0, argc: 1, site: 600, caller: 'runVM', elementKind: 'functions' },
+    ],
+  };
+  const result = identifyDispatch(trace, { handlers: 'functions', decoy: 'functions' });
+  assert.equal(result.table, 'handlers');
+  assert.equal(result.caller, 'runVM', 'caller binds to the VM-caller dispatch, not the unrelated firstCall');
+  assert.equal(result.site, 600, 'site binds to the VM-caller dispatch');
+  assert.equal(result.opcode, 0, 'opcode binds to the VM-caller dispatch');
+  assert.equal(result.gbb[0].qab, 73);
+  assert.equal(result.piEntry.tableBytes.base64, 'ESIzRA==');
+});

@@ -58,6 +58,18 @@ function identifyDispatch(trace, tableElements = {}) {
     // and by an unrelated caller still counts as a candidate, so two such
     // candidates surface as AMBIGUOUS rather than silently picking the first.
     const inVmCaller = tCalls.some((c) => c.caller && callers.has(c.caller));
+    // The MAXIMUM observed table length across ALL dispatch calls on this table.
+    // A dynamic handler table may be observed at length 1 early and grow (e.g.
+    // 1 -> 256) as handlers are registered; using the max accepts such growing
+    // tables instead of rejecting them on a single small early observation.
+    // null when no call captured a numeric table length.
+    let maxTableLen = null;
+    for (const c of tCalls) {
+      const tb = c.tableBytes;
+      if (tb && typeof tb.length === 'number') {
+        if (maxTableLen === null || tb.length > maxTableLen) maxTableLen = tb.length;
+      }
+    }
     scored.push({
       table,
       oneArg,
@@ -65,6 +77,8 @@ function identifyDispatch(trace, tableElements = {}) {
       inVmCaller,
       callCount: tCalls.length,
       firstCall: tCalls[0],
+      allCalls: tCalls,
+      maxTableLen,
     });
   }
 
@@ -73,72 +87,103 @@ function identifyDispatch(trace, tableElements = {}) {
   // A LONE candidate is accepted only when it is a CREDIBLE VM handler table.
   // Function elements + a single machine argument + a VM caller are insufficient
   // on their own when the dispatched table is POSITIVELY known to hold at most
-  // one element: a one-element function array dispatched once is indistinguishable
-  // from an ordinary callback-through-array, so it does not establish that the
-  // caller is really a VM caller. When the table length is unknown (e.g. a
-  // hand-authored trace with no captured tableBytes) we do not reject on this
-  // basis. Ambiguity (2+ candidates) is handled separately below and is raised
-  // regardless of individual table sizes.
-  function handlerTableLen(s) {
-    const tb = s.firstCall && s.firstCall.tableBytes;
-    return tb && typeof tb.length === 'number' ? tb.length : null;
-  }
-  const loneTooSmall = real.length === 1 && (handlerTableLen(real[0]) !== null && handlerTableLen(real[0]) <= 1);
+  // one element AT ITS LARGEST observation: a one-element function array is
+  // indistinguishable from an ordinary callback-through-array, so it does not
+  // establish that the caller is really a VM caller. We use the MAXIMUM observed
+  // table length across all calls so a dynamic table that grows (1 -> 256) is
+  // accepted. When the table length is unknown (e.g. a hand-authored trace with
+  // no captured tableBytes) we do not reject on this basis. Ambiguity (2+
+  // candidates) is handled separately below and is raised regardless of table
+  // sizes.
+  const loneTooSmall = real.length === 1 && real[0].maxTableLen !== null && real[0].maxTableLen <= 1;
   if (real.length === 1 && !loneTooSmall) {
     const r = real[0];
-    // piEntry.tableBytes must be the VM PROGRAM table from caller/pi arguments,
-    // NOT the handler-function table bytes. The handler table is used ONLY for
-    // elementKind (detecting function elements). The program bytes are the LAST
-    // appropriate byte array found in the caller/entry argument snapshots. We
-    // PREFER a Uint8Array (the actual program byte table) over a base64 string,
-    // and we prefer caller args over entry args (the program table is passed to
-    // the caller, not the entry). A base64 string is only a fallback when no
-    // Uint8Array is present.
-    function selectProgramBytes() {
-      const typedCandidates = [];
-      const stringCandidates = [];
-      for (const ev of [...callerEvents, ...entryEvents]) {
-        if (!ev.args) continue;
-        for (const a of ev.args) {
-          if (!a || typeof a !== 'object' || !a.base64 || typeof a.length !== 'number' || a.length === 0) continue;
-          if (a.type === '[object Uint8Array]' || a.type === 'Uint8Array') {
-            typedCandidates.push(a);
-          } else if (a.type === 'Array') {
-            typedCandidates.push(a);
-          } else if (a.type === 'string') {
-            stringCandidates.push(a);
-          }
+
+    // Select THE dispatch call to bind to: the first call on this table that
+    // actually occurred inside a VM caller (its `caller` is in the caller set).
+    // inVmCaller is `some`, so firstCall may have come from an unrelated caller;
+    // we bind to the VM-caller dispatch instead. Fall back to firstCall.
+    const dispatchCall = r.allCalls.find((c) => c.caller && callers.has(c.caller)) || r.firstCall;
+
+    // Find the caller event that CORRESPONDS to this dispatch call: the nearest
+    // same-name `caller` event that precedes the dispatch call in execution
+    // order (events are pushed in execution order, so a caller body-start hook
+    // immediately precedes the dispatch it performs). This binds caller/qab/
+    // program-bytes to the actual invocation, not merely the first caller event.
+    const dispatchIdx = trace.events.indexOf(dispatchCall);
+    let boundCaller = null;
+    for (let i = dispatchIdx - 1; i >= 0; i--) {
+      const ev = trace.events[i];
+      if (ev.t === 'caller' && ev.name === dispatchCall.caller) {
+        boundCaller = ev;
+        break;
+      }
+    }
+    // Fallback: if no preceding same-name caller event exists (e.g. a hand-
+    // authored trace), use the first caller event with that name, else the first
+    // caller event overall.
+    if (!boundCaller) {
+      boundCaller = callerEvents.find((e) => e.name === dispatchCall.caller) || callerEvents[0] || null;
+    }
+
+    // piEntry.tableBytes must be the VM PROGRAM table from the BOUND caller
+    // invocation's arguments, NOT the handler-function table bytes. The handler
+    // table is used ONLY for elementKind (detecting function elements). We PREFER
+    // a Uint8Array (the actual program byte table) over a base64 string, and we
+    // require the program bytes to be DISTINCT from the handler table bytes and
+    // to have a real (non-zero) length. If the bound caller has no usable program
+    // bytes, fall back to the entry events (the program may be passed to pi).
+    const handlerB64 = dispatchCall.tableBytes && dispatchCall.tableBytes.base64;
+    function pickProgramFromArgs(args) {
+      if (!args) return null;
+      const typed = [];
+      const strings = [];
+      for (const a of args) {
+        if (!a || typeof a !== 'object' || !a.base64 || typeof a.length !== 'number' || a.length === 0) continue;
+        // Must be distinct from the handler-function table bytes.
+        if (handlerB64 && a.base64 === handlerB64) continue;
+        if (a.type === '[object Uint8Array]' || a.type === 'Uint8Array' || a.type === 'Array') {
+          typed.push(a);
+        } else if (a.type === 'string') {
+          strings.push(a);
         }
       }
-      // Prefer a Uint8Array/Array (the actual program byte table) over a string.
-      if (typedCandidates.length) return typedCandidates[typedCandidates.length - 1];
-      if (stringCandidates.length) return stringCandidates[stringCandidates.length - 1];
+      if (typed.length) return typed[typed.length - 1];
+      if (strings.length) return strings[strings.length - 1];
       return null;
     }
-    const tableBytes = selectProgramBytes();
+    let tableBytes = boundCaller ? pickProgramFromArgs(boundCaller.args) : null;
+    if (!tableBytes) {
+      // Fallback: search entry events for the program byte table.
+      for (const ev of entryEvents) {
+        tableBytes = pickProgramFromArgs(ev.args);
+        if (tableBytes) break;
+      }
+    }
     const tableLen = tableBytes && typeof tableBytes.length === 'number' ? tableBytes.length : null;
-    // The entry qab is the 4th argument (index 3) of the first caller event's
-    // args, when present (gbb(hbb,oab,pab,qab,rab) -> qab is args[3]).
+
+    // The qab is the 4th argument (index 3) of the BOUND caller event's args,
+    // when present (gbb(hbb,oab,pab,qab,rab) -> qab is args[3]).
     let qab = null;
-    if (callerEvents.length && callerEvents[0].args && callerEvents[0].args.length > 3) {
-      qab = callerEvents[0].args[3];
+    if (boundCaller && boundCaller.args && boundCaller.args.length > 3) {
+      qab = boundCaller.args[3];
     }
     return {
       // dispatch descriptor
       table: r.table,
-      opcode: r.firstCall.opcode,
-      argc: r.firstCall.argc,
-      site: r.firstCall.site,
-      caller: [...callers][0] || null,
+      opcode: dispatchCall.opcode,
+      argc: dispatchCall.argc,
+      site: dispatchCall.site,
+      caller: dispatchCall.caller || (boundCaller && boundCaller.name) || null,
       // static-mode-compatible state shape
       piEntry: {
         tableBytes,
         tableLen,
       },
       piDispatch: {
-        opcode: r.firstCall.opcode,
+        opcode: dispatchCall.opcode,
       },
-      gbb: callerEvents.length ? [{ qab }] : [],
+      gbb: boundCaller ? [{ qab }] : [],
       pV: entryEvents.length ? { args: entryEvents[0].args || [] } : null,
     };
   }
