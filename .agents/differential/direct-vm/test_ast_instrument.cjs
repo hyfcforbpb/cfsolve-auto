@@ -59,6 +59,10 @@ const ambiguousCaller = read(path.join(FIXTURES, 'ambiguous-caller.js'));
 const shadowedCaller = read(path.join(FIXTURES, 'shadowed-caller.js'));
 const propertyOnlyProbe = read(path.join(FIXTURES, 'property-only-probe.js'));
 const localShadowProbe = read(path.join(FIXTURES, 'local-shadow-probe.js'));
+// Synthetic pi-only variant with a DYNAMICALLY-CONSTRUCTED handler table
+// (zI=[wF], 1-element initial array), an anonymous pi dispatcher, and a
+// builtin-table decoy (bv) that must not be misselected. Committed (synthetic).
+const dynamicPiOnly = read(path.join(FIXTURES, 'dynamic-pi-only.js'));
 
 // Helper: run a raw-dependent test only when its fixture is present.
 function requireFixture(t, ...fixtures) {
@@ -442,4 +446,43 @@ test('locally shadowed caller resolves to inner declaration, not outer', () => {
       return true;
     },
   );
+});
+
+// ---------------------------------------------------------------------------
+// 15. Pi-only variant: dynamic handler table, no pR form, anonymous dispatcher
+// ---------------------------------------------------------------------------
+
+test('discovery: pi-only variant (dynamic zI table, no pR, anonymous pi)', () => {
+  const r = discover(dynamicPiOnly);
+  // handler table is the dynamically-constructed zI (1-element initial array),
+  // discovered by FORM (pi-only), NOT by size — and NOT the builtin decoy `bv`.
+  assert.strictEqual(r.dispatch.table.name, 'zI');
+  assert.strictEqual(r.dispatch.table.kind, 'dynamic');
+  // pR is absent (pi-only)
+  assert.strictEqual(r.dispatch.pR, null);
+  // pi dispatcher is an anonymous FunctionExpression (name is null)
+  assert.strictEqual(r.dispatch.pi.name, null);
+  // caller is the lexical parent of the anonymous pi
+  assert.strictEqual(r.caller.name, 'runVM');
+  assert.strictEqual(r.caller.inlinePR, false);
+  // entry discovered through the wrapper closure
+  assert.strictEqual(r.entry.name, 'startVM');
+  assert.strictEqual(r.entry.machineClass, 'Machine');
+});
+
+test('instrument: pi-only variant yields valid state syntax with no pR hooks', () => {
+  const { code, report } = instrument(dynamicPiOnly);
+  assert.ok(parses(code));
+  assert.strictEqual(report.table, 'zI');
+  assert.strictEqual(report.pR, null);
+  assert.strictEqual(report.inlinePR, false);
+  // only the existing hooks are injected: entry, caller, pi entry, pi dispatch
+  assert.ok(code.includes('recordPV(arguments)'));
+  assert.ok(code.includes('recordGBB(pc,machine,prog,q,r)'));
+  assert.ok(code.includes('recordPiEntry(m,k,p)'));
+  // NO pR hook CALL SITES are injected into the VM code (pi-only). The shared
+  // recorder still DEFINES recordPrEntry/recordPrDispatch (S.recordPrEntry =
+  // function ...), but no `window.__vmState.recordPrEntry(...)` call is injected.
+  assert.ok(!code.includes('window.__vmState.recordPrEntry('), 'no recordPrEntry call site for pi-only');
+  assert.ok(!code.includes('window.__vmState.recordPrDispatch('), 'no recordPrDispatch call site for pi-only');
 });

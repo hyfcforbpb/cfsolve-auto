@@ -62,15 +62,19 @@ function instrument(source) {
 
   // --- caller (gbb): recordGBB(<params>) ---
   const callerParams = paramNames(caller.node);
-  const pRParams = paramNames(dispatch.pR.node);
-  const pRKeyReg = pRParams[1]; // f6 in the fixed artifact (K_: Y7 in the live one)
+  // pR is OPTIONAL (pi-only variants have no pR dispatcher). When pR is absent we
+  // inject only the caller + pi hooks and skip all pR hooks.
+  const hasPR = !!dispatch.pR;
+  const pRParams = hasPR ? paramNames(dispatch.pR.node) : [];
+  const pRKeyReg = hasPR ? pRParams[1] : null; // f6 in the fixed artifact (K_: Y7 in the live one)
 
   // INLINE-pR: when the caller and the pR dispatcher are the SAME function (a
   // unified state machine), we must not emit two body-start injections at the
   // same offset. Instead emit one combined hook that records both the caller
   // args (recordGBB) and the pR entry (recordPrEntry). When they are separate
-  // functions (the fixed artifact), emit the two hooks independently.
-  const inlinePR = caller.node === dispatch.pR.node;
+  // functions (the fixed artifact), emit the two hooks independently. (inlinePR
+  // is always false for pi-only variants, which have no pR dispatcher.)
+  const inlinePR = hasPR && caller.node === dispatch.pR.node;
 
   if (inlinePR) {
     push(
@@ -83,11 +87,13 @@ function instrument(source) {
       bodyOpenOffset(caller.node),
       `try{window.__vmState.recordGBB(${callerParams.join(',')});}catch(e){}`,
     );
-    // --- dispatch pR: recordPrEntry(<params>) at body start ---
-    push(
-      bodyOpenOffset(dispatch.pR.node),
-      `try{window.__vmState.recordPrEntry(${pRParams.join(',')});}catch(e){}`,
-    );
+    if (hasPR) {
+      // --- dispatch pR: recordPrEntry(<params>) at body start ---
+      push(
+        bodyOpenOffset(dispatch.pR.node),
+        `try{window.__vmState.recordPrEntry(${pRParams.join(',')});}catch(e){}`,
+      );
+    }
   }
 
   // --- dispatch pi: recordPiEntry(<params>) at body start ---
@@ -117,17 +123,19 @@ function instrument(source) {
     text: `(window.__vmState.recordPiDispatch(${piIndexText},${piMachineText}),${piIndexText})`,
   });
 
-  // --- dispatch pR call: wrap the register index ---
-  const pRIndex = dispatch.pRIndexNode;
-  const pRIndexText = source.slice(pRIndex.start, pRIndex.end);
-  const pRMachineText = dispatch.pRMachineArg
-    ? source.slice(dispatch.pRMachineArg.start, dispatch.pRMachineArg.end)
-    : pRKeyReg;
-  edits.push({
-    start: pRIndex.start,
-    end: pRIndex.end,
-    text: `(window.__vmState.recordPrDispatch(${pRIndexText},${pRMachineText}),${pRIndexText})`,
-  });
+  // --- dispatch pR call: wrap the register index (only when pR exists) ---
+  if (hasPR) {
+    const pRIndex = dispatch.pRIndexNode;
+    const pRIndexText = source.slice(pRIndex.start, pRIndex.end);
+    const pRMachineText = dispatch.pRMachineArg
+      ? source.slice(dispatch.pRMachineArg.start, dispatch.pRMachineArg.end)
+      : pRKeyReg;
+    edits.push({
+      start: pRIndex.start,
+      end: pRIndex.end,
+      text: `(window.__vmState.recordPrDispatch(${pRIndexText},${pRMachineText}),${pRIndexText})`,
+    });
+  }
 
   // Apply all edits against the ORIGINAL AST offsets in a single coordinated
   // pass. Normalize every edit to a {start, end, text} range (a body-start
@@ -148,7 +156,7 @@ function instrument(source) {
 
   const report = {
     table: dispatch.table.name,
-    pR: dispatch.pR.name,
+    pR: hasPR ? dispatch.pR.name : null,
     pi: dispatch.pi.name,
     caller: caller.name,
     inlinePR,

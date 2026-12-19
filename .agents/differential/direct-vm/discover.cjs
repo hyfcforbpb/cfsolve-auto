@@ -241,40 +241,52 @@ function discoverDispatch(ast) {
   const allArrayNames = findAllArrayTableNames(ast);
   const calls = findDispatchCalls(ast);
 
-  // Step 1: identify the handler table. The most reliable marker is the pR-form
-  // dispatch: a detached-sequence call with a LITERAL-0 prefix and a VARIABLE
-  // index, `(0, TABLE[reg])(m)`. This uniquely identifies the VM handler table
-  // and excludes the builtin/global table (BV) and the string-constant table
-  // (whose indices are Literal/BinaryExpression constants). When NO pR-form
-  // exists (some variants dispatch only via the pi-form), fall back to a
-  // variable-index detached call on any array-assigned table.
+  // Step 1: identify the handler table. The discriminator is the dispatch FORM,
+  // not the table size or call count:
+  //   - pR-form: literal-0 prefix + variable index, `(0, TABLE[reg])(m)`.
+  //   - pi-form: non-literal prefix (Identifier/MemberExpression) + variable
+  //     index, `(loc, TABLE[reg])(m)`.
+  // The VM handler table dispatches through BOTH forms in the common case, and
+  // through ONLY the pi-form in the pi-only case. The builtin/global table (BV)
+  // and other dispatch families (e.g. Rh) use constant prefixes or only one
+  // form, so they are excluded. We PREFER a table that has BOTH forms; if none
+  // has both, we accept a table that has ONLY the pi-form (pi-only variant).
   const isVariableIdx = (c) => isVariableIndex(c.indexNode);
   const isPRForm = (c) =>
     c.prefixNodes.length === 1 && isNumericLiteral(c.prefixNodes[0], 0) && isVariableIdx(c);
+  const isPiForm = (c) =>
+    c.prefixNodes.length === 1 &&
+    (c.prefixNodes[0].type === 'Identifier' || c.prefixNodes[0].type === 'MemberExpression') &&
+    isVariableIdx(c);
 
-  let handlerMarkers = calls.filter((c) => allArrayNames.has(c.tableName) && isPRForm(c));
-  let usedFallback = false;
-  if (handlerMarkers.length === 0) {
-    // Fallback: no pR-form dispatch — identify by variable index alone.
-    usedFallback = true;
-    handlerMarkers = calls.filter((c) => allArrayNames.has(c.tableName) && isVariableIdx(c));
-  }
+  const onArray = calls.filter((c) => allArrayNames.has(c.tableName));
+  const tablesWithPR = new Set(onArray.filter(isPRForm).map((c) => c.tableName));
+  const tablesWithPi = new Set(onArray.filter(isPiForm).map((c) => c.tableName));
 
-  if (handlerMarkers.length === 0) {
-    throw new UnsupportedAnchor('handler_table_dispatch', {
-      arrayTables: tables.length,
-      detachedCalls: calls.length,
-      variableIndexedOnTable: 0,
-    });
+  // Tables that have BOTH pR and pi forms (the common handler-table shape).
+  const both = [...tablesWithPR].filter((t) => tablesWithPi.has(t));
+  let tableName;
+  if (both.length === 1) {
+    tableName = both[0];
+  } else if (both.length > 1) {
+    throw new UnsupportedAnchor('handler_table', { candidateTables: both.length, form: 'both' });
+  } else {
+    // No table has both forms — fall back to a table with ONLY the pi-form
+    // (pi-only variant). Exclude any table that ALSO has a pR form (a different
+    // dispatch family), keeping only pure-pi tables.
+    const piOnly = [...tablesWithPi].filter((t) => !tablesWithPR.has(t));
+    if (piOnly.length === 1) {
+      tableName = piOnly[0];
+    } else if (piOnly.length > 1) {
+      throw new UnsupportedAnchor('handler_table', { candidateTables: piOnly.length, form: 'pi-only' });
+    } else {
+      throw new UnsupportedAnchor('handler_table_dispatch', {
+        arrayTables: tables.length,
+        detachedCalls: calls.length,
+        variableIndexedOnTable: 0,
+      });
+    }
   }
-
-  const handlerTableNames = [...new Set(handlerMarkers.map((c) => c.tableName))];
-  if (handlerTableNames.length !== 1) {
-    throw new UnsupportedAnchor('handler_table', {
-      candidateTables: handlerTableNames.length,
-    });
-  }
-  const tableName = handlerTableNames[0];
   // The table may be dynamically constructed (not a large static ArrayExpression),
   // so its static element count may be unknown. Fall back to a descriptor that
   // records the name without a static element count.
