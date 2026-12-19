@@ -98,7 +98,6 @@ impl<'a> Dispatch<'a> {
                 statements,
                 at,
                 switch,
-                initializer,
             );
         }
 
@@ -115,7 +114,6 @@ impl<'a> Dispatch<'a> {
         statements: &'a [Statement<'a>],
         at: usize,
         switch: &'a oxc::ast::ast::SwitchStatement<'a>,
-        initializer: Option<&'a ForStatementInit<'a>>,
     ) -> Result<Self> {
         let opcode = &switch.discriminant;
         let Expression::Identifier(opcode_name) = opcode else {
@@ -151,7 +149,7 @@ impl<'a> Dispatch<'a> {
             decoder: Decoder {
                 function,
                 declarations,
-                initializer,
+                initializer: None,
                 decoding,
                 opcode,
             },
