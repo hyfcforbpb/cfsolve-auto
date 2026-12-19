@@ -13,7 +13,7 @@ use super::builtin;
 use super::copies::{self, Copies, Fork};
 use super::explore::Invocation;
 use super::frozen::{self, Frozen};
-use super::trace::{self, Trace};
+use super::trace::Trace;
 use crate::js::ast::{Binding, Script};
 use crate::vm::output::{Constant, Effect, Exit, Path, Position, Term};
 use crate::vm::session::Session;
