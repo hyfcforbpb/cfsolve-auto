@@ -7,7 +7,7 @@ use std::{env, fs, process::ExitCode};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use cfsolve::script::Source;
-use cfsolve::vm::{Cause, Exit, Path, Position};
+use cfsolve::vm::{Cause, Exit, Instruction, Machine, Path, Position};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -52,6 +52,35 @@ struct Entry {
     qab: u8,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Prefix {
+    schema: String,
+    source_sha256: String,
+    #[serde(deserialize_with = "deserialize_fnv1a64")]
+    program_fnv1a64: u64,
+    program_decoded_bytes: usize,
+    entry: Position,
+    steps: Vec<PrefixStep>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrefixStep {
+    seq: usize,
+    pc: u32,
+    dispatch_key: u8,
+    opcode: u8,
+    next_pc: u32,
+    next_key: u8,
+}
+
+impl PrefixStep {
+    fn next(&self) -> Position {
+        Position::new(self.next_pc, self.next_key)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Stage {
     Usage,
@@ -64,6 +93,8 @@ enum Stage {
     SourceParse,
     Machine,
     EntryKey,
+    ReadPrefix,
+    PrefixIdentity,
     Instruction,
 }
 
@@ -80,12 +111,14 @@ impl Stage {
             Self::SourceParse => "source_parse",
             Self::Machine => "machine",
             Self::EntryKey => "entry_key",
+            Self::ReadPrefix => "read_prefix",
+            Self::PrefixIdentity => "prefix_identity",
             Self::Instruction => "instruction",
         }
     }
 }
 
-#[derive(Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 struct PathSummary {
     index: usize,
     conditions: usize,
@@ -116,7 +149,7 @@ impl PathSummary {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize)]
 struct InstructionSummary {
     index: usize,
     pc: u32,
@@ -127,7 +160,7 @@ struct InstructionSummary {
     paths: Vec<PathSummary>,
 }
 
-#[derive(Serialize)]
+#[derive(Debug)]
 struct ReplaySummary {
     source_sha256: String,
     program_bytes: usize,
@@ -139,6 +172,22 @@ struct ReplaySummary {
     requested_instructions: usize,
     decoded_instructions: usize,
     instructions: Vec<InstructionSummary>,
+    prefix: Option<PrefixOutcome>,
+}
+
+#[derive(Debug)]
+struct PrefixOutcome {
+    matched: usize,
+    instructions: Vec<InstructionSummary>,
+    fallback: Option<FallbackSummary>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct FallbackSummary {
+    reason: &'static str,
+    step_seq: usize,
+    instructions: Vec<InstructionSummary>,
+    failure: Option<FailureSummary>,
 }
 
 #[derive(Serialize)]
@@ -153,7 +202,7 @@ struct FailureSummary {
 fn main() -> ExitCode {
     match replay() {
         Ok(summary) => {
-            println!("{}", serde_json::to_string(&summary).unwrap());
+            println!("{}", serde_json::to_string(&summary.json()).unwrap());
             ExitCode::SUCCESS
         }
         Err((stage, failure)) => {
@@ -165,13 +214,26 @@ fn main() -> ExitCode {
 }
 
 fn replay() -> std::result::Result<ReplaySummary, (Stage, FailureSummary)> {
-    let (script_path, snapshot_path, limit) = arguments().map_err(simple_failure)?;
-    let script = fs::read(&script_path).map_err(|_| simple_failure(Stage::ReadScript))?;
+    let options = arguments().map_err(simple_failure)?;
+    let script = fs::read(&options.script).map_err(|_| simple_failure(Stage::ReadScript))?;
     let snapshot_text =
-        fs::read_to_string(&snapshot_path).map_err(|_| simple_failure(Stage::ReadSnapshot))?;
+        fs::read_to_string(&options.snapshot).map_err(|_| simple_failure(Stage::ReadSnapshot))?;
     let snapshot: Snapshot =
         serde_json::from_str(&snapshot_text).map_err(|_| simple_failure(Stage::ReadSnapshot))?;
     let program = validate_artifacts(&script, &snapshot).map_err(simple_failure)?;
+    let prefix = options
+        .prefix
+        .as_ref()
+        .map(|path| {
+            let text = fs::read_to_string(path).map_err(|_| simple_failure(Stage::ReadPrefix))?;
+            let prefix: Prefix = serde_json::from_str(&text)
+                .map_err(|_| simple_failure(Stage::ReadPrefix))?;
+            if prefix.schema != "specialized-replay-prefix-v1" || !valid_prefix_chain(&prefix) {
+                return Err(simple_failure(Stage::ReadPrefix));
+            }
+            Ok(prefix)
+        })
+        .transpose()?;
     let script_text = String::from_utf8(script).map_err(|_| simple_failure(Stage::SourceParse))?;
     let source = Source::try_new(&script_text).map_err(|_| simple_failure(Stage::SourceParse))?;
     let machine = source.machine().map_err(|_| simple_failure(Stage::Machine))?;
@@ -179,29 +241,35 @@ fn replay() -> std::result::Result<ReplaySummary, (Stage, FailureSummary)> {
     if entry.key != snapshot.gbb_entry.qab {
         return Err(simple_failure(Stage::EntryKey));
     }
-
-    let mut position = entry;
-    let mut instructions = Vec::with_capacity(limit);
-    for index in 0..limit {
-        let instruction = machine
-            .instruction(&program, position.pc, position.key)
-            .map_err(|failure| instruction_failure(failure.pc, failure.key, failure.cause))?;
-        let paths = path_summaries(&instruction.paths);
-        let next = shared_continuation(&instruction.paths);
-        instructions.push(InstructionSummary {
-            index,
-            pc: instruction.pc,
-            key: instruction.key,
-            opcode: instruction.opcode,
-            opcode_matches_chrome: index == 0 && instruction.opcode == snapshot.first_opcode,
-            path_count: paths.len(),
-            paths,
-        });
-        let Some(next) = next else {
-            break;
-        };
-        position = next;
+    if let Some(prefix) = &prefix
+        && !prefix_identity_matches(prefix, &snapshot, entry)
+    {
+        return Err(simple_failure(Stage::PrefixIdentity));
     }
+
+    let mut native = NativeMachine(machine);
+    let prefix_outcome = prefix.as_ref().map(|prefix| {
+        replay_prefix(
+            &mut native,
+            &program,
+            prefix,
+            entry,
+            options.limit,
+        )
+    });
+    let instructions = if prefix.is_some() {
+        vec![]
+    } else {
+        walk_vm(&mut native, &program, entry, options.limit, snapshot.first_opcode)
+            .map_err(|failure| instruction_failure(failure.0, failure.1, failure.2))?
+    };
+    let decoded_instructions = prefix_outcome.as_ref().map_or(instructions.len(), |outcome| {
+        outcome.matched
+            + outcome
+                .fallback
+                .as_ref()
+                .map_or(0, |fallback| fallback.instructions.len())
+    });
 
     Ok(ReplaySummary {
         source_sha256: snapshot.artifact.sha256,
@@ -211,27 +279,250 @@ fn replay() -> std::result::Result<ReplaySummary, (Stage, FailureSummary)> {
         entry_key: entry.key,
         entry_key_matches_snapshot: true,
         expected_first_opcode: snapshot.first_opcode,
-        requested_instructions: limit,
-        decoded_instructions: instructions.len(),
+        requested_instructions: options.limit,
+        decoded_instructions,
         instructions,
+        prefix: prefix_outcome,
     })
 }
 
-fn arguments() -> std::result::Result<(String, String, usize), Stage> {
+struct Options {
+    script: String,
+    snapshot: String,
+    prefix: Option<String>,
+    limit: usize,
+}
+
+fn arguments() -> std::result::Result<Options, Stage> {
     let arguments: Vec<String> = env::args().skip(1).collect();
-    let (script, snapshot, limit) = match arguments.as_slice() {
-        [script, snapshot] => (script, snapshot, None),
-        [script, snapshot, count] => (script, snapshot, Some(count.as_str())),
-        _ => {
-            eprintln!("usage: native_replay <decoded-script.js> <snapshot.json> [N: 1..=16]");
-            return Err(Stage::Usage);
+    if arguments.len() < 2 {
+        return Err(usage());
+    }
+    let script = arguments[0].clone();
+    let snapshot = arguments[1].clone();
+    let mut prefix = None;
+    let mut limit = None;
+    let mut index = 2;
+    while index < arguments.len() {
+        if arguments[index] == "--prefix" {
+            if prefix.is_some() || index + 1 >= arguments.len() {
+                return Err(usage());
+            }
+            prefix = Some(arguments[index + 1].clone());
+            index += 2;
+        } else if limit.is_none() {
+            limit = Some(arguments[index].as_str());
+            index += 1;
+        } else {
+            return Err(usage());
         }
-    };
-    Ok((
-        script.clone(),
-        snapshot.clone(),
-        parse_instruction_limit(limit)?,
-    ))
+    }
+    Ok(Options {
+        script,
+        snapshot,
+        prefix,
+        limit: parse_instruction_limit(limit)?,
+    })
+}
+
+fn usage() -> Stage {
+    eprintln!(
+        "usage: native_replay <decoded-script.js> <snapshot.json> [--prefix <prefix.json>] [N: 1..=16]"
+    );
+    Stage::Usage
+}
+
+struct NativeMachine<'a>(Machine<'a>);
+
+trait InstructionMachine {
+    fn instruction(
+        &mut self,
+        program: &[u8],
+        pc: u32,
+        key: u8,
+    ) -> Result<Instruction, Cause>;
+}
+
+impl InstructionMachine for NativeMachine<'_> {
+    fn instruction(
+        &mut self,
+        program: &[u8],
+        pc: u32,
+        key: u8,
+    ) -> Result<Instruction, Cause> {
+        self.0
+            .instruction(program, pc, key)
+            .map_err(|failure| failure.cause)
+    }
+}
+
+fn walk_vm(
+    machine: &mut impl InstructionMachine,
+    program: &[u8],
+    entry: Position,
+    limit: usize,
+    expected_first_opcode: u8,
+) -> std::result::Result<Vec<InstructionSummary>, (u32, u8, Cause)> {
+    let mut position = entry;
+    let mut instructions = Vec::with_capacity(limit);
+    for index in 0..limit {
+        let instruction = machine
+            .instruction(program, position.pc, position.key)
+            .map_err(|cause| (position.pc, position.key, cause))?;
+        let next = shared_continuation(&instruction.paths);
+        instructions.push(instruction_summary(index, &instruction, expected_first_opcode));
+        let Some(next) = next else {
+            break;
+        };
+        position = next;
+    }
+    Ok(instructions)
+}
+
+fn instruction_summary(
+    index: usize,
+    instruction: &Instruction,
+    expected_first_opcode: u8,
+) -> InstructionSummary {
+    let paths = path_summaries(&instruction.paths);
+    InstructionSummary {
+        index,
+        pc: instruction.pc,
+        key: instruction.key,
+        opcode: instruction.opcode,
+        opcode_matches_chrome: index == 0 && instruction.opcode == expected_first_opcode,
+        path_count: paths.len(),
+        paths,
+    }
+}
+
+fn valid_prefix_chain(prefix: &Prefix) -> bool {
+    !prefix.steps.is_empty()
+        && prefix.steps.len() <= 4096
+        && prefix.steps[0].pc == prefix.entry.pc
+        && prefix.steps[0].dispatch_key == prefix.entry.key
+        && prefix.steps.iter().enumerate().all(|(index, step)| {
+            step.seq == index
+                && (index == 0 || {
+                    let previous = &prefix.steps[index - 1];
+                    previous.next_pc == step.pc && previous.next_key == step.dispatch_key
+                })
+        })
+}
+
+fn prefix_identity_matches(prefix: &Prefix, snapshot: &Snapshot, entry: Position) -> bool {
+    prefix.source_sha256 == snapshot.artifact.sha256
+        && prefix.program_fnv1a64 == snapshot.artifact.program_fnv1a64
+        && prefix.program_decoded_bytes == snapshot.artifact.program_decoded_bytes
+        && prefix.entry == entry
+}
+
+fn replay_prefix(
+    machine: &mut impl InstructionMachine,
+    program: &[u8],
+    prefix: &Prefix,
+    entry: Position,
+    fallback_limit: usize,
+) -> PrefixOutcome {
+    let mut position = entry;
+    let mut instructions = Vec::with_capacity(prefix.steps.len());
+    for step in &prefix.steps {
+        let mismatch = if position.pc != step.pc || position.key != step.dispatch_key {
+            Some("prefix_guard")
+        } else {
+            match machine.instruction(program, position.pc, position.key) {
+                Err(_) => Some("prefix_instruction"),
+                Ok(instruction) if instruction.opcode != step.opcode => Some("prefix_opcode"),
+                Ok(instruction) => {
+                    let next = shared_continuation(&instruction.paths);
+                    if next.is_none() {
+                        Some("prefix_branch")
+                    } else if next != Some(step.next()) {
+                        Some("prefix_continuation")
+                    } else {
+                        instructions.push(instruction_summary(step.seq, &instruction, step.opcode));
+                        position = step.next();
+                        None
+                    }
+                }
+            }
+        };
+        if let Some(reason) = mismatch {
+            let (fallback_instructions, failure) = match walk_vm(
+                machine,
+                program,
+                position,
+                fallback_limit,
+                step.opcode,
+            ) {
+                Ok(instructions) => (instructions, None),
+                Err((pc, key, cause)) => (
+                    vec![],
+                    Some(failure_summary(pc, key, cause)),
+                ),
+            };
+            let fallback = FallbackSummary {
+                reason,
+                step_seq: step.seq,
+                instructions: fallback_instructions,
+                failure,
+            };
+            return PrefixOutcome {
+                matched: instructions.len(),
+                instructions,
+                fallback: Some(fallback),
+            };
+        }
+    }
+    PrefixOutcome {
+        matched: instructions.len(),
+        instructions,
+        fallback: None,
+    }
+}
+
+impl ReplaySummary {
+    fn json(&self) -> ReplayJson<'_> {
+        ReplayJson {
+            source_sha256: &self.source_sha256,
+            program_bytes: self.program_bytes,
+            program_fnv1a64: &self.program_fnv1a64,
+            entry_pc: self.entry_pc,
+            entry_key: self.entry_key,
+            entry_key_matches_snapshot: self.entry_key_matches_snapshot,
+            expected_first_opcode: self.expected_first_opcode,
+            requested_instructions: self.requested_instructions,
+            decoded_instructions: self.decoded_instructions,
+            instructions: &self.instructions,
+            prefix: self.prefix.as_ref().map(|outcome| PrefixReportRef {
+                matched: outcome.matched,
+                instructions: &outcome.instructions,
+                fallback: outcome.fallback.as_ref(),
+            }),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ReplayJson<'a> {
+    source_sha256: &'a str,
+    program_bytes: usize,
+    program_fnv1a64: &'a str,
+    entry_pc: u32,
+    entry_key: u8,
+    entry_key_matches_snapshot: bool,
+    expected_first_opcode: u8,
+    requested_instructions: usize,
+    decoded_instructions: usize,
+    instructions: &'a [InstructionSummary],
+    prefix: Option<PrefixReportRef<'a>>,
+}
+
+#[derive(Serialize)]
+struct PrefixReportRef<'a> {
+    matched: usize,
+    instructions: &'a [InstructionSummary],
+    fallback: Option<&'a FallbackSummary>,
 }
 
 fn parse_instruction_limit(argument: Option<&str>) -> std::result::Result<usize, Stage> {
@@ -327,6 +618,13 @@ fn simple_failure(stage: Stage) -> (Stage, FailureSummary) {
 }
 
 fn instruction_failure(pc: u32, key: u8, cause: Cause) -> (Stage, FailureSummary) {
+    (
+        Stage::Instruction,
+        failure_summary(pc, key, cause),
+    )
+}
+
+fn failure_summary(pc: u32, key: u8, cause: Cause) -> FailureSummary {
     let (cause, opcode) = match cause {
         Cause::PastEnd => ("past_end", None),
         Cause::Undecoded { .. } => ("undecoded", None),
@@ -334,16 +632,13 @@ fn instruction_failure(pc: u32, key: u8, cause: Cause) -> (Stage, FailureSummary
         Cause::Faults { opcode, .. } => ("faults", Some(opcode)),
         Cause::TooManyPaths { opcode, .. } => ("too_many_paths", Some(opcode)),
     };
-    (
-        Stage::Instruction,
-        FailureSummary {
-            stage: Stage::Instruction.label(),
-            pc: Some(pc),
-            key: Some(key),
-            cause: Some(cause),
-            opcode,
-        },
-    )
+    FailureSummary {
+        stage: Stage::Instruction.label(),
+        pc: Some(pc),
+        key: Some(key),
+        cause: Some(cause),
+        opcode,
+    }
 }
 
 #[cfg(test)]
@@ -471,6 +766,187 @@ mod tests {
         assert_eq!(parse_instruction_limit(Some("nope")), Err(Stage::Usage));
     }
 
+    #[test]
+    fn prefix_deserializes_numeric_steps_and_rejects_invalid_chains() {
+        let prefix: Prefix = serde_json::from_str(
+            r#"{
+              "schema":"specialized-replay-prefix-v1",
+              "source_sha256":"00",
+              "program_fnv1a64":"cbf29ce484222325",
+              "program_decoded_bytes":1,
+              "entry":{"pc":1,"key":218},
+              "steps":[
+                {"seq":0,"pc":1,"dispatch_key":218,"opcode":43,"next_pc":6,"next_key":210},
+                {"seq":1,"pc":6,"dispatch_key":210,"opcode":55,"next_pc":11,"next_key":54}
+              ]
+            }"#,
+        )
+        .expect("numeric prefix JSON");
+        assert_eq!(prefix.steps.len(), 2);
+        assert_eq!(prefix.steps[0].next(), Position::new(6, 210));
+        assert!(valid_prefix_chain(&prefix));
+        assert!(serde_json::from_str::<Prefix>(r#"{"schema":"wrong"}"#).is_err());
+        let mut wrong_chain = synthetic_prefix();
+        wrong_chain.steps[1].pc = 7;
+        assert!(!valid_prefix_chain(&wrong_chain));
+        let mut wrong_sequence = synthetic_prefix();
+        wrong_sequence.steps[1].seq = 2;
+        assert!(!valid_prefix_chain(&wrong_sequence));
+        let mut wrong_entry = synthetic_prefix();
+        wrong_entry.entry.pc = 2;
+        assert!(!valid_prefix_chain(&wrong_entry));
+        let mut empty = synthetic_prefix();
+        empty.steps.clear();
+        assert!(!valid_prefix_chain(&empty));
+    }
+
+    #[test]
+    fn prefix_identity_requires_matching_artifact_and_entry() {
+        let snapshot = synthetic_snapshot();
+        let prefix = synthetic_prefix();
+        let entry = Position::new(1, 218);
+        assert!(prefix_identity_matches(&prefix, &snapshot, entry));
+        let mut wrong = synthetic_prefix();
+        wrong.program_fnv1a64 = 0;
+        assert!(!prefix_identity_matches(&wrong, &snapshot, entry));
+        assert!(!prefix_identity_matches(
+            &prefix,
+            &snapshot,
+            Position::new(2, 218)
+        ));
+    }
+
+    #[test]
+    fn prefix_match_executes_every_native_handler() {
+        let mut machine = SyntheticMachine::new(vec![
+            synthetic_instruction(1, 218, 43, 6, 210),
+            synthetic_instruction(6, 210, 55, 11, 54),
+        ]);
+        let outcome = replay_prefix(
+            &mut machine,
+            &[0],
+            &synthetic_prefix(),
+            Position::new(1, 218),
+            1,
+        );
+        assert_eq!(machine.calls, vec![(1, 218), (6, 210)]);
+        assert_eq!(outcome.matched, 2);
+        assert!(outcome.fallback.is_none());
+        assert_eq!(outcome.instructions.len(), 2);
+    }
+
+    #[test]
+    fn prefix_opcode_mismatch_falls_back_without_skipping_handler() {
+        let mut machine = SyntheticMachine::new(vec![
+            synthetic_instruction(1, 218, 99, 6, 210),
+            synthetic_instruction(1, 218, 43, 6, 210),
+        ]);
+        let outcome = replay_prefix(
+            &mut machine,
+            &[0],
+            &synthetic_prefix(),
+            Position::new(1, 218),
+            1,
+        );
+        assert_eq!(machine.calls, vec![(1, 218), (1, 218)]);
+        assert_eq!(outcome.matched, 0);
+        let fallback = outcome.fallback.expect("normal VM fallback");
+        assert_eq!(fallback.reason, "prefix_opcode");
+        assert_eq!(fallback.step_seq, 0);
+        assert_eq!(fallback.instructions.len(), 1);
+        assert_eq!(fallback.instructions[0].opcode, 43);
+    }
+
+    #[test]
+    fn prefix_continuation_mismatch_falls_back_from_same_position() {
+        let mut machine = SyntheticMachine::new(vec![
+            synthetic_instruction(1, 218, 43, 7, 210),
+            synthetic_instruction(1, 218, 43, 6, 210),
+        ]);
+        let outcome = replay_prefix(
+            &mut machine,
+            &[0],
+            &synthetic_prefix(),
+            Position::new(1, 218),
+            1,
+        );
+        assert_eq!(machine.calls, vec![(1, 218), (1, 218)]);
+        assert_eq!(outcome.fallback.unwrap().reason, "prefix_continuation");
+    }
+
+    #[test]
+    fn prefix_branch_falls_back_after_native_handler_execution() {
+        let mut machine = SyntheticMachine::new(vec![
+            Instruction {
+                pc: 1,
+                key: 218,
+                opcode: 43,
+                paths: vec![],
+            },
+            synthetic_instruction(1, 218, 43, 6, 210),
+        ]);
+        let outcome = replay_prefix(
+            &mut machine,
+            &[0],
+            &synthetic_prefix(),
+            Position::new(1, 218),
+            1,
+        );
+        assert_eq!(machine.calls, vec![(1, 218), (1, 218)]);
+        assert_eq!(outcome.fallback.unwrap().reason, "prefix_branch");
+    }
+
+    #[test]
+    fn prefix_guard_mismatch_falls_back_to_current_native_position() {
+        let mut prefix = synthetic_prefix();
+        prefix.steps[0].pc = 2;
+        let mut machine =
+            SyntheticMachine::new(vec![synthetic_instruction(1, 218, 43, 6, 210)]);
+        let outcome = replay_prefix(&mut machine, &[0], &prefix, Position::new(1, 218), 1);
+        assert_eq!(machine.calls, vec![(1, 218)]);
+        assert_eq!(outcome.fallback.unwrap().reason, "prefix_guard");
+    }
+
+    #[test]
+    fn mid_prefix_mismatch_stops_prefix_and_runs_normal_vm() {
+        let mut machine = SyntheticMachine::new(vec![
+            synthetic_instruction(1, 218, 43, 6, 210),
+            synthetic_instruction(6, 210, 99, 11, 54),
+            synthetic_instruction(6, 210, 55, 11, 54),
+        ]);
+        let outcome = replay_prefix(
+            &mut machine,
+            &[0],
+            &synthetic_prefix(),
+            Position::new(1, 218),
+            1,
+        );
+        assert_eq!(machine.calls, vec![(1, 218), (6, 210), (6, 210)]);
+        assert_eq!(outcome.matched, 1);
+        assert_eq!(outcome.instructions.len(), 1);
+        let fallback = outcome.fallback.unwrap();
+        assert_eq!(fallback.step_seq, 1);
+        assert_eq!(fallback.instructions[0].opcode, 55);
+    }
+
+    #[test]
+    fn prefix_instruction_failure_retries_normal_vm_and_preserves_reason() {
+        let mut machine = SyntheticMachine::new(vec![synthetic_instruction(1, 218, 43, 6, 210)]);
+        machine.fail_next = true;
+        let outcome = replay_prefix(
+            &mut machine,
+            &[0],
+            &synthetic_prefix(),
+            Position::new(1, 218),
+            1,
+        );
+        assert_eq!(machine.calls, vec![(1, 218), (1, 218)]);
+        assert_eq!(outcome.matched, 0);
+        let fallback = outcome.fallback.unwrap();
+        assert_eq!(fallback.reason, "prefix_instruction");
+        assert_eq!(fallback.instructions.len(), 1);
+    }
+
     fn synthetic_snapshot() -> Snapshot {
         Snapshot {
             artifact: Artifact {
@@ -481,6 +957,93 @@ mod tests {
             program_table_base64: "AA==".into(),
             gbb_entry: Entry { qab: 218 },
             first_opcode: 43,
+        }
+    }
+
+    fn synthetic_prefix() -> Prefix {
+        Prefix {
+            schema: "specialized-replay-prefix-v1".into(),
+            source_sha256: synthetic_snapshot().artifact.sha256,
+            program_fnv1a64: 0xcbf29ce484222325,
+            program_decoded_bytes: 1,
+            entry: Position::new(1, 218),
+            steps: vec![
+                PrefixStep {
+                    seq: 0,
+                    pc: 1,
+                    dispatch_key: 218,
+                    opcode: 43,
+                    next_pc: 6,
+                    next_key: 210,
+                },
+                PrefixStep {
+                    seq: 1,
+                    pc: 6,
+                    dispatch_key: 210,
+                    opcode: 55,
+                    next_pc: 11,
+                    next_key: 54,
+                },
+            ],
+        }
+    }
+
+    fn synthetic_instruction(
+        pc: u32,
+        key: u8,
+        opcode: u8,
+        next_pc: u32,
+        next_key: u8,
+    ) -> Instruction {
+        Instruction {
+            pc,
+            key,
+            opcode,
+            paths: vec![Path {
+                conditions: vec![],
+                effects: vec![],
+                exit: Exit::Next {
+                    pc: next_pc,
+                    key: next_key,
+                },
+            }],
+        }
+    }
+
+    struct SyntheticMachine {
+        instructions: std::collections::VecDeque<Instruction>,
+        calls: Vec<(u32, u8)>,
+        fail_next: bool,
+    }
+
+    impl SyntheticMachine {
+        fn new(instructions: Vec<Instruction>) -> Self {
+            Self {
+                instructions: instructions.into(),
+                calls: vec![],
+                fail_next: false,
+            }
+        }
+    }
+
+    impl InstructionMachine for SyntheticMachine {
+        fn instruction(
+            &mut self,
+            _program: &[u8],
+            pc: u32,
+            key: u8,
+        ) -> Result<Instruction, Cause> {
+            self.calls.push((pc, key));
+            if std::mem::take(&mut self.fail_next) {
+                return Err(Cause::Undecoded {
+                    reason: "synthetic failure".into(),
+                });
+            }
+            self.instructions
+                .pop_front()
+                .ok_or(Cause::Undecoded {
+                    reason: "synthetic queue exhausted".into(),
+                })
         }
     }
 }
