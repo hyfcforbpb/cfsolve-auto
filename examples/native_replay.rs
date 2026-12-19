@@ -8,10 +8,9 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use cfsolve::script::Source;
 use cfsolve::vm::{Cause, Exit, Path, Position};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
-const EXPECTED_PROGRAM_FNV1A64: u64 = 0x97aa8bacfe79b20e;
 const MAX_INSTRUCTIONS: usize = 16;
 
 #[derive(Debug, Deserialize)]
@@ -26,6 +25,26 @@ struct Snapshot {
 struct Artifact {
     sha256: String,
     program_decoded_bytes: usize,
+    #[serde(deserialize_with = "deserialize_fnv1a64")]
+    program_fnv1a64: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Fnv1a64 {
+    Hex(String),
+    Integer(u64),
+}
+
+fn deserialize_fnv1a64<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Fnv1a64::deserialize(deserializer)? {
+        Fnv1a64::Hex(text) => u64::from_str_radix(text.strip_prefix("0x").unwrap_or(&text), 16)
+            .map_err(serde::de::Error::custom),
+        Fnv1a64::Integer(value) => Ok(value),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -152,8 +171,7 @@ fn replay() -> std::result::Result<ReplaySummary, (Stage, FailureSummary)> {
         fs::read_to_string(&snapshot_path).map_err(|_| simple_failure(Stage::ReadSnapshot))?;
     let snapshot: Snapshot =
         serde_json::from_str(&snapshot_text).map_err(|_| simple_failure(Stage::ReadSnapshot))?;
-    let program = validate_artifacts(&script, &snapshot, EXPECTED_PROGRAM_FNV1A64)
-        .map_err(simple_failure)?;
+    let program = validate_artifacts(&script, &snapshot).map_err(simple_failure)?;
     let script_text = String::from_utf8(script).map_err(|_| simple_failure(Stage::SourceParse))?;
     let source = Source::try_new(&script_text).map_err(|_| simple_failure(Stage::SourceParse))?;
     let machine = source.machine().map_err(|_| simple_failure(Stage::Machine))?;
@@ -235,7 +253,6 @@ fn ensure_limit(limit: usize) -> std::result::Result<(), Stage> {
 fn validate_artifacts(
     script: &[u8],
     snapshot: &Snapshot,
-    expected_fnv1a64: u64,
 ) -> std::result::Result<Vec<u8>, Stage> {
     let source_hash = format!("{:x}", Sha256::digest(script));
     if source_hash != snapshot.artifact.sha256 {
@@ -247,7 +264,7 @@ fn validate_artifacts(
     if program.len() != snapshot.artifact.program_decoded_bytes {
         return Err(Stage::ProgramLength);
     }
-    if fnv1a64(&program) != expected_fnv1a64 {
+    if fnv1a64(&program) != snapshot.artifact.program_fnv1a64 {
         return Err(Stage::ProgramFingerprint);
     }
     Ok(program)
@@ -341,32 +358,51 @@ mod tests {
     #[test]
     fn artifact_validation_accepts_matching_synthetic_input() {
         let snapshot = synthetic_snapshot();
-        let program = validate_artifacts(b"synthetic", &snapshot, 0xcbf29ce484222325)
-            .expect("matching synthetic artifacts");
+        let program = validate_artifacts(b"synthetic", &snapshot).expect("matching artifacts");
         assert_eq!(program, [0]);
+    }
+
+    #[test]
+    fn snapshot_fingerprint_accepts_hex_or_integer() {
+        let hex: Artifact = serde_json::from_str(
+            r#"{"sha256":"00","program_decoded_bytes":1,"program_fnv1a64":"0xcbf29ce484222325"}"#,
+        )
+        .unwrap();
+        assert_eq!(hex.program_fnv1a64, 0xcbf29ce484222325);
+        let integer: Artifact = serde_json::from_str(
+            r#"{"sha256":"00","program_decoded_bytes":1,"program_fnv1a64":14695981039346656037}"#,
+        )
+        .unwrap();
+        assert_eq!(integer.program_fnv1a64, 0xcbf29ce484222325);
+        let invalid = serde_json::from_str::<Artifact>(
+            r#"{"sha256":"00","program_decoded_bytes":1,"program_fnv1a64":"not-hex"}"#,
+        );
+        assert!(invalid.is_err());
     }
 
     #[test]
     fn artifact_validation_rejects_wrong_source_length_and_fingerprint() {
         let snapshot = synthetic_snapshot();
         assert_eq!(
-            validate_artifacts(b"wrong", &snapshot, 0xcbf29ce484222325),
+            validate_artifacts(b"wrong", &snapshot),
             Err(Stage::SourceHash)
         );
         let mut wrong_length = synthetic_snapshot();
         wrong_length.artifact.program_decoded_bytes = 2;
         assert_eq!(
-            validate_artifacts(b"synthetic", &wrong_length, 0xcbf29ce484222325),
+            validate_artifacts(b"synthetic", &wrong_length),
             Err(Stage::ProgramLength)
         );
+        let mut wrong_fingerprint = synthetic_snapshot();
+        wrong_fingerprint.artifact.program_fnv1a64 = 0;
         assert_eq!(
-            validate_artifacts(b"synthetic", &snapshot, 0),
+            validate_artifacts(b"synthetic", &wrong_fingerprint),
             Err(Stage::ProgramFingerprint)
         );
         let mut malformed = synthetic_snapshot();
         malformed.program_table_base64 = "!".into();
         assert_eq!(
-            validate_artifacts(b"synthetic", &malformed, 0xcbf29ce484222325),
+            validate_artifacts(b"synthetic", &malformed),
             Err(Stage::ProgramDecode)
         );
     }
@@ -440,6 +476,7 @@ mod tests {
             artifact: Artifact {
                 sha256: "b3cc0475bb78a5026098858e9889acf666d31062d513d303314eca31d36e72f2".into(),
                 program_decoded_bytes: 1,
+                program_fnv1a64: 0xcbf29ce484222325,
             },
             program_table_base64: "AA==".into(),
             gbb_entry: Entry { qab: 218 },
