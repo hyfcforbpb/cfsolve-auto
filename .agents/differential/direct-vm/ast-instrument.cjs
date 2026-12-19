@@ -62,10 +62,33 @@ function instrument(source) {
 
   // --- caller (gbb): recordGBB(<params>) ---
   const callerParams = paramNames(caller.node);
-  push(
-    bodyOpenOffset(caller.node),
-    `try{window.__vmState.recordGBB(${callerParams.join(',')});}catch(e){}`,
-  );
+  const pRParams = paramNames(dispatch.pR.node);
+  const pRKeyReg = pRParams[1]; // f6 in the fixed artifact (K_: Y7 in the live one)
+
+  // INLINE-pR: when the caller and the pR dispatcher are the SAME function (a
+  // unified state machine), we must not emit two body-start injections at the
+  // same offset. Instead emit one combined hook that records both the caller
+  // args (recordGBB) and the pR entry (recordPrEntry). When they are separate
+  // functions (the fixed artifact), emit the two hooks independently.
+  const inlinePR = caller.node === dispatch.pR.node;
+
+  if (inlinePR) {
+    push(
+      bodyOpenOffset(caller.node),
+      `try{window.__vmState.recordGBB(${callerParams.join(',')});}catch(e){}` +
+        `try{window.__vmState.recordPrEntry(${pRParams.join(',')});}catch(e){}`,
+    );
+  } else {
+    push(
+      bodyOpenOffset(caller.node),
+      `try{window.__vmState.recordGBB(${callerParams.join(',')});}catch(e){}`,
+    );
+    // --- dispatch pR: recordPrEntry(<params>) at body start ---
+    push(
+      bodyOpenOffset(dispatch.pR.node),
+      `try{window.__vmState.recordPrEntry(${pRParams.join(',')});}catch(e){}`,
+    );
+  }
 
   // --- dispatch pi: recordPiEntry(<params>) at body start ---
   const piParams = paramNames(dispatch.pi.node);
@@ -75,32 +98,35 @@ function instrument(source) {
     `try{window.__vmState.recordPiEntry(${piParams.join(',')});}catch(e){}`,
   );
 
-  // --- dispatch pR: recordPrEntry(<params>) at body start ---
-  const pRParams = paramNames(dispatch.pR.node);
-  const pRKeyReg = pRParams[1]; // f6 in the fixed artifact
-  push(
-    bodyOpenOffset(dispatch.pR.node),
-    `try{window.__vmState.recordPrEntry(${pRParams.join(',')});}catch(e){}`,
-  );
-
   // --- dispatch pi call: wrap the register index to record the opcode ---
   // Original: (f7, IY[f5[0]])(fP). We replace the index expression `f5[0]`
-  // with `(window.__vmState.recordPiDispatch(f5[0], f6), f5[0])`.
+  // with `(window.__vmState.recordPiDispatch(f5[0], <machineArg>), f5[0])`.
+  // The second value is the dispatch call's machine argument (arguments[0] of
+  // the call), which is ALWAYS the VM machine and is decomposition-independent
+  // (a separate pi function's fP, or the unified state machine's machine). The
+  // decode-cursor keyReg, when it is a clean parameter, is captured separately
+  // by the entry hooks (which record the full parameter list).
   const piIndex = dispatch.piIndexNode;
   const piIndexText = source.slice(piIndex.start, piIndex.end);
+  const piMachineText = dispatch.piMachineArg
+    ? source.slice(dispatch.piMachineArg.start, dispatch.piMachineArg.end)
+    : piKeyReg;
   edits.push({
     start: piIndex.start,
     end: piIndex.end,
-    text: `(window.__vmState.recordPiDispatch(${piIndexText},${piKeyReg}),${piIndexText})`,
+    text: `(window.__vmState.recordPiDispatch(${piIndexText},${piMachineText}),${piIndexText})`,
   });
 
   // --- dispatch pR call: wrap the register index ---
   const pRIndex = dispatch.pRIndexNode;
   const pRIndexText = source.slice(pRIndex.start, pRIndex.end);
+  const pRMachineText = dispatch.pRMachineArg
+    ? source.slice(dispatch.pRMachineArg.start, dispatch.pRMachineArg.end)
+    : pRKeyReg;
   edits.push({
     start: pRIndex.start,
     end: pRIndex.end,
-    text: `(window.__vmState.recordPrDispatch(${pRIndexText},${pRKeyReg}),${pRIndexText})`,
+    text: `(window.__vmState.recordPrDispatch(${pRIndexText},${pRMachineText}),${pRIndexText})`,
   });
 
   // Apply all edits against the ORIGINAL AST offsets in a single coordinated
@@ -125,6 +151,7 @@ function instrument(source) {
     pR: dispatch.pR.name,
     pi: dispatch.pi.name,
     caller: caller.name,
+    inlinePR,
     entry: entry.name,
     machineClass: entry.machineClass,
     piKeyReg,

@@ -39,6 +39,11 @@ function read(p) {
 const rawSrc = read(RAW);
 const renamedReal = read(path.join(FIXTURES, 'renamed-real.js'));
 const renamedVm = read(path.join(FIXTURES, 'renamed-vm.js'));
+const inlinePrVm = read(path.join(FIXTURES, 'inline-pr-vm.js'));
+// The current live orchestrator capture (inline-pR decomposition). Present
+// locally under out/; tests are skipped gracefully if it is absent.
+const LIVE_RAW_PATH = path.join(HERE, 'out', 'live-orchestrator.raw.js');
+const liveRaw = fs.existsSync(LIVE_RAW_PATH) ? read(LIVE_RAW_PATH) : null;
 
 function parses(code) {
   // acorn parse via discover's parser; throws on invalid syntax.
@@ -85,9 +90,10 @@ test('instrument: renamed-real variant yields valid syntax + actual names', () =
   assert.strictEqual(report.table, 'IIY');
   assert.strictEqual(report.piKeyReg, 'f6');
   assert.strictEqual(report.pRKeyReg, 'f6');
-  // dispatch call sites wrapped with the renamed table + register reads
-  assert.ok(code.includes('recordPiDispatch(f5[0],f6)'));
-  assert.ok(code.includes('recordPrDispatch(f5[1],f6)'));
+  // dispatch call sites wrapped with the renamed table + register reads and the
+  // dispatch call's machine argument (fP for pi, f8 for pR in the fixed artifact)
+  assert.ok(code.includes('recordPiDispatch(f5[0],fP)'));
+  assert.ok(code.includes('recordPrDispatch(f5[1],f8)'));
   // entry hooks present
   assert.ok(code.includes('recordPV(arguments)'));
 });
@@ -112,12 +118,13 @@ test('instrument: synthetic fixture uses discovered local names', () => {
   assert.ok(parses(code));
   assert.strictEqual(report.piKeyReg, 'keyReg');
   assert.strictEqual(report.pRKeyReg, 'keyReg');
-  // detached receiver + index preserved, with the fixture's register/keyReg names.
-  // The fixture writes `(0, zq[regs[1]])(m)` (space after the comma); the
-  // instrumenter preserves the original spacing and the detached receiver.
-  assert.ok(code.includes('(0, zq[(window.__vmState.recordPrDispatch(regs[1],keyReg),regs[1])])(m)'),
+  // detached receiver + index preserved, with the fixture's register names and
+  // the dispatch call's machine argument (m). The fixture writes
+  // `(0, zq[regs[1]])(m)` (space after the comma); the instrumenter preserves
+  // the original spacing and the detached receiver.
+  assert.ok(code.includes('(0, zq[(window.__vmState.recordPrDispatch(regs[1],m),regs[1])])(m)'),
     'pR detached-sequence form preserved');
-  assert.ok(code.includes('recordPiDispatch(regs[0],keyReg)'),
+  assert.ok(code.includes('recordPiDispatch(regs[0],m)'),
     'pi index wrapped');
   // caller params injected with actual names
   assert.ok(code.includes('recordGBB(pc,machine,prog,q,r)'));
@@ -130,14 +137,15 @@ test('instrument: synthetic fixture uses discovered local names', () => {
 test('instrument: fixed script preserves detached receiver and index', () => {
   const { code } = instrument(rawSrc);
   assert.ok(parses(code));
-  // pi: (f7, IY[ ... f5[0] ... ])(fP) — detached receiver f7 kept, index f5[0] kept
+  // pi: (f7, IY[ ... f5[0] ... ])(fP) — detached receiver f7 kept, index f5[0]
+  // kept, and the dispatch call's machine argument fP recorded.
   assert.ok(
-    code.includes('(f7,IY[(window.__vmState.recordPiDispatch(f5[0],f6),f5[0])])(fP)'),
+    code.includes('(f7,IY[(window.__vmState.recordPiDispatch(f5[0],fP),f5[0])])(fP)'),
     'pi detached receiver + index preserved',
   );
-  // pR: (0, IY[ ... f5[1] ... ])(f8)
+  // pR: (0, IY[ ... f5[1] ... ])(f8) — machine argument f8 recorded.
   assert.ok(
-    code.includes('(0,IY[(window.__vmState.recordPrDispatch(f5[1],f6),f5[1])])(f8)'),
+    code.includes('(0,IY[(window.__vmState.recordPrDispatch(f5[1],f8),f5[1])])(f8)'),
     'pR detached receiver + index preserved',
   );
 });
@@ -202,4 +210,82 @@ test('string-anchor instrumenter fails on renamed variant (motivation)', () => {
   // ...but the AST discovery still finds the structures (covered above).
   const r = discover(renamedReal);
   assert.ok(r.entry.name.length > 0);
+});
+
+// ---------------------------------------------------------------------------
+// 7. Inline-pR (unified caller/dispatcher) — synthetic fixture
+// ---------------------------------------------------------------------------
+
+test('discovery: inline-pR fixture unifies caller and pR dispatcher', () => {
+  const r = discover(inlinePrVm);
+  assert.strictEqual(r.dispatch.table.name, 'ht');
+  assert.strictEqual(r.dispatch.table.elements, 256);
+  // pR and caller are the SAME function (runVM)
+  assert.strictEqual(r.dispatch.pR.name, 'runVM');
+  assert.strictEqual(r.caller.name, 'runVM');
+  assert.strictEqual(r.caller.inlinePR, true);
+  assert.strictEqual(r.dispatch.pi.name, 'doPi');
+  // entry discovered through the boot wrapper (indirect), not runVM directly
+  assert.strictEqual(r.entry.name, 'startVM');
+  assert.strictEqual(r.entry.machineClass, 'Machine');
+});
+
+test('instrument: inline-pR emits one combined body-start hook', () => {
+  const { code, report } = instrument(inlinePrVm);
+  assert.ok(parses(code));
+  assert.strictEqual(report.inlinePR, true);
+  // combined recordGBB + recordPrEntry at the unified function body start
+  assert.ok(code.includes('recordGBB(pc,machine,prog,q,r)'));
+  assert.ok(code.includes('recordPrEntry(pc,machine,prog,q,r)'));
+  // both dispatch wraps present, recording the dispatch call's machine argument
+  // (runVM's inline pR uses `machine`; doPi uses `m`).
+  assert.ok(code.includes('recordPrDispatch(regs[1],machine)'));
+  assert.ok(code.includes('recordPiDispatch(regs[0],m)'));
+});
+
+// ---------------------------------------------------------------------------
+// 8. Live orchestrator structure (inline-pR + indirect entry)
+// ---------------------------------------------------------------------------
+
+test('discovery: live orchestrator (inline-pR, indirect entry)', (t) => {
+  if (!liveRaw) {
+    t.skip('live-orchestrator.raw.js not captured locally');
+    return;
+  }
+  const r = discover(liveRaw);
+  assert.strictEqual(r.dispatch.table.name, 'gA');
+  assert.strictEqual(r.dispatch.table.elements, 256);
+  assert.strictEqual(r.dispatch.pR.name, 'K_');
+  assert.strictEqual(r.dispatch.pi.name, 'IU');
+  // inline-pR: caller and pR dispatcher are the same function (K_)
+  assert.strictEqual(r.caller.name, 'K_');
+  assert.strictEqual(r.caller.inlinePR, true);
+  // entry discovered through the gP wrapper (H2 -> gP -> K_)
+  assert.strictEqual(r.entry.name, 'H2');
+  assert.strictEqual(r.entry.machineClass, 'H1');
+  // index spans resolve to the actual register/variable reads
+  assert.strictEqual(liveRaw.slice(r.dispatch.piIndexNode.start, r.dispatch.piIndexNode.end), 'FZ');
+});
+
+test('instrument: live orchestrator yields a valid state script', (t) => {
+  if (!liveRaw) {
+    t.skip('live-orchestrator.raw.js not captured locally');
+    return;
+  }
+  const { code, report } = instrument(liveRaw);
+  assert.ok(parses(code));
+  assert.strictEqual(report.inlinePR, true);
+  assert.strictEqual(report.caller, 'K_');
+  assert.strictEqual(report.entry, 'H2');
+  assert.strictEqual(report.machineClass, 'H1');
+  // key registers are the dispatchers' second params
+  assert.strictEqual(report.pRKeyReg, 'Y7');
+  assert.strictEqual(report.piKeyReg, 'Fl');
+  // combined inline-pR hook + entry/pi hooks + dispatch wraps (machine args)
+  assert.ok(code.includes('recordGBB(L_,Y7,P8,Q8,U8)'));
+  assert.ok(code.includes('recordPrEntry(L_,Y7,P8,Q8,U8)'));
+  assert.ok(code.includes('recordPV(arguments)'));
+  assert.ok(code.includes('recordPiEntry(FX,Fl,Fg,FJ)'));
+  assert.ok(code.includes('recordPiDispatch(FZ,FX)'));
+  assert.ok(code.includes('recordPrDispatch(a_[21745^(22845^(35995^~-33112))],Y7)'));
 });

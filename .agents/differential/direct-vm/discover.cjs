@@ -10,16 +10,25 @@
  * instead discovers the same structures from the AST:
  *
  *   - handler table: a large ArrayExpression assignment that is the object of a
- *     detached-sequence computed call whose index is a *register read* (a
- *     computed MemberExpression), e.g. `(0, TABLE[reg[1]])(m)`.
+ *     detached-sequence computed call whose index is a *register/variable* (a
+ *     MemberExpression or an Identifier), which distinguishes it from the
+ *     obfuscator's *string-constant* table (whose indices are Literal /
+ *     BinaryExpression constants).
  *   - dispatch functions (pR/pi): the functions that contain such a dispatch on
  *     the handler table. The two forms are distinguished by the sequence prefix:
  *       pR -> prefix is the numeric literal 0        `(0, TABLE[reg])(m)`
- *       pi -> prefix is a local identifier           `(loc, TABLE[reg])(m)`
+ *       pi -> prefix is a non-literal (Identifier or MemberExpression)
+ *                                                  `(loc, TABLE[reg])(m)`
+ *     The index expression shape (computed member `f5[0]` vs bare identifier
+ *     `FZ`) is NOT required to be uniform across variants.
  *   - caller (gbb): the function that invokes the dispatch functions, guarded by
- *     a `program.length === 0` check (empty program -> pi, else -> pR).
- *   - entry (pV): the function containing `new <MachineClass>(...)` and a call to
- *     the caller (gbb).
+ *     a `program.length === 0` check (empty program -> pi, else -> pR). The pR
+ *     dispatch may be INLINED in this caller (a single unified state machine),
+ *     so the caller and the pR dispatcher are allowed to be the same function.
+ *   - entry (pV): the function containing `new <MachineClass>(...)` and a
+ *     reference to the caller (gbb) — whether a direct call, an arrow
+ *     continuation, or a wrapper argument (the entry never names the caller
+ *     directly; it goes through the Q()/e() wrapper).
  *
  * All discovery is by structure, so renamed identifiers are handled. When a
  * required structure is absent or ambiguous, discovery throws a bounded
@@ -84,6 +93,13 @@ function isNumericLiteral(node, value) {
 // Is `node` a computed member read like `reg[0]` / `reg[1]` (a register read)?
 function isRegisterRead(node) {
   return node && node.type === 'MemberExpression' && node.computed;
+}
+
+// Is `node` a register/variable index (MemberExpression or Identifier)? This
+// distinguishes a VM *handler* table (runtime opcode index) from the obfuscator's
+// *string-constant* table (Literal / BinaryExpression constant index).
+function isVariableIndex(node) {
+  return node && (node.type === 'MemberExpression' || node.type === 'Identifier');
 }
 
 // A detached-sequence computed table call: `(prefix..., TABLE[index])(args)`
@@ -181,28 +197,31 @@ function findDispatchCalls(ast) {
   return calls;
 }
 
-// Discover the handler table + the two dispatch functions.
+// Discover the handler table + the two dispatch call sites and their enclosing
+// functions. The pR dispatcher and the gbb caller MAY be the same function
+// (inline-pR), so we return the enclosing function of each dispatch call and let
+// discoverCaller reconcile them.
 function discoverDispatch(ast) {
   const tables = findArrayTables(ast);
   const tableNames = new Set(tables.map((t) => t.name));
   const calls = findDispatchCalls(ast);
 
-  // A handler-table dispatch is a detached call on a known array table whose
-  // index is a register read (not a constant).
-  const handlerCalls = calls.filter(
-    (c) => tableNames.has(c.tableName) && c.indexIsRegister,
+  // Step 1: identify the handler table via a detached call with a register/
+  // variable index (MemberExpression or Identifier), distinguishing it from the
+  // constant-indexed string table.
+  const handlerMarkers = calls.filter(
+    (c) => tableNames.has(c.tableName) && isVariableIndex(c.indexNode),
   );
 
-  if (handlerCalls.length === 0) {
+  if (handlerMarkers.length === 0) {
     throw new UnsupportedAnchor('handler_table_dispatch', {
       arrayTables: tables.length,
       detachedCalls: calls.length,
-      registerIndexedOnTable: 0,
+      variableIndexedOnTable: 0,
     });
   }
 
-  // The handler table is the table referenced by these register-indexed calls.
-  const handlerTableNames = [...new Set(handlerCalls.map((c) => c.tableName))];
+  const handlerTableNames = [...new Set(handlerMarkers.map((c) => c.tableName))];
   if (handlerTableNames.length !== 1) {
     throw new UnsupportedAnchor('handler_table', {
       candidateTables: handlerTableNames.length,
@@ -211,16 +230,17 @@ function discoverDispatch(ast) {
   const tableName = handlerTableNames[0];
   const table = tables.find((t) => t.name === tableName);
 
-  // Split the dispatch calls by sequence prefix shape:
-  //   pR form: prefix is exactly [0] (numeric literal zero)
-  //   pi form: prefix is exactly [Identifier] (a local, not a literal)
-  const onHandler = handlerCalls.filter((c) => c.tableName === tableName);
+  // Step 2: collect every detached call on the handler table and split by prefix.
+  const onHandler = calls.filter((c) => c.tableName === tableName);
   const pRForm = [];
   const piForm = [];
   for (const c of onHandler) {
-    if (c.prefixNodes.length === 1 && isNumericLiteral(c.prefixNodes[0], 0)) {
+    if (c.prefixNodes.length !== 1) continue;
+    const prefix = c.prefixNodes[0];
+    if (isNumericLiteral(prefix, 0)) {
       pRForm.push(c);
-    } else if (c.prefixNodes.length === 1 && isIdentifier(c.prefixNodes[0])) {
+    } else if (prefix.type === 'Identifier' || prefix.type === 'MemberExpression') {
+      // non-literal prefix that evaluates to 0 at runtime (f7 / FO[0] / ...)
       piForm.push(c);
     }
   }
@@ -250,7 +270,7 @@ function discoverDispatch(ast) {
 
   return {
     table: { name: tableName, node: table.node, elements: table.elements, kind: table.kind },
-    pR, // { name, node, call }
+    pR, // { name, node, call } — node may === caller.node (inline-pR)
     pi,
     pRIndexNode: pR.call.indexNode,
     piIndexNode: pi.call.indexNode,
@@ -266,6 +286,11 @@ function discoverDispatch(ast) {
 // same-named function (the decoded script contains duplicate `pR`/`pi`
 // declarations), the caller's direct `pi(...)` call must have an argument count
 // equal to the dispatch `pi` function's parameter count.
+//
+// INLINE-pR: the caller may be the SAME function as the pR dispatcher (a unified
+// state machine that contains both the `(0,TABLE[...])` pR dispatch and the
+// `pi(...)` call + length guard). We therefore do NOT exclude the pR dispatcher
+// from being the caller; we only require the pi-call + arity + pR reference.
 function discoverCaller(ast, dispatch) {
   const pRName = dispatch.pR.name;
   const piName = dispatch.pi.name;
@@ -282,7 +307,9 @@ function discoverCaller(ast, dispatch) {
     let piCallArity = null;
     let hasLengthZero = false;
     walk(fn.body, (n) => {
-      // pR is passed through a wrapper (Q(..., pR, ...)); count a bare reference.
+      // pR is passed through a wrapper (Q(..., pR, ...)) OR inlined (the function
+      // IS the pR dispatcher). Count a bare reference to the pR name; if the pR
+      // dispatcher is this function itself, that also counts.
       if (isIdentifier(n, pRName)) refsPR = true;
       // direct pi(...) call — record its arity
       if (n.type === 'CallExpression' && isIdentifier(n.callee, piName)) {
@@ -307,9 +334,11 @@ function discoverCaller(ast, dispatch) {
         }
       }
     });
+    // If this function IS the pR dispatcher, it inherently "references" pR.
+    const isPRDispatcher = fn.id.name === pRName;
     const arityMatches = piArity === null || piCallArity === null || piCallArity === piArity;
-    if (refsPR && piCallArity !== null && arityMatches) {
-      candidates.push({ name: fn.id.name, node: fn, hasLengthZero, piCallArity });
+    if ((refsPR || isPRDispatcher) && piCallArity !== null && arityMatches) {
+      candidates.push({ name: fn.id.name, node: fn, hasLengthZero, piCallArity, isPRDispatcher });
     }
   }
 
@@ -328,11 +357,17 @@ function discoverCaller(ast, dispatch) {
     hasLengthZero: chosen.hasLengthZero,
     candidateCount: candidates.length,
     guardedCount: withGuard.length,
+    // true when the caller is also the pR dispatcher (inline-pR unified machine)
+    inlinePR: chosen.node === dispatch.pR.node,
   };
 }
 
 // Discover the entry (pV): a function containing `new <Class>(...)` and a
-// reference to the caller (gbb). The machine class is the NewExpression callee.
+// reference to the caller (gbb). The entry never names the caller directly — it
+// invokes it through a wrapper (H2 -> gP -> K_ in the live variant), an arrow
+// continuation, or a Q()/e() argument. We therefore accept a reference to the
+// caller OR to any function that (transitively, up to a small depth) references
+// the caller. The machine class is the NewExpression callee.
 function discoverEntry(ast, caller) {
   const callerName = caller.name;
   const fnNodes = [];
@@ -340,22 +375,63 @@ function discoverEntry(ast, caller) {
     if (node.type === 'FunctionDeclaration' && node.id) fnNodes.push(node);
   });
 
+  // Map each function name -> set of function names it references (limited to
+  // declared functions to keep the set small and source-free).
+  const declaredNames = new Set(fnNodes.map((f) => f.id.name));
+  // The machine is constructed with `new <Class>(...)` where <Class> is a real
+  // ClassDeclaration (the pN lock-wrapper). Restricting to class declarations
+  // disambiguates the entry from other `new`-ing functions that reach the caller.
+  const classNames = new Set();
+  walk(ast, (n) => {
+    if (n.type === 'ClassDeclaration' && n.id) classNames.add(n.id.name);
+  });
+  const refsOf = new Map();
+  for (const fn of fnNodes) {
+    const refs = new Set();
+    walk(fn.body, (n) => {
+      if (n.type === 'Identifier' && declaredNames.has(n.name)) refs.add(n.name);
+    });
+    refsOf.set(fn.id.name, refs);
+  }
+
+  // Compute the set of functions that can reach the caller within `maxDepth`
+  // wrapper hops (including the caller itself). This is the "entry may reference
+  // any of these" set.
+  const maxDepth = 3;
+  let reachable = new Set([callerName]);
+  for (let d = 0; d < maxDepth; d++) {
+    const next = new Set(reachable);
+    for (const [name, refs] of refsOf) {
+      for (const r of refs) {
+        if (reachable.has(r)) next.add(name);
+      }
+    }
+    reachable = next;
+  }
+
   const candidates = [];
   for (const fn of fnNodes) {
     let machineClass = null;
     let newNode = null;
-    let refsCaller = false;
     walk(fn.body, (n) => {
-      if (n.type === 'NewExpression' && isIdentifier(n.callee)) {
-        // pick the first class construction in the function
+      if (n.type === 'NewExpression' && isIdentifier(n.callee) && classNames.has(n.callee.name)) {
         if (!machineClass) {
           machineClass = n.callee.name;
           newNode = n;
         }
       }
-      if (isIdentifier(n, callerName)) refsCaller = true;
     });
-    if (machineClass && refsCaller) {
+    if (!machineClass) continue;
+    // does this function reference any function that can reach the caller?
+    const refs = refsOf.get(fn.id.name) || new Set();
+    let reachesCaller = reachable.has(fn.id.name) && fn.id.name !== callerName ? false : false;
+    for (const r of refs) {
+      if (reachable.has(r)) {
+        reachesCaller = true;
+        break;
+      }
+    }
+    if (reachesCaller) {
       candidates.push({ name: fn.id.name, node: fn, machineClass, newNode });
     }
   }
@@ -391,4 +467,5 @@ module.exports = {
   matchDetachedTableCall,
   findArrayTables,
   findDispatchCalls,
+  isVariableIndex,
 };
