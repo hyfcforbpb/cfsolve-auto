@@ -50,6 +50,9 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
       - name: Run offline projector and verdict tests
         run: uv run --extra dev pytest tests/profile_lab/test_opcode43_projector.py tests/profile_lab/test_differential_verdict.py tests/profile_lab/test_cdp_capture_raw.py -v
 
@@ -62,6 +65,25 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684  # v4.2.3
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-1.66.0-${{ runner.os }}
+          restore-keys: |
+            playwright-chromium-1.66.0-
+
+      - name: Cache npm differential dependencies
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684  # v4.2.3
+        with:
+          path: .agents/differential/direct-vm/node_modules
+          key: npm-dvm-${{ hashFiles('.agents/differential/direct-vm/package-lock.json') }}
+          restore-keys: |
+            npm-dvm-
 
       - name: Install browser, display, and native build prerequisites
         shell: bash
@@ -75,7 +97,30 @@ jobs:
 
       - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6  # v2.7.8
         with:
+          shared-key: differential-rust
           cache-on-failure: false
+
+      # ── Parallel: native build + Chrome capture in the SAME job ──────────
+      # The native replay binary build (cargo test + cargo build --release) is
+      # independent of the Chrome CDP capture pipeline.  We launch the Rust
+      # build as a background process, then run the Chrome capture pipeline
+      # in the foreground.  A final "wait" step ensures both succeed before
+      # the differential verdict runs.  Raw snapshots never leave this job —
+      # no artifacts cross job boundaries.
+
+      - name: Start native build in background
+        shell: bash
+        run: |
+          # Launch cargo test + build as a background process.  The PID file
+          # lets the wait step join on it later.  cargo test compiles the
+          # example in test mode; cargo build --release reuses dependency
+          # artifacts for the release binary — no double compilation.
+          ( cargo test --example native_replay --locked && \
+            cargo build --release --example native_replay --locked && \
+            echo "native build complete" > /tmp/native-build-status.txt || \
+            echo "native build FAILED" > /tmp/native-build-status.txt ) &
+          echo $! > /tmp/native-build.pid
+          echo "Native build started as PID $(cat /tmp/native-build.pid)"
 
       - name: Launch headed Chromium with CDP under xvfb
         shell: bash
@@ -154,15 +199,21 @@ jobs:
             "$BUYTEA_DIR/orchestrator.decoded.js" \
             --output "$DV_DIR/out/opcode43-snapshot.json"
 
-      - name: Build and unit-test the native replay example
+      - name: Wait for native build and run replay
         shell: bash
         run: |
-          cargo test --example native_replay --locked
-          cargo build --release --example native_replay --locked
+          # Join on the background native build.  Fail closed if it failed.
+          BUILD_PID="$(cat /tmp/native-build.pid)"
+          echo "Waiting for native build PID $BUILD_PID ..."
+          wait "$BUILD_PID" || true
+          BUILD_STATUS="$(cat /tmp/native-build-status.txt 2>/dev/null || echo 'native build FAILED')"
+          echo "$BUILD_STATUS"
+          if [ "$BUILD_STATUS" != "native build complete" ]; then
+            echo "::error::Native build did not succeed" >&2
+            exit 1
+          fi
+          rm -f /tmp/native-build-status.txt /tmp/native-build.pid
 
-      - name: Run native replay against the same decoded script and program
-        shell: bash
-        run: |
           set +e
           cargo run --release --example native_replay --locked -- \
             "$BUYTEA_DIR/orchestrator.decoded.js" \
