@@ -350,7 +350,7 @@ pub(super) fn run_function<'a>(
     };
     calls.visit_function_body(body);
     let shapes = calls.shapes.summary();
-    let (function, call) = calls.switch_found.or(calls.fast_array).or(calls.found).with_context(|| {
+    let (function, call) = calls.fast_array.or(calls.switch_found).or(calls.found).with_context(|| {
         format!("the run function calls no dispatch loop with the machine; {shapes}")
     })?;
     let arguments = call
@@ -2903,7 +2903,7 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_call_preserves_switch_priority_over_fast_array_path() {
+    fn dispatch_call_prefers_fast_array_over_switch_decoy() {
         let source = forwarding_dispatch_source(
             "dispatch(m, regs, program); if (ready) { fast(m, regs, program); }",
         )
@@ -2920,7 +2920,7 @@ mod tests {
         let found = find(script).unwrap();
         let functions = functions(&found.body.statements);
         let run = run_function(script, &functions, found.run).unwrap();
-        assert_eq!(run.dispatch.function.id.as_ref().unwrap().name, "dispatch");
+        assert_eq!(run.dispatch.function.id.as_ref().unwrap().name, "fast");
     }
 
     #[test]
