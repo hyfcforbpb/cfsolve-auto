@@ -47,6 +47,8 @@ SHAPE_FIELDS = (
     "no_handler",
     "no_handler_opcode",
     "faults",
+    "fault_opcode",
+    "fault_kind",
     "too_many_paths",
     "depth_limited",
     "entry_pc",
