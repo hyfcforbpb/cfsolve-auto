@@ -272,6 +272,14 @@ struct Matcher<'t, 'a, 'helpers> {
 /// initializers, so they read and write nothing.
 fn visit_routine<'a>(visitor: &mut impl Visit<'a>, routine: Routine<'a>) {
     visitor.visit_formal_parameters(routine.parameters);
+    if let Some(initializer) = routine.initializer {
+        match initializer {
+            ForStatementInit::VariableDeclaration(declaration) => {
+                visitor.visit_variable_declaration(declaration);
+            }
+            init => visitor.visit_expression(init.as_expression().expect("an expression")),
+        }
+    }
     for statement in routine.statements {
         visitor.visit_statement(statement);
     }
@@ -788,6 +796,9 @@ impl<'a> Matcher<'_, 'a, '_> {
         let template = running(self.template, &body.statements, None).0;
         let (statements, completes) =
             running(self.script, actual.statements, Some(&self.dead.statements));
+        if actual.initializer.is_some() {
+            return false;
+        }
         match actual.returns {
             // The return follows the routine's statements if they can complete.
             Some(returned) if completes => {
