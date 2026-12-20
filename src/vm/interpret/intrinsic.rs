@@ -1068,6 +1068,20 @@ mod tests {
             let numeric_fn = native.declared("asNumber");
             eprintln!("DIAG: dynamic_converts(convert) = {}", dynamic_converts(&native, convert_fn));
             eprintln!("DIAG: numeric_conversion(asNumber) = {}", numeric_conversion(&native, numeric_fn));
+            // Granular dynamic_converts diagnostics
+            eprintln!("DIAG: converts(convert) = {}", converts(&native, convert_fn));
+            let t1 = CONVERT_PRIMITIVE.replace("var method = temporary =", "temporary =");
+            eprintln!("DIAG: dynamic_converts variant1 (no var method) = {}", pattern::matches(
+                &pattern::template(&t1), native.script, convert_fn, &pattern::binary_helpers(&native)).is_some());
+            let t2 = CONVERT_PRIMITIVE.replace("    var temporary;\n", "").replace("var method = temporary =", "var temporary =");
+            eprintln!("DIAG: dynamic_converts variant2 (no var temporary) = {}", pattern::matches(
+                &pattern::template(&t2), native.script, convert_fn, &pattern::binary_helpers(&native)).is_some());
+            // Check unproxies
+            let unproxy_fn = native.declared("unproxy");
+            eprintln!("DIAG: unproxies(unproxy) = {}", unproxies(&native, unproxy_fn));
+            // Check standard_function for numberBinding
+            let nb = binding(&native, "numberBinding");
+            eprintln!("DIAG: standard_function(numberBinding, Number) = {}", standard_function(&native, nb, "Number"));
             // Check negates_template with the rewritten template
             if let Some(ref codes) = codes {
                 let template = operator_template(NEGATE, codes);
