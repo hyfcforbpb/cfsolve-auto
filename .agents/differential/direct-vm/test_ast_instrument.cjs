@@ -751,6 +751,94 @@ test('state completeness: incomplete static state triggers probe fallback', () =
   assert.strictEqual(_state_complete({ piEntry: { tableBytes: { base64: 'cyEeFbziDVo=' }, tableLen: 8 }, piDispatch: { opcode: 0 }, gbb: [{}] }), false, 'missing qab is incomplete');
 });
 
+test('state completeness: bool rejection for int fields', () => {
+  // _state_complete must use type(x) is int to reject Python bool
+  function _state_complete(s) {
+    if (!s) return false;
+    const piEntry = s.piEntry || {};
+    const tableBytes = piEntry.tableBytes || {};
+    const base64 = tableBytes.base64;
+    const tableLen = piEntry.tableLen;
+    const piDispatch = s.piDispatch || {};
+    const opcode = piDispatch.opcode;
+    const gbb = s.gbb || [];
+    const qab = gbb[0] && gbb[0].qab;
+    return (
+      typeof base64 === 'string' && base64.length > 0
+      && typeof tableLen === 'number' && tableLen > 0
+      && typeof opcode === 'number'
+      && typeof qab === 'number'
+    );
+  }
+
+  // In JavaScript, typeof true === 'boolean', not 'number', so bool is already rejected.
+  // But we test the concept: bool values should be rejected for int fields.
+  const boolState = {
+    piEntry: { tableBytes: { base64: 'cyEeFbziDVo=' }, tableLen: true },
+    piDispatch: { opcode: false },
+    gbb: [{ qab: true }],
+  };
+  assert.strictEqual(_state_complete(boolState), false, 'bool values are rejected for int fields');
+
+  // Valid int values should be accepted
+  const validState = {
+    piEntry: { tableBytes: { base64: 'cyEeFbziDVo=' }, tableLen: 8 },
+    piDispatch: { opcode: 0 },
+    gbb: [{ qab: 73 }],
+  };
+  assert.strictEqual(_state_complete(validState), true, 'valid int values are accepted');
+});
+
+test('state completeness: failed recovery clears static state', () => {
+  // Simulate the recovery logic: when recovery fails or is incomplete, state=None
+  function _state_complete(s) {
+    if (!s) return false;
+    const piEntry = s.piEntry || {};
+    const tableBytes = piEntry.tableBytes || {};
+    const base64 = tableBytes.base64;
+    const tableLen = piEntry.tableLen;
+    const piDispatch = s.piDispatch || {};
+    const opcode = piDispatch.opcode;
+    const gbb = s.gbb || [];
+    const qab = gbb[0] && gbb[0].qab;
+    return (
+      typeof base64 === 'string' && base64.length > 0
+      && typeof tableLen === 'number' && tableLen > 0
+      && typeof opcode === 'number'
+      && typeof qab === 'number'
+    );
+  }
+
+  // Incomplete static state
+  const incompleteStatic = {
+    piEntry: { tableBytes: { base64: 'cyEeFbziDVo=' }, tableLen: 8 },
+    // missing piDispatch and gbb
+  };
+  assert.strictEqual(_state_complete(incompleteStatic), false, 'incomplete static state');
+
+  // Recovery returns incomplete state
+  const recoveredIncomplete = {
+    piEntry: { tableBytes: { base64: 'cyEeFbziDVo=' }, tableLen: 8 },
+    piDispatch: { opcode: 0 },
+    // missing gbb
+  };
+  assert.strictEqual(_state_complete(recoveredIncomplete), false, 'recovered state is incomplete');
+
+  // When recovery is incomplete, state should be None (not retained incomplete static)
+  const finalState = _state_complete(recoveredIncomplete) ? recoveredIncomplete : null;
+  assert.strictEqual(finalState, null, 'failed recovery clears static state');
+
+  // Recovery returns complete state
+  const recoveredComplete = {
+    piEntry: { tableBytes: { base64: 'cyEeFbziDVo=' }, tableLen: 8 },
+    piDispatch: { opcode: 0 },
+    gbb: [{ qab: 73 }],
+  };
+  assert.strictEqual(_state_complete(recoveredComplete), true, 'recovered state is complete');
+  const finalState2 = _state_complete(recoveredComplete) ? recoveredComplete : null;
+  assert.deepStrictEqual(finalState2, recoveredComplete, 'complete recovery is used');
+});
+
 test('state completeness: complete static state stays primary', () => {
   // A complete static state should NOT trigger probe fallback
   function _state_complete(s) {

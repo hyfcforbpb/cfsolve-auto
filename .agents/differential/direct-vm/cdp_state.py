@@ -160,6 +160,7 @@ def main():
 
     # Check if the static state is complete (has all required snapshot fields).
     # Incomplete static states must fall back to probe, not just null states.
+    # Use type(x) is int to reject Python bool (which is a subclass of int).
     def _state_complete(s):
         if not s:
             return False
@@ -173,9 +174,9 @@ def main():
         qab = gbb[0].get("qab") if gbb else None
         return (
             isinstance(base64, str) and len(base64) > 0
-            and isinstance(table_len, int) and table_len > 0
-            and isinstance(opcode, int)
-            and isinstance(qab, int)
+            and type(table_len) is int and table_len > 0
+            and type(opcode) is int
+            and type(qab) is int
         )
 
     # RUNTIME FALLBACK: when static mode yields no state OR an incomplete state,
@@ -205,7 +206,14 @@ def main():
             # Sanitize subprocess output: do NOT forward raw state to our stdout.
             if proc.returncode == 0 and state_path.exists():
                 identified = json.loads(state_path.read_text(encoding="utf-8"))
-                state = identified.get("state")
+                recovered_state = identified.get("state")
+                # Revalidate the recovered state with _state_complete before projection.
+                # If recovery is empty/fails/incomplete, set state=None instead of
+                # retaining incomplete static state.
+                if _state_complete(recovered_state):
+                    state = recovered_state
+                else:
+                    state = None
             else:
                 # runtime-identify failed (oracle_not_reached or error); state stays None.
                 state = None
