@@ -224,15 +224,52 @@ class TestFindRealGbbEntry:
 
     def test_selected_gbb_uses_nearest_subsequent_matching_call(self):
         result = find_real_gbb_entry(_trace_with_selected_dispatch())
+        assert result["opcode"] == 206
+        assert result["opcode_site"] == 101
+
+    def test_latest_unpaired_gbb_does_not_hide_earlier_valid_pair(self):
+        trace = _trace_with_selected_dispatch()
+        trace["events"].append({
+            "t": "caller", "name": "tV", "site": 198599, "args": [
+                "object", {"type": "[object Uint8Array]", "length": 40888, "base64": "OkPs9lPtkLA="},
+                200, 8, 190, False,
+            ],
+        })
+        result = find_real_gbb_entry(trace)
+        assert result["valid"] is True
+        assert result["pc_transitions"] == [90, 133, 200]
+        assert result["opcode"] == 206
+        assert result["opcode_site"] == 101
+
+    def test_nested_caller_path_binds_outer_gbb_to_inner_dispatch(self):
+        trace = {"events": [
+            {"t": "caller", "name": "tV", "site": 198599, "args": [
+                "object", {"type": "[object Uint8Array]", "length": 40888, "base64": "OkPs9lPtkLA="},
+                90, 38791, 190, False,
+            ]},
+            {"t": "call", "table": "wH", "opcode": 81, "site": 202,
+             "caller": "go", "callerPath": ["tV", "go"], "elementKind": "functions"},
+        ]}
+        result = find_real_gbb_entry(trace)
+        assert result["valid"] is True
+        assert result["gbb_caller_name"] == "tV"
         assert result["opcode"] == 81
-        assert result["opcode_site"] == 202
+
+    def test_no_valid_qab_dispatch_pair_fails_closed(self):
+        trace = _trace_with_selected_dispatch()
+        for event in trace["events"]:
+            if event["t"] == "caller":
+                event["args"][4] = 999
+        result = find_real_gbb_entry(trace)
+        assert result["valid"] is False
+        assert result["reason"] == "no_valid_gbb_dispatch_pair"
 
 
 class TestOfflineCorrectedCapture:
     def test_observed_opcode_wins_over_mismatched_first_source_literal(self):
-        source = "var x = (0, wH[206])(machine); var y = (0, wH[81])(machine);"
+        source = "var x = (0, wH[99])(machine); var y = (0, wH[81])(machine);"
         snapshot = corrected_hybrid_capture(_trace_with_selected_dispatch(), source)
-        assert snapshot.opcode == 81
+        assert snapshot.opcode == 206
         assert snapshot.has_pc_transitions() is True
 
     def test_single_dispatch_capture_needs_no_cdp(self):
@@ -246,7 +283,7 @@ class TestOfflineCorrectedCapture:
             if event["t"] == "call":
                 event.pop("opcode")
         with pytest.raises(HybridV3Error) as caught:
-            corrected_hybrid_capture(trace, " " * 202 + "(0, wH[SQ])(machine);")
+            corrected_hybrid_capture(trace, " " * 101 + "(0, wH[SQ])(machine);")
         assert caught.value.code == "cdp_required"
         assert caught.value.detail == {"reason": "non_literal_dispatch"}
 
@@ -255,7 +292,7 @@ class TestOfflineCorrectedCapture:
         for event in trace["events"]:
             if event["t"] == "call":
                 event.pop("opcode")
-        source = "(0, wH[206])(machine);" + " " * (202 - len("(0, wH[206])(machine);")) + "(0, wH[SQ])(machine);"
+        source = " " * 101 + "(0, wH[SQ])(machine);" + " " * (202 - 101 - len("(0, wH[SQ])(machine);")) + "(0, wH[81])(machine);"
         observed = {}
 
         def fake_debugger(ws_url, orchestrator, table, target_url, *, dispatch_offset=None):
@@ -265,7 +302,7 @@ class TestOfflineCorrectedCapture:
         monkeypatch.setattr("cdp_hybrid_v3.capture_opcode_from_debugger", fake_debugger)
         snapshot = corrected_hybrid_capture(trace, source, "ws://offline.invalid")
         assert snapshot.opcode == 81
-        assert observed["offset"] == 202
+        assert observed["offset"] == 101
 
     def test_cli_literal_trace_does_not_connect_to_cdp(self, tmp_path: Path):
         trace_path = tmp_path / "trace.json"
@@ -279,7 +316,7 @@ class TestOfflineCorrectedCapture:
             capture_output=True, text=True, timeout=10, check=False,
         )
         assert result.returncode == 0, result.stderr
-        assert json.loads(output_path.read_text(encoding="utf-8"))["opcode"] == 81
+        assert json.loads(output_path.read_text(encoding="utf-8"))["opcode"] == 206
 
 
 # ---------------------------------------------------------------------------

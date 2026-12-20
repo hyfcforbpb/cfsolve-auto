@@ -221,46 +221,60 @@ def find_real_gbb_entry(trace: dict[str, Any]) -> dict[str, Any]:
     if not best_table:
         return {"valid": False, "reason": "no_dispatch_table"}
 
-    table_callers = set(c.get("caller") for c in by_table[best_table])
+    def caller_names(call: dict[str, Any]) -> set[str]:
+        path = call.get("callerPath")
+        names = path if isinstance(path, list) else []
+        return {name for name in [*names, call.get("caller")] if isinstance(name, str)}
 
-    # Find the GBB caller event with large typed-array program bytes
-    best_gbb = None
-    best_gbb_index = None
-    best_program_len = 0
+    table_callers = set().union(*(caller_names(c) for c in by_table[best_table]))
 
-    for event_index, c in enumerate(events):
-        if c.get("t") != "caller":
+    # A large trailing invocation is not evidence unless it has a valid qab and
+    # a subsequent dispatch. Select the earliest complete pair in trace order.
+    selected = None
+    for event_index, candidate in enumerate(events):
+        if candidate.get("t") != "caller" or candidate.get("name") not in table_callers:
             continue
-        name = c.get("name", "")
-        if name not in table_callers:
+        args = candidate.get("args", [])
+        program = next((
+            arg for arg in args
+            if isinstance(arg, dict)
+            and arg.get("type") in ("[object Uint8Array]", "Uint8Array")
+            and type(arg.get("length")) is int
+            and arg["length"] > 100
+            and isinstance(arg.get("base64"), str)
+            and arg["base64"]
+        ), None)
+        if program is None:
             continue
-        args = c.get("args", [])
-        for a in args:
-            if isinstance(a, dict) and a.get("type") in ("[object Uint8Array]", "Uint8Array"):
-                length = a.get("length", 0)
-                if length > 100 and length >= best_program_len:
-                    best_program_len = length
-                    best_gbb = c
-                    best_gbb_index = event_index
+        qab = None
+        if len(args) > 4 and type(args[4]) is int and 0 <= args[4] <= 255:
+            qab = args[4]
+        elif len(args) <= 4:
+            qab = extract_gab_from_caller(candidate)
+        if qab is None:
+            continue
+        gbb_name = candidate.get("name")
+        dispatch = next((
+            event for event in events[event_index + 1:]
+            if event.get("t") == "call"
+            and event.get("table") == best_table
+            and gbb_name in caller_names(event)
+        ), None)
+        if dispatch is not None:
+            selected = (candidate, program, qab, dispatch)
+            break
 
-    if not best_gbb:
-        return {"valid": False, "reason": "no_gbb_with_program_bytes"}
+    if selected is None:
+        return {"valid": False, "reason": "no_valid_gbb_dispatch_pair"}
 
-    # Extract program bytes and qab from the GBB entry
-    args = best_gbb.get("args", [])
-    program_b64 = None
-    program_len = 0
-    qab = None
+    best_gbb, program, qab, dispatch = selected
+    program_b64 = program["base64"]
+    program_len = program["length"]
     pc_values = []
     key_values = []
 
-    for a in args:
-        if isinstance(a, dict) and a.get("type") in ("[object Uint8Array]", "Uint8Array"):
-            if a.get("length", 0) > 100:
-                program_b64 = a.get("base64")
-                program_len = a["length"]
-
-    # Collect PC and key transitions from all invocations of the same caller
+    # Retain all observations for diagnostics; the opcode remains bound to the
+    # selected invocation's nearest subsequent matching dispatch above.
     gbb_name = best_gbb.get("name", "")
     gbb_site = best_gbb.get("site", 0)
     for c in callers:
@@ -270,22 +284,6 @@ def find_real_gbb_entry(trace: dict[str, Any]) -> dict[str, Any]:
                 pc_values.append(int(c_args[2]))
             if len(c_args) > 3 and isinstance(c_args[3], (int, float)):
                 key_values.append(int(c_args[3]))
-            if len(c_args) > 4 and isinstance(c_args[4], (int, float)) and not isinstance(c_args[4], bool):
-                if 0 <= c_args[4] <= 255:
-                    qab = int(c_args[4])
-
-    # Fallback qab extraction
-    if qab is None:
-        qab = extract_gab_from_caller(best_gbb)
-
-    dispatch = next((
-        event for event in events[best_gbb_index + 1:]
-        if event.get("t") == "call"
-        and event.get("table") == best_table
-        and event.get("caller") == gbb_name
-    ), None)
-    if dispatch is None:
-        return {"valid": False, "reason": "no_dispatch_for_selected_gbb"}
     opcode = dispatch.get("opcode")
     if type(opcode) is not int or not 0 <= opcode <= 255:
         opcode = None
