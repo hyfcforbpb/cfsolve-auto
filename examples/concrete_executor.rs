@@ -324,7 +324,7 @@ fn walk_bounded(
 fn summarize_step(
     index: usize,
     instruction: &Instruction,
-    expected_first_opcode: u8,
+    _expected_first_opcode: u8,
 ) -> StepSummary {
     let (exit, next_pc, next_key, unfollowed_reason_kind) = match instruction.paths.first() {
         Some(Path { exit, .. }) => match exit {

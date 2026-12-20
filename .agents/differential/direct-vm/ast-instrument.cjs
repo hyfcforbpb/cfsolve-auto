@@ -165,6 +165,45 @@ function instrument(source) {
     });
   }
 
+  // --- sendAnchor: wrap xhr.send(payload) to capture payload field shapes ---
+  // We look for CallExpression nodes where the callee is a MemberExpression
+  // with property name 'send'. The first argument is the payload object.
+  // This is a structural discovery that works on renamed identifiers.
+  const acorn = require('acorn');
+  const ast = acorn.parse(source, { ecmaVersion: 2020, sourceType: 'script' });
+  const sendCalls = [];
+  function walk(node) {
+    if (!node || typeof node !== 'object') return;
+    if (node.type === 'CallExpression' &&
+        node.callee.type === 'MemberExpression' &&
+        node.callee.property.type === 'Identifier' &&
+        node.callee.property.name === 'send' &&
+        node.arguments.length >= 1) {
+      sendCalls.push(node);
+    }
+    for (const key of Object.keys(node)) {
+      if (key === 'type' || key === 'start' || key === 'end') continue;
+      const child = node[key];
+      if (Array.isArray(child)) {
+        for (const c of child) walk(c);
+      } else {
+        walk(child);
+      }
+    }
+  }
+  walk(ast);
+  // Wrap the first send call's argument to record the payload shape.
+  if (sendCalls.length > 0) {
+    const sendCall = sendCalls[0];
+    const arg = sendCall.arguments[0];
+    const argText = source.slice(arg.start, arg.end);
+    edits.push({
+      start: arg.start,
+      end: arg.end,
+      text: `(window.__vmState.recordSendAnchor(${argText}),${argText})`,
+    });
+  }
+
   // Merge static edits with probe edits on ORIGINAL source. For same zero-width
   // body-start offset, concatenate hook statements directly. For same replacement
   // range (index), join the two wrapper texts with `,` so both recorders execute

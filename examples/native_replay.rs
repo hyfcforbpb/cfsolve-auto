@@ -6,6 +6,8 @@ use std::{env, fs, process::ExitCode};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use cfsolve::challenge::program::PreparedSession;
+use cfsolve::js::JsValue;
 use cfsolve::script::Source;
 use cfsolve::vm::{Cause, Exit, Instruction, Machine, Path, Position};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -190,6 +192,21 @@ struct ReplaySummary {
     decoded_instructions: usize,
     instructions: Vec<InstructionSummary>,
     prefix: Option<PrefixOutcome>,
+    payload: Option<PayloadSummary>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct PayloadSummary {
+    field_count: usize,
+    fields: Vec<PayloadField>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct PayloadField {
+    index: usize,
+    #[serde(rename = "type")]
+    field_type: String,
+    source: String,
 }
 
 #[derive(Debug)]
@@ -303,6 +320,11 @@ fn replay() -> std::result::Result<ReplaySummary, (Stage, FailureSummary)> {
                 .map_or(0, |fallback| fallback.instructions.len())
     });
 
+    // Extract payload field shapes from the backward recovery, if available.
+    // This is maintenance-only: we serialize only index/type/source, never
+    // raw field values or expression text.
+    let payload = extract_payload_summary(&source);
+
     Ok(ReplaySummary {
         source_sha256: snapshot.artifact.sha256,
         program_bytes: program.len(),
@@ -315,7 +337,94 @@ fn replay() -> std::result::Result<ReplaySummary, (Stage, FailureSummary)> {
         decoded_instructions,
         instructions,
         prefix: prefix_outcome,
+        payload,
     })
+}
+
+/// Extract payload field shapes from the source's backward recovery.
+/// Returns None if no complete payload template is found.
+fn extract_payload_summary(source: &Source) -> Option<PayloadSummary> {
+    // We need a PreparedSession to access the payload fields. The iframe_url
+    // is not used for payload extraction, so we pass a dummy URL.
+    let iframe_url = url::Url::parse("https://challenge.buytea.xyz/resources/js-protected").ok()?;
+    let session = PreparedSession::try_new(source, &iframe_url).ok()?;
+    let fields = &session.program().payload_fields;
+    if fields.is_empty() {
+        return None;
+    }
+    let payload_fields: Vec<PayloadField> = fields
+        .iter()
+        .enumerate()
+        .map(|(index, field)| {
+            let field_type = infer_field_type(field);
+            let source = infer_field_source(field);
+            PayloadField {
+                index,
+                field_type,
+                source,
+            }
+        })
+        .collect();
+    Some(PayloadSummary {
+        field_count: payload_fields.len(),
+        fields: payload_fields,
+    })
+}
+
+/// Infer the field type from its bootstrap value or expression text.
+fn infer_field_type(field: &cfsolve::challenge::payload::Field) -> String {
+    // If we have a bootstrap value, use its type.
+    if let Some(value) = &field.bootstrap_value {
+        return match value {
+            JsValue::String(_) => "string".to_owned(),
+            JsValue::Number(_) => "number".to_owned(),
+            JsValue::Bool(_) => "boolean".to_owned(),
+            JsValue::Null => "null".to_owned(),
+            JsValue::Undefined => "undefined".to_owned(),
+            JsValue::Object(_) => "object".to_owned(),
+            JsValue::Array(_) => "array".to_owned(),
+        };
+    }
+    // Otherwise infer from the expression text.
+    let text = field.text.trim();
+    if text.starts_with('"') || text.starts_with('\'') || text.starts_with('`') {
+        "string".to_owned()
+    } else if text.parse::<f64>().is_ok() {
+        "number".to_owned()
+    } else if text == "true" || text == "false" {
+        "boolean".to_owned()
+    } else if text == "null" {
+        "null".to_owned()
+    } else if text == "undefined" {
+        "undefined".to_owned()
+    } else if text.starts_with('[') {
+        "array".to_owned()
+    } else if text.starts_with('{') {
+        "object".to_owned()
+    } else if text.contains("function") || text.contains("=>") {
+        "function".to_owned()
+    } else {
+        "unknown".to_owned()
+    }
+}
+
+/// Infer the field source from its expression text.
+fn infer_field_source(field: &cfsolve::challenge::payload::Field) -> String {
+    let text = field.text.trim();
+    if text.contains("challenge_type") || text.contains("chlPage") {
+        "challenge_type".to_owned()
+    } else if text.contains("timestamp") || text.contains("Date.now") || text.contains("started") {
+        "timestamp".to_owned()
+    } else if text.contains("opaque") {
+        "opaque".to_owned()
+    } else if text.contains("vm.factory") || text.contains("vm.") {
+        "vm_call".to_owned()
+    } else if text.starts_with('"') || text.starts_with('\'') || text.parse::<f64>().is_ok()
+        || text == "true" || text == "false" || text == "null" || text == "undefined" {
+        "constant".to_owned()
+    } else {
+        "unknown".to_owned()
+    }
 }
 
 struct Options {

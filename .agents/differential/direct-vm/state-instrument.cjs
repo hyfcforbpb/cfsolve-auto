@@ -200,6 +200,39 @@ const RECORDER = `(function(){
       S.pRDispatch = { opcode: f5one, keyReg: snap(f6,0) };
     } catch(e){}
   };
+
+  // --- sendAnchor: capture payload field shapes at xhr.send(...) ---
+  // The payload is the first argument to xhr.send(). We record only the
+  // field count, types, and coarse provenance tags — never raw values.
+  S.sendAnchor = null;
+  S.recordSendAnchor = function(payload){
+    if (S.sendAnchor) return;
+    try {
+      if (!payload || typeof payload !== 'object') return;
+      var fields = [];
+      var keys = Object.keys(payload);
+      for (var i = 0; i < keys.length; i++) {
+        var k = keys[i];
+        var v = payload[k];
+        var t = typeof v;
+        // Map JS typeof to our enum.
+        var type = 'unknown';
+        if (t === 'string') type = 'string';
+        else if (t === 'number') type = 'number';
+        else if (t === 'boolean') type = 'boolean';
+        else if (t === 'function') type = 'function';
+        else if (t === 'undefined') type = 'undefined';
+        else if (v === null) type = 'null';
+        else if (Array.isArray(v)) type = 'array';
+        else if (t === 'object') type = 'object';
+        // Coarse provenance: we cannot know the true source from the live
+        // object, so we emit 'unknown' for every field. The native side
+        // derives provenance from the backward-recovery expression text.
+        fields.push({ type: type, source: 'unknown' });
+      }
+      S.sendAnchor = { payload: { fields: fields } };
+    } catch(e){}
+  };
 })();
 `;
 
