@@ -200,7 +200,7 @@ function instrument(source) {
     edits.push({
       start: arg.start,
       end: arg.end,
-      text: `(window.__vmState.recordSendAnchor(${argText}),${argText})`,
+      text: `window.__vmState.recordSendAnchor(${argText})`,
     });
   }
 

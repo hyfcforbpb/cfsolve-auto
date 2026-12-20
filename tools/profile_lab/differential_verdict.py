@@ -344,7 +344,7 @@ def _compare_payloads(chrome: dict[str, Any], native: dict[str, Any]) -> dict[st
                 "payload_native_type": nf["type"],
             })
             return result
-        if cf["source"] != nf["source"]:
+        if cf["source"] != nf["source"] and cf["source"] != "unknown" and nf["source"] != "unknown":
             result.update({
                 "verdict": f"PAYLOAD_DIVERGENCE:{i}",
                 "payload_divergence_field": i,

@@ -372,7 +372,7 @@ fn extract_payload_summary(source: &Source) -> Option<PayloadSummary> {
 }
 
 /// Infer the field type from its bootstrap value or expression text.
-fn infer_field_type(field: &cfsolve::challenge::payload::Field) -> String {
+fn infer_field_type(field: &cfsolve::challenge::Field) -> String {
     // If we have a bootstrap value, use its type.
     if let Some(value) = &field.bootstrap_value {
         return match value {
@@ -409,7 +409,7 @@ fn infer_field_type(field: &cfsolve::challenge::payload::Field) -> String {
 }
 
 /// Infer the field source from its expression text.
-fn infer_field_source(field: &cfsolve::challenge::payload::Field) -> String {
+fn infer_field_source(field: &cfsolve::challenge::Field) -> String {
     let text = field.text.trim();
     if text.contains("challenge_type") || text.contains("chlPage") {
         "challenge_type".to_owned()

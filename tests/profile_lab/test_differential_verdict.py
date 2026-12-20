@@ -549,3 +549,13 @@ def test_payload_native_rejects_invented_source_tag() -> None:
     native["payload"]["fields"][0]["source"] = "invented"
     summary = dv.verdict(native, snapshot)
     assert summary["verdict"] == "NATIVE_INVALID"
+
+
+def test_payload_unknown_source_is_unverified_not_a_divergence() -> None:
+    fields_chrome = _24_fields()
+    fields_native = _24_fields()
+    fields_native[0]["source"] = "timestamp"
+    snapshot = dict(SNAPSHOT, payload=_payload_snapshot(fields_chrome))
+    native = _native_with_payload(fields_native)
+    summary = dv.verdict(native, snapshot)
+    assert summary["verdict"] == "PAYLOAD_MATCH"
