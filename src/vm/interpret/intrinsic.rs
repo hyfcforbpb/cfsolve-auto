@@ -217,6 +217,18 @@ fn dynamic_converts(session: &Session<'_>, function: &Function<'_>) -> bool {
 }
 
 fn numeric_conversion(session: &Session<'_>, function: &Function<'_>) -> bool {
+    // Check for direct +value conversion (no bigint branch)
+    if pattern::matches(
+        &pattern::template("function numeric(value) { return +value; }"),
+        session.script,
+        function,
+        &pattern::binary_helpers(session),
+    )
+    .is_some()
+    {
+        return true;
+    }
+    // Check for bigint-aware conversion with $number capture
     let Some(captures) = pattern::matches(
         &pattern::template(NUMERIC_PRIMITIVE),
         session.script,
