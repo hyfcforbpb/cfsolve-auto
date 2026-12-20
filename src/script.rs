@@ -4,7 +4,7 @@ use anyhow::{Result, anyhow};
 use self_cell::self_cell;
 
 use crate::js::ast::{ParsedScript, Script};
-use crate::vm::{Definition, Listing, Machine};
+use crate::vm::{Definition, Listing, Machine, Position};
 
 /// The VM a script defines, or why recovery failed. Recovery runs with the parse because the
 /// definition borrows the tree; the error surfaces only when the VM is requested.
@@ -56,5 +56,12 @@ impl Source {
     /// uses separate settings; see [`crate::stage2::analysis::analyze()`].
     pub fn disassemble(&self, program: &[u8]) -> Result<Listing> {
         self.machine()?.disassemble(program)
+    }
+
+    /// Disassembles from a captured initialization root without bypassing machine construction
+    /// or instruction decoding. The static entry remains a secondary root.
+    pub fn disassemble_from_entry(&self, program: &[u8], entry: Position) -> Result<Listing> {
+        self.machine()?
+            .disassemble_from_entry(program, entry, &[], &[])
     }
 }

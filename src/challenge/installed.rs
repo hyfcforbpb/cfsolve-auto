@@ -18,7 +18,7 @@ use crate::listing::fold::{Frame, Known};
 use crate::listing::query;
 use crate::script::Source;
 use crate::vm::key_factory::{KeyFactoryError, ProbeEvidence};
-use crate::vm::{self, Cause, Constant, Effect, Exit, Listing, Term};
+use crate::vm::{self, Cause, Constant, Effect, Exit, Listing, Position, Term};
 
 mod audit;
 
@@ -419,6 +419,18 @@ fn callee_name(frame: &Frame<Held>, callee: &Term) -> String {
 /// `target_name` is the window global name to collect diagnostics for (e.g. the key transform).
 pub fn read(source: &Source, program: &[u8], target_name: &str) -> Result<Installed> {
     let listing = source.disassemble(program)?;
+    read_listing(&listing, target_name, &Options::new(), program)
+}
+
+/// Recovers installed values using a captured initialization root. The machine, complete program,
+/// and all normal decoder and installation validation remain mandatory.
+pub fn read_from_entry(
+    source: &Source,
+    program: &[u8],
+    target_name: &str,
+    entry: Position,
+) -> Result<Installed> {
+    let listing = source.disassemble_from_entry(program, entry)?;
     read_listing(&listing, target_name, &Options::new(), program)
 }
 
@@ -1115,6 +1127,41 @@ mod tests {
             installed.target_rejection,
             Some(TargetRejection::UnknownCallee { .. })
         ));
+    }
+
+    #[test]
+    fn target_literal_is_not_a_factory() {
+        let mut effects = window_setup();
+        effects.push(window_set(text("target"), text("not a factory")));
+        let listing = listing_with(vec![instruction_at(0, effects)], 0);
+        let installed = read_listing(&listing, "target", &Options::new(), &[]).unwrap();
+
+        assert!(!installed.built.contains_key("target"));
+        assert!(!installed.legacy_built.contains_key("target"));
+        assert_eq!(
+            installed.target_rejection,
+            Some(TargetRejection::NotFactory {
+                target: "target".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn target_empty_array_is_not_a_factory() {
+        let mut effects = window_setup();
+        effects.push(Effect::Let(0, Term::Array(Vec::new())));
+        effects.push(window_set(text("target"), Term::Temp(0)));
+        let listing = listing_with(vec![instruction_at(0, effects)], 0);
+        let installed = read_listing(&listing, "target", &Options::new(), &[]).unwrap();
+
+        assert!(!installed.built.contains_key("target"));
+        assert!(!installed.legacy_built.contains_key("target"));
+        assert_eq!(
+            installed.target_rejection,
+            Some(TargetRejection::NotFactory {
+                target: "target".into(),
+            })
+        );
     }
 
     // ── Installation diagnostics — format tests ──────────────────────────

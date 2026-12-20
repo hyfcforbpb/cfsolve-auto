@@ -256,4 +256,43 @@ mod tests {
             Expression::Identifier(name) if name.name == "program"
         ));
     }
+
+    #[test]
+    fn captured_entry_replaces_the_static_initialization_root() {
+        let parsed = ParsedScript::parse(
+            "t",
+            "function f(O) { \
+               class M { constructor() { \
+                 this.regs = {}; var regs = this.regs; \
+                 this.mask = 0; this.pcField = 0; this.keyField = 1; \
+                 this.programField = 2; this.cellsField = 3; \
+                 regs.G = this.pcField; regs.I = this.keyField; \
+               } } \
+               var IY = [(m) => { m.answer = 23; }]; \
+               function run(m, pc, key, cells) { \
+                 var regs, index, program; \
+                 regs = m.R; index = m.P; \
+                 write(regs, m.C, cells); \
+                 program = read(regs, index); \
+                 dispatch(m, regs, program); \
+               } \
+               function dispatch(m, regs, program) { \
+                 for (;;) { (0, IY[program])(m); } \
+               } \
+               function read(regs, index) { return regs[index]; } \
+               function write(regs, index, value) { regs[index] = value; } \
+               O.vlJM8 = function(p) { return run(new M(p), 0, 238, []); }; \
+             }",
+        )
+        .unwrap();
+        let definition = Definition::from_script(parsed.script()).unwrap();
+        let machine = Machine::try_new(&definition).unwrap();
+        let captured = Position::new(1, 17);
+        let listing = machine
+            .disassemble_from_entry(&[0, 0], captured, &[], &[])
+            .unwrap();
+        assert_eq!(listing.functions.first(), Some(&captured));
+        assert_eq!(listing.instructions[&1].key, 17);
+        assert!(listing.instructions.contains_key(&0));
+    }
 }
