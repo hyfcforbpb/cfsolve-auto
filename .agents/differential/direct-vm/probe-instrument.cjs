@@ -196,14 +196,26 @@ function wrapDetachedCall(source, call, enclosingFnName) {
   };
 }
 
+// Get the function name for a node: named functions keep id.name; anonymous
+// FunctionExpression/ArrowFunctionExpression get `fn_${node.start}`.
+function fnNameFor(node) {
+  if (node.type === 'FunctionDeclaration' && node.id) return node.id.name;
+  if (node.type === 'FunctionExpression' && node.id) return node.id.name;
+  if (node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression') {
+    return `fn_${node.start}`;
+  }
+  return null;
+}
+
 // Find candidate entry functions (containing `new <Class>(...)`) and caller
 // functions (with a length guard) and inject entry/caller probes at body start.
 function candidateHooks(source, ast) {
   const hooks = [];
   function walk(node, fnStack) {
     if (!node || typeof node.type !== 'string') return;
-    if (node.type === 'FunctionDeclaration' && node.id) {
-      fnStack = fnStack.concat([{ name: node.id.name, node }]);
+    const fnName = fnNameFor(node);
+    if (fnName) {
+      fnStack = fnStack.concat([{ name: fnName, node }]);
     }
     for (const key of Object.keys(node)) {
       if (['start', 'end', 'type', 'loc', 'range'].includes(key)) continue;
@@ -216,11 +228,14 @@ function candidateHooks(source, ast) {
     }
   }
   // Collect function declarations with new <Class> (entry candidates) and length
-  // guard (caller candidates).
+  // guard (caller candidates). Include FunctionDeclaration, FunctionExpression,
+  // and ArrowFunctionExpression.
   const fns = [];
   (function collect(n) {
     if (!n || typeof n.type !== 'string') return;
-    if (n.type === 'FunctionDeclaration' && n.id) fns.push(n);
+    if (n.type === 'FunctionDeclaration' || n.type === 'FunctionExpression' || n.type === 'ArrowFunctionExpression') {
+      fns.push(n);
+    }
     for (const k of Object.keys(n)) {
       if (['start', 'end', 'type', 'loc', 'range'].includes(k)) continue;
       const v = n[k];
@@ -259,16 +274,46 @@ function candidateHooks(source, ast) {
       }
     })(fn.body);
     if (hasNew) {
-      hooks.push({
-        offset: fn.body.start + 1,
-        text: `try{window.__vmProbe.recordEntry(${JSON.stringify(fn.id.name)},${fn.start},arguments);}catch(e){}`,
-      });
+      const fnName = fnNameFor(fn);
+      // Build formal-parameter array for recordEntry/recordCaller. ArrowFunctionExpression
+      // has no own `arguments`, so we pass [input, options] (Identifier params; use
+      // undefined for non-Identifier positions) instead of `arguments`.
+      const params = fn.params || [];
+      const paramArray = params.map((p) => (p.type === 'Identifier' ? p.name : 'undefined')).join(',');
+      // ArrowFunctionExpression may have an expression body (not BlockStatement).
+      // For expression bodies, replace the whole body with a sequence expression
+      // that records the entry and returns the original expression result.
+      if (fn.body.type === 'BlockStatement') {
+        hooks.push({
+          offset: fn.body.start + 1,
+          text: `try{window.__vmProbe.recordEntry(${JSON.stringify(fnName)},${fn.start},[${paramArray}]);}catch(e){}`,
+        });
+      } else {
+        // Expression body: replace with (recordEntry(...), originalExpression)
+        hooks.push({
+          start: fn.body.start,
+          end: fn.body.end,
+          text: `(window.__vmProbe.recordEntry(${JSON.stringify(fnName)},${fn.start},[${paramArray}]),${source.slice(fn.body.start, fn.body.end)})`,
+        });
+      }
     }
     if (hasLengthGuard) {
-      hooks.push({
-        offset: fn.body.start + 1,
-        text: `try{window.__vmProbe.recordCaller(${JSON.stringify(fn.id.name)},${fn.start},arguments);}catch(e){}`,
-      });
+      const fnName = fnNameFor(fn);
+      const params = fn.params || [];
+      const paramArray = params.map((p) => (p.type === 'Identifier' ? p.name : 'undefined')).join(',');
+      if (fn.body.type === 'BlockStatement') {
+        hooks.push({
+          offset: fn.body.start + 1,
+          text: `try{window.__vmProbe.recordCaller(${JSON.stringify(fnName)},${fn.start},[${paramArray}]);}catch(e){}`,
+        });
+      } else {
+        // Expression body: replace with (recordCaller(...), originalExpression)
+        hooks.push({
+          start: fn.body.start,
+          end: fn.body.end,
+          text: `(window.__vmProbe.recordCaller(${JSON.stringify(fnName)},${fn.start},[${paramArray}]),${source.slice(fn.body.start, fn.body.end)})`,
+        });
+      }
     }
   }
   return hooks;
@@ -283,10 +328,9 @@ function buildEdits(source) {
   (function walk(n, fnName) {
     if (!n || typeof n.type !== 'string') return;
     let currentFn = fnName;
-    if (n.type === 'FunctionDeclaration' && n.id) {
-      currentFn = n.id.name;
-    } else if (n.type === 'FunctionExpression' && n.id) {
-      currentFn = n.id.name;
+    const fnNameForNode = fnNameFor(n);
+    if (fnNameForNode) {
+      currentFn = fnNameForNode;
     }
     const match = matchDetachedTableCall(n);
     if (match) {
@@ -306,7 +350,11 @@ function buildEdits(source) {
   // Add entry/caller candidate hooks.
   const hooks = candidateHooks(source, ast);
   for (const h of hooks) {
-    edits.push({ start: h.offset, end: h.offset, text: h.text });
+    if (h.offset !== undefined) {
+      edits.push({ start: h.offset, end: h.offset, text: h.text });
+    } else {
+      edits.push({ start: h.start, end: h.end, text: h.text });
+    }
   }
 
   return edits;

@@ -290,3 +290,43 @@ test('fails oracle_not_reached when no valid program bytes in machine fields', (
     return true;
   });
 });
+
+test('anonymous dispatch execution produces caller events and recovery works', () => {
+  // Anonymous FunctionExpression and ArrowFunctionExpression get fn_${node.start}
+  // names, so caller events exist and recovery works.
+  const source = [
+    'var handlers = new Array();',
+    'var program = new Uint8Array([17, 34, 51, 68]);',
+    'var executionLog = [];',
+    'function Machine(key) { this.key = key; this.da = program; }',
+    'handlers.push(function (machine) { executionLog.push("h:" + machine.key); });',
+    'handlers.push(function (machine) { executionLog.push("unused"); });',
+    // Anonymous FunctionExpression with length guard (caller candidate)
+    'var runVM = function(pc, machine, bytes, qab, extra) {',
+    '  if (bytes.length === 0) return "empty";',
+    '  (pc, handlers[0])(machine);',
+    '  return qab;',
+    '};',
+    // ArrowFunctionExpression with new Class (entry candidate)
+    'var startVM = (input, options) => {',
+    '  var machine = new Machine(input.key);',
+    '  return runVM(1, machine, program, 73, options);',
+    '};',
+    'window.executionResult = startVM({ key: "real-vm" }, {});',
+  ].join('\n');
+  const { trace } = execute(source);
+  const calls = trace.events.filter((e) => e.t === 'call' && e.table === 'handlers');
+  assert.equal(calls.length, 1, 'one dispatch on the handler table');
+  assert.ok(calls[0].caller.startsWith('fn_'), 'anonymous function gets fn_${node.start} name');
+  const callerEvent = trace.events.find((e) => e.t === 'caller');
+  assert.ok(callerEvent, 'caller event exists for anonymous function');
+  assert.ok(callerEvent.name.startsWith('fn_'), 'caller event has anonymous function name');
+  const entryEvent = trace.events.find((e) => e.t === 'entry');
+  assert.ok(entryEvent, 'entry event exists for arrow function');
+  const result = identifyDispatch(trace);
+  assert.equal(result.table, 'handlers');
+  assert.ok(result.caller.startsWith('fn_'));
+  assert.equal(result.gbb[0].qab, 73);
+  assert.equal(result.piEntry.tableBytes.base64, 'ESIzRA==');
+  assert.equal(result.piEntry.tableLen, 4);
+});
