@@ -331,3 +331,207 @@ def test_prefix_fallback_requires_numeric_step_and_known_reason() -> None:
             fallback={"reason": reason, "step_seq": step, "failure": None},
         )
         assert dv.verdict(_prefix_result(metadata), SNAPSHOT)["verdict"] == "NATIVE_INVALID"
+
+
+# --- payload oracle: PAYLOAD_DIVERGENCE:<field-index> ---
+
+
+def _payload_snapshot(fields: list[dict]) -> dict:
+    """Build a Chrome payload-snapshot.json shape."""
+    return {
+        "schema": "payload-snapshot-v1",
+        "field_count": len(fields),
+        "fields": [
+            {"index": i, "name": f["name"], "type": f["type"], "source": f.get("source", "unknown")}
+            for i, f in enumerate(fields)
+        ],
+    }
+
+
+def _native_with_payload(fields: list[dict]) -> dict:
+    """Build a native ReplaySummary with a payload section."""
+    result = _success()
+    result["payload"] = {
+        "field_count": len(fields),
+        "fields": [
+            {"index": i, "name": f["name"], "type": f["type"], "source": f.get("source", "unknown")}
+            for i, f in enumerate(fields)
+        ],
+    }
+    return result
+
+
+def _24_fields() -> list[dict]:
+    """The standard 24-field backward knowledge shape."""
+    fields = []
+    for i in range(24):
+        type_ = "string" if i % 2 == 0 else "number"
+        source = "unknown"
+        if i == 0:
+            source = "challenge_type"
+        elif i == 10:
+            source = "timestamp"
+        elif i == 23:
+            source = "opaque"
+        fields.append({"name": f"f{i}", "type": type_, "source": source})
+    return fields
+
+
+def test_payload_match() -> None:
+    fields = _24_fields()
+    snapshot = dict(SNAPSHOT, payload=_payload_snapshot(fields))
+    native = _native_with_payload(fields)
+    summary = dv.verdict(native, snapshot)
+    assert summary["verdict"] == "PAYLOAD_MATCH"
+    assert summary["payload_field_count"] == 24
+
+
+def test_payload_divergence_field_name() -> None:
+    fields_chrome = _24_fields()
+    fields_native = _24_fields()
+    fields_native[5]["name"] = "f5_renamed"
+    snapshot = dict(SNAPSHOT, payload=_payload_snapshot(fields_chrome))
+    native = _native_with_payload(fields_native)
+    summary = dv.verdict(native, snapshot)
+    assert summary["verdict"] == "PAYLOAD_DIVERGENCE:5"
+    assert summary["payload_divergence_field"] == 5
+    assert summary["payload_divergence_reason"] == "name"
+
+
+def test_payload_divergence_field_type() -> None:
+    fields_chrome = _24_fields()
+    fields_native = _24_fields()
+    fields_native[10]["type"] = "boolean"
+    snapshot = dict(SNAPSHOT, payload=_payload_snapshot(fields_chrome))
+    native = _native_with_payload(fields_native)
+    summary = dv.verdict(native, snapshot)
+    assert summary["verdict"] == "PAYLOAD_DIVERGENCE:10"
+    assert summary["payload_divergence_field"] == 10
+    assert summary["payload_divergence_reason"] == "type"
+
+
+def test_payload_divergence_field_source() -> None:
+    fields_chrome = _24_fields()
+    fields_native = _24_fields()
+    fields_native[0]["source"] = "constant"
+    snapshot = dict(SNAPSHOT, payload=_payload_snapshot(fields_chrome))
+    native = _native_with_payload(fields_native)
+    summary = dv.verdict(native, snapshot)
+    assert summary["verdict"] == "PAYLOAD_DIVERGENCE:0"
+    assert summary["payload_divergence_field"] == 0
+    assert summary["payload_divergence_reason"] == "source"
+
+
+def test_payload_count_divergence() -> None:
+    fields_chrome = _24_fields()
+    fields_native = _24_fields()[:20]  # native found only 20 fields
+    snapshot = dict(SNAPSHOT, payload=_payload_snapshot(fields_chrome))
+    native = _native_with_payload(fields_native)
+    summary = dv.verdict(native, snapshot)
+    assert summary["verdict"] == "PAYLOAD_COUNT_DIVERGENCE"
+    assert summary["payload_chrome_count"] == 24
+    assert summary["payload_native_count"] == 20
+
+
+def test_payload_missing_chrome() -> None:
+    fields_native = _24_fields()
+    snapshot = dict(SNAPSHOT)  # no payload key
+    native = _native_with_payload(fields_native)
+    summary = dv.verdict(native, snapshot)
+    assert summary["verdict"] == "PAYLOAD_MISSING"
+    assert summary["payload_missing_side"] == "chrome"
+
+
+def test_payload_missing_native() -> None:
+    fields_chrome = _24_fields()
+    snapshot = dict(SNAPSHOT, payload=_payload_snapshot(fields_chrome))
+    native = _success()  # no payload key
+    summary = dv.verdict(native, snapshot)
+    assert summary["verdict"] == "PAYLOAD_MISSING"
+    assert summary["payload_missing_side"] == "native"
+
+
+def test_payload_missing_both() -> None:
+    snapshot = dict(SNAPSHOT)
+    native = _success()
+    summary = dv.verdict(native, snapshot)
+    # No payload on either side: fall through to entry/opcode comparison.
+    assert summary["verdict"] == "MATCH"
+
+
+def test_payload_divergence_first_mismatch_wins() -> None:
+    fields_chrome = _24_fields()
+    fields_native = _24_fields()
+    fields_native[3]["name"] = "wrong"
+    fields_native[7]["type"] = "boolean"
+    snapshot = dict(SNAPSHOT, payload=_payload_snapshot(fields_chrome))
+    native = _native_with_payload(fields_native)
+    summary = dv.verdict(native, snapshot)
+    assert summary["verdict"] == "PAYLOAD_DIVERGENCE:3"
+
+
+def test_payload_divergence_after_entry_opcode_match() -> None:
+    """Payload comparison runs only after entry+opcode match."""
+    fields_chrome = _24_fields()
+    fields_native = _24_fields()
+    fields_native[0]["name"] = "wrong"
+    snapshot = dict(SNAPSHOT, payload=_payload_snapshot(fields_chrome))
+    native = _native_with_payload(fields_native)
+    # Entry and opcode match (default _success values).
+    summary = dv.verdict(native, snapshot)
+    assert summary["verdict"] == "PAYLOAD_DIVERGENCE:0"
+
+
+def test_payload_not_compared_when_entry_diverges() -> None:
+    """Entry divergence short-circuits before payload comparison."""
+    fields_chrome = _24_fields()
+    fields_native = _24_fields()
+    fields_native[0]["name"] = "wrong"
+    snapshot = dict(SNAPSHOT, payload=_payload_snapshot(fields_chrome))
+    native = _native_with_payload(fields_native)
+    native["entry_key"] = 99  # force entry divergence
+    summary = dv.verdict(native, snapshot)
+    assert summary["verdict"] == "ENTRY_DIVERGENCE"
+
+
+def test_payload_not_compared_when_opcode_diverges() -> None:
+    """Opcode divergence short-circuits before payload comparison."""
+    fields_chrome = _24_fields()
+    fields_native = _24_fields()
+    fields_native[0]["name"] = "wrong"
+    snapshot = dict(SNAPSHOT, payload=_payload_snapshot(fields_chrome))
+    native = _native_with_payload(fields_native)
+    native["instructions"][0]["opcode"] = 17  # force opcode divergence
+    summary = dv.verdict(native, snapshot)
+    assert summary["verdict"] == "OPCODE_DIVERGENCE"
+
+
+def test_payload_snapshot_invalid_schema() -> None:
+    fields = _24_fields()
+    snapshot = dict(SNAPSHOT, payload={"schema": "payload-snapshot-v2", "field_count": 24, "fields": fields})
+    native = _native_with_payload(fields)
+    summary = dv.verdict(native, snapshot)
+    assert summary["verdict"] == "SNAPSHOT_INVALID"
+
+
+def test_payload_native_invalid_shape() -> None:
+    fields = _24_fields()
+    snapshot = dict(SNAPSHOT, payload=_payload_snapshot(fields))
+    native = _success()
+    native["payload"] = {"field_count": "not-an-int", "fields": fields}
+    summary = dv.verdict(native, snapshot)
+    assert summary["verdict"] == "NATIVE_INVALID"
+
+
+def test_payload_summary_contains_no_raw_values() -> None:
+    import json
+    fields = _24_fields()
+    snapshot = dict(SNAPSHOT, payload=_payload_snapshot(fields))
+    native = _native_with_payload(fields)
+    summary = dv.verdict(native, snapshot)
+    encoded = json.dumps(summary)
+    # Must not contain any raw field values, only names/types/sources.
+    assert "f0" in encoded  # field names are OK
+    # But no raw cookie/token values.
+    assert "session=" not in encoded
+    assert "abc123" not in encoded

@@ -54,7 +54,7 @@ jobs:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
       - name: Run offline projector and verdict tests
-        run: uv run --extra dev pytest tests/profile_lab/test_opcode43_projector.py tests/profile_lab/test_differential_verdict.py tests/profile_lab/test_cdp_capture_raw.py -v
+        run: uv run --extra dev pytest tests/profile_lab/test_opcode43_projector.py tests/profile_lab/test_payload_projector.py tests/profile_lab/test_differential_verdict.py tests/profile_lab/test_cdp_capture_raw.py -v
 
       - name: Install differential test dependencies
         shell: bash
@@ -223,6 +223,32 @@ jobs:
             "$BUYTEA_DIR/orchestrator.decoded.js" \
             --output "$DV_DIR/out/opcode43-snapshot.json"
 
+      - name: Project the payload shape snapshot (if send anchor captured)
+        shell: bash
+        run: |
+          # The payload projector is optional: if the send-anchor recorder
+          # captured a payload, merge it into the snapshot. If not, the
+          # snapshot stays without a payload section and the verdict falls
+          # back to entry+opcode comparison only.
+          uv run python - <<'PY'
+          import json
+          from pathlib import Path
+          from tools.profile_lab import payload_projector
+
+          state_path = Path("$DV_DIR/out/chrome-state.json")
+          snapshot_path = Path("$DV_DIR/out/opcode43-snapshot.json")
+          raw = json.loads(state_path.read_text(encoding="utf-8"))
+          snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+
+          try:
+              payload = payload_projector.project(raw)
+              snapshot["payload"] = payload
+              snapshot_path.write_text(json.dumps(snapshot, indent=2), encoding="utf-8")
+              print(f"payload projected: {payload['field_count']} fields")
+          except payload_projector.ProjectionError as exc:
+              print(f"no payload captured: {exc}")
+          PY
+
       - name: Run native replay against the same decoded script and program
         shell: bash
         run: |
@@ -250,9 +276,13 @@ jobs:
             echo "\`$VERDICT\`"
           } >> "$GITHUB_STEP_SUMMARY"
           echo "$VERDICT"
-          # Fail the job on anything but an exact MATCH. The one-line verdict
-          # above is always logged; the cleanup step still runs via if:always().
-          if [ "$VERDICT" != "MATCH" ]; then
+          # Fail the job on anything but an exact MATCH or PAYLOAD_MATCH.
+          # PAYLOAD_MATCH means entry+opcode+payload all agree; MATCH means
+          # entry+opcode agree with no payload section on either side.
+          # All divergence/failure verdicts (PAYLOAD_DIVERGENCE, ENTRY_DIVERGENCE,
+          # OPCODE_DIVERGENCE, NATIVE_FAILURE, etc.) still exit 1.
+          # The one-line verdict above is always logged; cleanup runs via if:always().
+          if [ "$VERDICT" != "MATCH" ] && [ "$VERDICT" != "PAYLOAD_MATCH" ]; then
             echo "differential did not match: $VERDICT" >&2
             exit 1
           fi

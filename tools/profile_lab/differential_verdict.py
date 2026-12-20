@@ -5,7 +5,8 @@ Maintenance-only, offline, pure. Reads two runner-local JSON files:
 * the native result written by ``examples/native_replay.rs`` — either a
   ``ReplaySummary`` (success) or a ``FailureSummary`` (the process exited
   non-zero and printed the failure object); and
-* the ``opcode43-snapshot.json`` Chrome oracle (the projector output).
+* the ``opcode43-snapshot.json`` Chrome oracle (the projector output),
+  optionally extended with a ``payload`` section from ``payload_projector.py``.
 
 Emits exactly one verdict line on stdout and writes a bounded JSON summary.
 No program bytes, base64, source text, or raw error strings are included in
@@ -15,17 +16,22 @@ Both inputs are validated before any comparison. A structurally malformed
 input never yields ``MATCH``:
 
 * ``SNAPSHOT_INVALID``   — the snapshot is missing a valid ``first_opcode`` int
-  or ``gbb_entry.qab`` int.
+  or ``gbb_entry.qab`` int, or the payload section has the wrong schema.
 * ``NATIVE_INVALID``     — the native result is neither a well-formed
   ``FailureSummary`` (a non-empty string ``stage``) nor a well-formed
   ``ReplaySummary`` (int ``entry_pc``/``entry_key`` and a non-empty
-  ``instructions`` list whose first element has int ``opcode``/``pc``/``key``).
+  ``instructions`` list whose first element has int ``opcode``/``pc``/``key``),
+  or the payload section is malformed.
 
 Verdicts:
 
 * ``MATCH``                — native entry key and first opcode both agree with Chrome.
 * ``ENTRY_DIVERGENCE``     — native entry key differs from the snapshot's ``gbb_entry.qab``.
 * ``OPCODE_DIVERGENCE``    — entry key agrees but the first native opcode differs.
+* ``PAYLOAD_MATCH``        — entry+opcode match and payload field shapes agree.
+* ``PAYLOAD_DIVERGENCE:<field-index>`` — first payload field mismatch at ``field-index``.
+* ``PAYLOAD_COUNT_DIVERGENCE`` — payload field counts differ.
+* ``PAYLOAD_MISSING``      — one side has a payload section, the other does not.
 * ``NATIVE_FAILURE:<stage>`` — native replay stopped at a fixed stage. Artifact
   integrity stages (``source_hash``, ``program_decode``, ``program_length``,
   ``program_fingerprint``) are reported verbatim so a hash/FNV mismatch is
@@ -66,6 +72,64 @@ def _snapshot_problem(snapshot: dict[str, Any]) -> str | None:
     gbb = snapshot.get("gbb_entry")
     if not isinstance(gbb, dict) or not _is_int(gbb.get("qab")):
         return "snapshot.gbb_entry.qab must be an int"
+    # Validate optional payload section.
+    payload = snapshot.get("payload")
+    if payload is not None:
+        problem = _payload_snapshot_problem(payload)
+        if problem is not None:
+            return problem
+    return None
+
+
+def _payload_snapshot_problem(payload: Any) -> str | None:
+    """Validate the Chrome payload snapshot section."""
+    if not isinstance(payload, dict):
+        return "payload must be an object"
+    if payload.get("schema") != "payload-snapshot-v1":
+        return "payload.schema must be payload-snapshot-v1"
+    if not _is_int(payload.get("field_count")):
+        return "payload.field_count must be an int"
+    fields = payload.get("fields")
+    if not isinstance(fields, list):
+        return "payload.fields must be a list"
+    if len(fields) != payload["field_count"]:
+        return "payload.fields length must equal field_count"
+    for i, f in enumerate(fields):
+        if not isinstance(f, dict):
+            return f"payload.fields[{i}] must be an object"
+        if not _is_int(f.get("index")) or f["index"] != i:
+            return f"payload.fields[{i}].index must be {i}"
+        if not isinstance(f.get("name"), str):
+            return f"payload.fields[{i}].name must be a string"
+        if not isinstance(f.get("type"), str):
+            return f"payload.fields[{i}].type must be a string"
+        if not isinstance(f.get("source"), str):
+            return f"payload.fields[{i}].source must be a string"
+    return None
+
+
+def _payload_native_problem(payload: Any) -> str | None:
+    """Validate the native payload section."""
+    if not isinstance(payload, dict):
+        return "native payload must be an object"
+    if not _is_int(payload.get("field_count")):
+        return "native payload.field_count must be an int"
+    fields = payload.get("fields")
+    if not isinstance(fields, list):
+        return "native payload.fields must be a list"
+    if len(fields) != payload["field_count"]:
+        return "native payload.fields length must equal field_count"
+    for i, f in enumerate(fields):
+        if not isinstance(f, dict):
+            return f"native payload.fields[{i}] must be an object"
+        if not _is_int(f.get("index")) or f["index"] != i:
+            return f"native payload.fields[{i}].index must be {i}"
+        if not isinstance(f.get("name"), str):
+            return f"native payload.fields[{i}].name must be a string"
+        if not isinstance(f.get("type"), str):
+            return f"native payload.fields[{i}].type must be a string"
+        if not isinstance(f.get("source"), str):
+            return f"native payload.fields[{i}].source must be a string"
     return None
 
 
@@ -101,6 +165,12 @@ def _native_problem(result: dict[str, Any]) -> str | None:
             return f"instructions[0].{field} must be an int"
     if "prefix" in result:
         return _prefix_problem(result["prefix"], len(instructions))
+    # Validate optional payload section.
+    payload = result.get("payload")
+    if payload is not None:
+        problem = _payload_native_problem(payload)
+        if problem is not None:
+            return problem
     return None
 
 
@@ -225,8 +295,73 @@ def verdict(native_result: dict[str, Any], snapshot: dict[str, Any]) -> dict[str
     elif native_opcode != expected_opcode:
         base["verdict"] = "OPCODE_DIVERGENCE"
     else:
-        base["verdict"] = "MATCH"
+        # Entry+opcode match. Check payload if present on either side.
+        chrome_payload = snapshot.get("payload")
+        native_payload = native_result.get("payload")
+        if chrome_payload is None and native_payload is None:
+            base["verdict"] = "MATCH"
+        elif chrome_payload is None:
+            base["verdict"] = "PAYLOAD_MISSING"
+            base["payload_missing_side"] = "chrome"
+        elif native_payload is None:
+            base["verdict"] = "PAYLOAD_MISSING"
+            base["payload_missing_side"] = "native"
+        else:
+            base.update(_compare_payloads(chrome_payload, native_payload))
     return base
+
+
+def _compare_payloads(chrome: dict[str, Any], native: dict[str, Any]) -> dict[str, Any]:
+    """Compare two payload sections and return the verdict fields."""
+    chrome_count = chrome["field_count"]
+    native_count = native["field_count"]
+    result: dict[str, Any] = {
+        "payload_chrome_count": chrome_count,
+        "payload_native_count": native_count,
+    }
+
+    if chrome_count != native_count:
+        result["verdict"] = "PAYLOAD_COUNT_DIVERGENCE"
+        return result
+
+    # Compare field-by-field in order.
+    chrome_fields = chrome["fields"]
+    native_fields = native["fields"]
+    for i in range(chrome_count):
+        cf = chrome_fields[i]
+        nf = native_fields[i]
+        if cf["name"] != nf["name"]:
+            result.update({
+                "verdict": f"PAYLOAD_DIVERGENCE:{i}",
+                "payload_divergence_field": i,
+                "payload_divergence_reason": "name",
+                "payload_chrome_name": cf["name"],
+                "payload_native_name": nf["name"],
+            })
+            return result
+        if cf["type"] != nf["type"]:
+            result.update({
+                "verdict": f"PAYLOAD_DIVERGENCE:{i}",
+                "payload_divergence_field": i,
+                "payload_divergence_reason": "type",
+                "payload_chrome_type": cf["type"],
+                "payload_native_type": nf["type"],
+            })
+            return result
+        if cf["source"] != nf["source"]:
+            result.update({
+                "verdict": f"PAYLOAD_DIVERGENCE:{i}",
+                "payload_divergence_field": i,
+                "payload_divergence_reason": "source",
+                "payload_chrome_source": cf["source"],
+                "payload_native_source": nf["source"],
+            })
+            return result
+
+    result["verdict"] = "PAYLOAD_MATCH"
+    result["payload_field_count"] = chrome_count
+    result["payload_field_names"] = [f["name"] for f in chrome_fields]
+    return result
 
 
 def main() -> int:

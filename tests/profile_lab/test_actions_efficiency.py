@@ -186,8 +186,19 @@ class TestFailClosedPreserved:
 
     def test_differential_verdict_gate(self) -> None:
         text = _read(NATIVE_DIFF_YML)
-        assert 'if [ "$VERDICT" != "MATCH" ]' in text
+        # Gate must accept both MATCH (no payload) and PAYLOAD_MATCH (payload agrees).
+        assert 'if [ "$VERDICT" != "MATCH" ] && [ "$VERDICT" != "PAYLOAD_MATCH" ]' in text
         assert "exit 1" in text
+
+    def test_differential_verdict_gate_rejects_payload_divergence(self) -> None:
+        """PAYLOAD_DIVERGENCE and all failure verdicts must still exit 1."""
+        text = _read(NATIVE_DIFF_YML)
+        # The gate must NOT accept PAYLOAD_DIVERGENCE, PAYLOAD_COUNT_DIVERGENCE,
+        # PAYLOAD_MISSING, ENTRY_DIVERGENCE, OPCODE_DIVERGENCE, NATIVE_FAILURE,
+        # SNAPSHOT_INVALID, NATIVE_INVALID, or any PREFIX_FALLBACK variant.
+        assert 'PAYLOAD_DIVERGENCE' not in text.split('if [ "$VERDICT"')[1].split('exit 1')[0]
+        assert 'PAYLOAD_COUNT_DIVERGENCE' not in text.split('if [ "$VERDICT"')[1].split('exit 1')[0]
+        assert 'PAYLOAD_MISSING' not in text.split('if [ "$VERDICT"')[1].split('exit 1')[0]
 
     def test_cleanup_always_runs(self) -> None:
         text = _read(NATIVE_DIFF_YML)
