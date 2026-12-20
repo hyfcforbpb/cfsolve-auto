@@ -74,10 +74,10 @@ class CorrectedSnapshot:
         )
 
     def has_pc_transitions(self) -> bool:
-        return self.pc_transitions is not None and len(self.pc_transitions) > 1
+        return self.pc_transitions is not None and len(self.pc_transitions) > 0
 
     def has_key_transitions(self) -> bool:
-        return self.key_transitions is not None and len(self.key_transitions) > 1
+        return self.key_transitions is not None and len(self.key_transitions) > 0
 
     def summary(self) -> dict[str, Any]:
         state_bytes = json.dumps({
@@ -193,7 +193,7 @@ def find_real_gbb_entry(trace: dict[str, Any]) -> dict[str, Any]:
     1. Is a caller event whose name appears in the wH dispatch callers
     2. Has large typed-array program bytes (>100 bytes) in its arguments
     3. Has qab (0-255) in its arguments
-    4. Shows PC/key transitions across multiple invocations
+    4. Has PC/key evidence and a subsequent matching dispatch observation
     """
     events = trace.get("events", [])
     callers = [e for e in events if e.get("t") == "caller"]
@@ -225,9 +225,12 @@ def find_real_gbb_entry(trace: dict[str, Any]) -> dict[str, Any]:
 
     # Find the GBB caller event with large typed-array program bytes
     best_gbb = None
+    best_gbb_index = None
     best_program_len = 0
 
-    for c in callers:
+    for event_index, c in enumerate(events):
+        if c.get("t") != "caller":
+            continue
         name = c.get("name", "")
         if name not in table_callers:
             continue
@@ -235,9 +238,10 @@ def find_real_gbb_entry(trace: dict[str, Any]) -> dict[str, Any]:
         for a in args:
             if isinstance(a, dict) and a.get("type") in ("[object Uint8Array]", "Uint8Array"):
                 length = a.get("length", 0)
-                if length > 100 and length > best_program_len:
+                if length > 100 and length >= best_program_len:
                     best_program_len = length
                     best_gbb = c
+                    best_gbb_index = event_index
 
     if not best_gbb:
         return {"valid": False, "reason": "no_gbb_with_program_bytes"}
@@ -274,6 +278,18 @@ def find_real_gbb_entry(trace: dict[str, Any]) -> dict[str, Any]:
     if qab is None:
         qab = extract_gab_from_caller(best_gbb)
 
+    dispatch = next((
+        event for event in events[best_gbb_index + 1:]
+        if event.get("t") == "call"
+        and event.get("table") == best_table
+        and event.get("caller") == gbb_name
+    ), None)
+    if dispatch is None:
+        return {"valid": False, "reason": "no_dispatch_for_selected_gbb"}
+    opcode = dispatch.get("opcode")
+    if type(opcode) is not int or not 0 <= opcode <= 255:
+        opcode = None
+
     return {
         "valid": program_b64 is not None and qab is not None,
         "program_bytes_base64": program_b64,
@@ -284,7 +300,30 @@ def find_real_gbb_entry(trace: dict[str, Any]) -> dict[str, Any]:
         "pc_transitions": pc_values,
         "key_transitions": key_values,
         "table_name": best_table,
+        "opcode": opcode,
+        "opcode_site": dispatch.get("site"),
         "source": "gbb",
+    }
+
+
+def find_dispatch_source_site(
+    orchestrator_source: str,
+    table_name: str,
+    observed_site: Any = None,
+) -> dict[str, Any]:
+    """Resolve only the selected dispatch's source site for debugger fallback."""
+    pattern = rf"\(\s*[^,]+,\s*{re.escape(table_name)}\[(\w+)\]\)\s*\("
+    matches = list(re.finditer(pattern, orchestrator_source))
+    if not matches:
+        return {"valid": False, "reason": f"no_dispatch_for_{table_name}"}
+    match = next((m for m in matches if m.start() == observed_site), None)
+    if match is None:
+        return {"valid": False, "reason": "selected_dispatch_site_not_found"}
+    return {
+        "valid": True,
+        "offset": match.start(),
+        "index_expr": match.group(1),
+        "table_name": table_name,
     }
 
 
@@ -332,13 +371,21 @@ def capture_opcode_from_debugger(
     orchestrator_source: str,
     table_name: str,
     target_url: str = TARGET_URL,
+    *,
+    dispatch_offset: int | None = None,
 ) -> dict[str, Any]:
     """Capture the dispatch opcode from CDP Debugger.
 
     For wH (literal constant indices), the opcode is read from the source.
     For non-literal indices, evaluates the index expression at the pause.
     """
-    dispatch = find_wh_dispatch_opcode(orchestrator_source, table_name)
+    if dispatch_offset is not None:
+        dispatch = find_dispatch_source_site(orchestrator_source, table_name, dispatch_offset)
+        if dispatch.get("valid"):
+            dispatch["opcode"] = None
+            dispatch["source"] = "runtime_evaluation"
+    else:
+        dispatch = find_wh_dispatch_opcode(orchestrator_source, table_name)
     if not dispatch.get("valid"):
         return {"valid": False, "reason": dispatch.get("reason", "unknown")}
 
@@ -474,14 +521,14 @@ def capture_opcode_from_debugger(
 def corrected_hybrid_capture(
     trace: dict[str, Any],
     orchestrator_source: str,
-    ws_url: str,
+    ws_url: str | None = None,
     target_url: str = TARGET_URL,
 ) -> CorrectedSnapshot:
     """Produce a corrected dispatch snapshot from hybrid GBB + CDP Debugger.
 
     1. Find the REAL GBB entry (tV) with large typed-array program bytes and qab
-    2. Get opcode from wH dispatch (source constant or CDP Debugger evaluation)
-    3. Validate PC/key transitions across dispatches
+    2. Use the observed opcode at the selected GBB's subsequent dispatch
+    3. Validate presence of PC/key evidence
     4. Fail closed if any validation fails
     """
     snapshot = CorrectedSnapshot()
@@ -499,6 +546,7 @@ def corrected_hybrid_capture(
     snapshot.pc_transitions = gbb.get("pc_transitions", [])
     snapshot.key_transitions = gbb.get("key_transitions", [])
     snapshot.table_name = gbb.get("table_name")
+    snapshot.opcode = gbb.get("opcode")
     snapshot.source = "gbb"
 
     # Validate GBB fields
@@ -512,20 +560,34 @@ def corrected_hybrid_capture(
         raise HybridV3Error("invalid_numeric_key", {"key": snapshot.numeric_key})
 
     if not snapshot.has_pc_transitions():
-        raise HybridV3Error("no_pc_transitions", {
+        raise HybridV3Error("no_pc_evidence", {
             "pc_count": len(snapshot.pc_transitions or []),
         })
-
-    # Step 2: Get opcode from wH dispatch
-    opcode_result = capture_opcode_from_debugger(
-        ws_url, orchestrator_source, snapshot.table_name, target_url,
-    )
-    if not opcode_result.get("valid"):
-        raise HybridV3Error("opcode_capture_failed", {
-            "reason": opcode_result.get("reason", "unknown"),
+    if not snapshot.has_key_transitions():
+        raise HybridV3Error("no_key_evidence", {
+            "key_count": len(snapshot.key_transitions or []),
         })
 
-    snapshot.opcode = opcode_result.get("opcode")
+    # Only a missing observed non-literal opcode needs a live debugger.
+    if snapshot.opcode is None:
+        dispatch = find_dispatch_source_site(
+            orchestrator_source, snapshot.table_name, gbb.get("opcode_site"),
+        )
+        if not dispatch.get("valid"):
+            raise HybridV3Error("opcode_capture_failed", {"reason": dispatch.get("reason")})
+        if dispatch["index_expr"].isdigit():
+            raise HybridV3Error("opcode_capture_failed", {"reason": "observed_opcode_missing"})
+        if not ws_url:
+            raise HybridV3Error("cdp_required", {"reason": "non_literal_dispatch"})
+        opcode_result = capture_opcode_from_debugger(
+            ws_url, orchestrator_source, snapshot.table_name, target_url,
+            dispatch_offset=dispatch["offset"],
+        )
+        if not opcode_result.get("valid"):
+            raise HybridV3Error("opcode_capture_failed", {
+                "reason": opcode_result.get("reason", "unknown"),
+            })
+        snapshot.opcode = opcode_result.get("opcode")
     snapshot.source = "hybrid"
 
     # Step 3: Final validation
@@ -556,22 +618,26 @@ def main() -> int:
     trace = json.loads(args.trace.read_text(encoding="utf-8"))
     orchestrator_source = args.orchestrator.read_text(encoding="utf-8")
 
-    import http.client
-    conn = http.client.HTTPConnection(CDP_HTTP, timeout=10)
-    conn.request("GET", "/json/list")
-    resp = conn.getresponse()
-    targets = json.loads(resp.read().decode("utf-8", "replace"))
-    conn.close()
-
-    page = next((t for t in targets if t.get("type") == "page"), None)
-    if not page:
-        print(json.dumps({"error": "no page target"}))
-        return 2
-
-    ws_url = page["webSocketDebuggerUrl"]
-
     try:
-        snapshot = corrected_hybrid_capture(trace, orchestrator_source, ws_url, args.target)
+        try:
+            snapshot = corrected_hybrid_capture(trace, orchestrator_source, target_url=args.target)
+        except HybridV3Error as e:
+            if e.code != "cdp_required":
+                raise
+            import http.client
+            conn = http.client.HTTPConnection(CDP_HTTP, timeout=10)
+            try:
+                conn.request("GET", "/json/list")
+                resp = conn.getresponse()
+                targets = json.loads(resp.read().decode("utf-8", "replace"))
+            finally:
+                conn.close()
+            page = next((t for t in targets if t.get("type") == "page"), None)
+            if not page:
+                raise HybridV3Error("cdp_required", {"reason": "no_page_target"})
+            snapshot = corrected_hybrid_capture(
+                trace, orchestrator_source, page["webSocketDebuggerUrl"], args.target,
+            )
     except HybridV3Error as e:
         result = {"error": e.code, "detail": e.detail}
         args.output.parent.mkdir(parents=True, exist_ok=True)

@@ -11,18 +11,39 @@ Tests the corrected hybrid GBB + CDP Debugger capture:
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
 from cdp_hybrid_v3 import (
     CorrectedSnapshot,
     HybridV3Error,
+    corrected_hybrid_capture,
     extract_gab_from_caller,
     find_real_gbb_entry,
     find_wh_dispatch_opcode,
     is_valid_typed_program_bytes,
     pick_typed_program_from_args,
 )
+
+
+def _trace_with_selected_dispatch() -> dict:
+    return {
+        "events": [
+            {"t": "caller", "name": "tV", "site": 198599, "args": [
+                "object", {"type": "[object Uint8Array]", "length": 40888, "base64": "OkPs9lPtkLA="},
+                90, 38791, 190, False,
+            ]},
+            {"t": "call", "table": "wH", "opcode": 206, "site": 101, "caller": "tV", "elementKind": "functions"},
+            {"t": "caller", "name": "tV", "site": 198599, "args": [
+                "object", {"type": "[object Uint8Array]", "length": 40888, "base64": "OkPs9lPtkLA="},
+                133, 3, 190, False,
+            ]},
+            {"t": "call", "table": "wH", "opcode": 81, "site": 202, "caller": "tV", "elementKind": "functions"},
+        ],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -192,6 +213,74 @@ class TestFindRealGbbEntry:
         result = find_real_gbb_entry(trace)
         assert result["valid"] is False
 
+    def test_single_dispatch_with_pc_and_key_samples_is_valid(self):
+        trace = {"events": [_trace_with_selected_dispatch()["events"][2], _trace_with_selected_dispatch()["events"][3]]}
+        result = find_real_gbb_entry(trace)
+        assert result["valid"] is True
+        assert result["pc_transitions"] == [133]
+        assert result["key_transitions"] == [3]
+        assert result["opcode"] == 81
+        assert result["opcode_site"] == 202
+
+    def test_selected_gbb_uses_nearest_subsequent_matching_call(self):
+        result = find_real_gbb_entry(_trace_with_selected_dispatch())
+        assert result["opcode"] == 81
+        assert result["opcode_site"] == 202
+
+
+class TestOfflineCorrectedCapture:
+    def test_observed_opcode_wins_over_mismatched_first_source_literal(self):
+        source = "var x = (0, wH[206])(machine); var y = (0, wH[81])(machine);"
+        snapshot = corrected_hybrid_capture(_trace_with_selected_dispatch(), source)
+        assert snapshot.opcode == 81
+        assert snapshot.has_pc_transitions() is True
+
+    def test_single_dispatch_capture_needs_no_cdp(self):
+        trace = {"events": [_trace_with_selected_dispatch()["events"][2], _trace_with_selected_dispatch()["events"][3]]}
+        snapshot = corrected_hybrid_capture(trace, "no source dispatch is needed")
+        assert snapshot.opcode == 81
+
+    def test_missing_observed_nonliteral_opcode_requires_cdp(self):
+        trace = _trace_with_selected_dispatch()
+        for event in trace["events"]:
+            if event["t"] == "call":
+                event.pop("opcode")
+        with pytest.raises(HybridV3Error) as caught:
+            corrected_hybrid_capture(trace, " " * 202 + "(0, wH[SQ])(machine);")
+        assert caught.value.code == "cdp_required"
+        assert caught.value.detail == {"reason": "non_literal_dispatch"}
+
+    def test_nonliteral_debugger_uses_selected_dispatch_site(self, monkeypatch):
+        trace = _trace_with_selected_dispatch()
+        for event in trace["events"]:
+            if event["t"] == "call":
+                event.pop("opcode")
+        source = "(0, wH[206])(machine);" + " " * (202 - len("(0, wH[206])(machine);")) + "(0, wH[SQ])(machine);"
+        observed = {}
+
+        def fake_debugger(ws_url, orchestrator, table, target_url, *, dispatch_offset=None):
+            observed["offset"] = dispatch_offset
+            return {"valid": True, "opcode": 81}
+
+        monkeypatch.setattr("cdp_hybrid_v3.capture_opcode_from_debugger", fake_debugger)
+        snapshot = corrected_hybrid_capture(trace, source, "ws://offline.invalid")
+        assert snapshot.opcode == 81
+        assert observed["offset"] == 202
+
+    def test_cli_literal_trace_does_not_connect_to_cdp(self, tmp_path: Path):
+        trace_path = tmp_path / "trace.json"
+        trace_path.write_text(json.dumps(_trace_with_selected_dispatch()), encoding="utf-8")
+        source_path = tmp_path / "orchestrator.js"
+        source_path.write_text("var x = (0, wH[206])(machine);", encoding="utf-8")
+        output_path = tmp_path / "snapshot.json"
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).with_name("cdp_hybrid_v3.py")), str(trace_path),
+             "--orchestrator", str(source_path), "--output", str(output_path)],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        assert json.loads(output_path.read_text(encoding="utf-8"))["opcode"] == 81
+
 
 # ---------------------------------------------------------------------------
 # Tests: find_wh_dispatch_opcode
@@ -292,7 +381,7 @@ class TestCorrectedSnapshot:
         assert len(summary["state_sha256"]) == 64
 
     def test_no_pc_transitions_flagged(self):
-        """Missing PC transitions is flagged."""
+        """One PC sample is evidence; an empty sample list is not."""
         snapshot = CorrectedSnapshot(
             program_bytes_base64="OkPs9lPtkLA=",
             program_length=40888,
@@ -300,6 +389,8 @@ class TestCorrectedSnapshot:
             opcode=206,
             pc_transitions=[90],
         )
+        assert snapshot.has_pc_transitions() is True
+        snapshot.pc_transitions = []
         assert snapshot.has_pc_transitions() is False
 
 
