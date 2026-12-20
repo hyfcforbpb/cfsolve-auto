@@ -199,6 +199,19 @@ fn dynamic_converts(session: &Session<'_>, function: &Function<'_>) -> bool {
             &pattern::binary_helpers(session),
         )
         .is_some()
+        || pattern::matches(
+            &pattern::template(
+                &CONVERT_PRIMITIVE
+                    .replace("$get", "getMethod")
+                    .replace("$apply", "invoke")
+                    .replace("$unwrap", "unwrap")
+                    .replace("$realm", "realm"),
+            ),
+            session.script,
+            function,
+            &pattern::binary_helpers(session),
+        )
+        .is_some()
 }
 
 fn numeric_conversion(session: &Session<'_>, function: &Function<'_>) -> bool {
@@ -964,9 +977,8 @@ mod tests {
                 }
             }
             function convert(value, hint) {
-                var temporary;
                 if (value === null || value === undefined || typeof value !== "object" && typeof value !== "function" && "undefined" !== typeof value) return value;
-                temporary = getMethod(value, realm.Symbol.toPrimitive);
+                var temporary = getMethod(value, realm.Symbol.toPrimitive);
                 if (temporary !== undefined && temporary !== null) {
                     if (!(typeof temporary === "function")) throw new TypeError();
                     value = invoke(unwrap(temporary), value, [hint]);
