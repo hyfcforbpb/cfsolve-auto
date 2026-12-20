@@ -30,6 +30,7 @@ OUT_DIR = HERE / "out"
 # For a LIVE variant, capture the served orchestrator script and run the AST
 # instrumenter on it instead (it discovers renamed identifiers structurally).
 INSTRUMENTED = HERE / "out" / "script.aststate.js"
+BROWSER_BUNDLE = HERE / "out" / "browser-bundle.js"
 
 
 def http_json(path: str):
@@ -142,6 +143,26 @@ def main():
     cdp = Driver(page["webSocketDebuggerUrl"])
     cdp.call("Page.enable")
     cdp.call("Runtime.enable")
+
+    # Enable console log capture
+    console_logs = []
+    original_handle_event = cdp._handle_event
+    def handle_event_with_console(msg):
+        if msg.get("method") == "Runtime.consoleAPICalled":
+            params = msg.get("params", {})
+            args = params.get("args", [])
+            log_msg = " ".join(str(arg.get("value", arg.get("description", ""))) for arg in args)
+            console_logs.append(f"[{params.get('type')}] {log_msg}")
+            print(f"CONSOLE: [{params.get('type')}] {log_msg}", file=sys.stderr)
+        original_handle_event(msg)
+    cdp._handle_event = handle_event_with_console
+
+    # Inject the browser bundle for dynamic code instrumentation (Function, Blob, eval)
+    if BROWSER_BUNDLE.exists():
+        browser_bundle_src = BROWSER_BUNDLE.read_text(encoding="utf-8")
+        cdp.call("Page.addScriptToEvaluateOnNewDocument", {"source": browser_bundle_src})
+        print("Injected browser bundle for dynamic code instrumentation", file=sys.stderr)
+
     if recorder_src:
         cdp.call("Page.addScriptToEvaluateOnNewDocument", {"source": recorder_src})
     cdp.call("Fetch.enable", {
@@ -149,6 +170,13 @@ def main():
     })
     cdp.call("Page.navigate", {"url": TARGET_URL})
     cdp.pump(25.0)
+
+    # Check probe immediately after pump
+    probe_check = cdp.call("Runtime.evaluate", {
+        "expression": "window.__vmProbe ? window.__vmProbe.events.length : 0",
+        "returnByValue": True,
+    })
+    print(f"Probe events after pump: {probe_check.get('result', {}).get('value')}", file=sys.stderr)
 
     # STATIC MODE: drain window.__vmState first.
     drain = cdp.call("Runtime.evaluate", {
@@ -187,12 +215,28 @@ def main():
         # Set state=None BEFORE attempting recovery, so null/empty probe does not
         # retain incomplete static state.
         state = None
+        # Use a custom serializer to avoid circular references
         probe_drain = cdp.call("Runtime.evaluate", {
-            "expression": "JSON.stringify(window.__vmProbe || null)",
+            "expression": """
+            (function() {
+              if (!window.__vmProbe || !window.__vmProbe.events) return JSON.stringify({events: []});
+              var seen = [];
+              return JSON.stringify({events: window.__vmProbe.events}, function(key, value) {
+                if (typeof value === 'object' && value !== null) {
+                  if (seen.indexOf(value) >= 0) return '[Circular]';
+                  seen.push(value);
+                }
+                return value;
+              });
+            })()
+            """,
             "returnByValue": True,
         })
+        print(f"Probe drain result type: {probe_drain.get('result', {}).get('type')}", file=sys.stderr)
         probe_value = probe_drain.get("result", {}).get("value")
+        print(f"Probe value type: {type(probe_value)}, length: {len(probe_value) if probe_value else 0}", file=sys.stderr)
         probe_trace = json.loads(probe_value) if probe_value else None
+        print(f"Probe trace: {probe_trace is not None}, events: {len(probe_trace.get('events', [])) if probe_trace else 0}", file=sys.stderr)
         if probe_trace and probe_trace.get("events"):
             import subprocess
 

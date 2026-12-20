@@ -622,3 +622,62 @@ test('recordCall still captures machine.da for normal machine objects', () => {
   assert.equal(calls[0].machine.da.length, 4, 'machine.da has correct length');
   assert.equal(calls[0].machine.da.base64, 'ESIzRA==', 'machine.da base64 matches program');
 });
+
+test('rejects native-apply helper dispatch and selects valid VM candidate', () => {
+  // Regression test: first candidate is a native-apply helper (tableLen=1, qab=null,
+  // [native code] string), second candidate is a valid VM dispatch with program bytes.
+  // The identifier must reject the first and select the second.
+  const nativeCodeString = {
+    type: 'string',
+    length: 34,
+    base64: 'ZnVuY3Rpb24gYXBwbHkoKSB7IFtuYXRpdmUgY29kZV0gfQ==',
+    sample: 'function apply() { [native code]}',
+  };
+  const validProgram = {
+    type: '[object Uint8Array]',
+    length: 8,
+    byteLength: 8,
+    base64: 'cyEeFbziDVo=',
+  };
+  const trace = {
+    events: [
+      { t: 'entry', name: 'startVM', site: 1000, args: ['object', 'object'] },
+      // First candidate: native-apply helper (tableLen=1, qab=null, [native code] string)
+      { t: 'caller', name: 'xhb', site: 500, args: [563189923, 'object', nativeCodeString] },
+      { t: 'call', table: 'wH', opcode: 150, argc: 2, site: 600, tableBytes: { type: 'Array', length: 1, base64: 'AA==' }, elementKind: 'functions', caller: 'xhb' },
+      // Second candidate: valid VM dispatch with program bytes and qab
+      { t: 'caller', name: 'runVM', site: 700, args: [1, 'object', validProgram, 73, 'object'] },
+      { t: 'call', table: 'wH', opcode: 0, argc: 2, site: 800, tableBytes: { type: 'Array', length: 251, base64: 'cyEeFbzi' }, elementKind: 'functions', caller: 'runVM', machine: { da: validProgram } },
+    ],
+  };
+  const result = identifyDispatch(trace, { wH: 'functions' });
+  assert.equal(result.table, 'wH');
+  assert.equal(result.caller, 'runVM', 'must select valid VM caller, not native-apply helper');
+  assert.equal(result.opcode, 0, 'must select valid dispatch opcode');
+  assert.equal(result.gbb[0].qab, 73, 'must have valid qab');
+  assert.equal(result.piEntry.tableBytes.base64, 'cyEeFbziDVo=', 'must have valid program bytes');
+  assert.equal(result.piEntry.tableLen, 8);
+});
+
+test('rejects incomplete candidate with invalid program bytes and qab=null', () => {
+  // Regression test: candidate with invalid program bytes (native code string) and qab=null
+  // must be rejected even when tableLen > 1 (passes loneTooSmall check).
+  const nativeCodeString = {
+    type: 'string',
+    length: 34,
+    base64: 'ZnVuY3Rpb24gYXBwbHkoKSB7IFtuYXRpdmUgY29kZV0gfQ==',
+    sample: 'function apply() { [native code]}',
+  };
+  const trace = {
+    events: [
+      { t: 'entry', name: 'startVM', site: 1000, args: ['object', 'object'] },
+      { t: 'caller', name: 'xhb', site: 500, args: [563189923, 'object', nativeCodeString] },
+      { t: 'call', table: 'wH', opcode: 150, argc: 2, site: 600, tableBytes: { type: 'Array', length: 251, base64: 'cyEeFbzi' }, elementKind: 'functions', caller: 'xhb' },
+    ],
+  };
+  assert.throws(() => identifyDispatch(trace, { wH: 'functions' }), (error) => {
+    assert.equal(error.code, 'oracle_not_reached');
+    assert.ok(error.message.includes('no valid dispatch call'));
+    return true;
+  });
+});

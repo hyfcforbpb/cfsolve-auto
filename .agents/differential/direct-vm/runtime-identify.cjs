@@ -129,52 +129,35 @@ function identifyDispatch(trace, tableElements = {}) {
   if (real.length === 1 && !loneTooSmall) {
     const r = real[0];
 
-    // Select THE dispatch call to bind to: the first VM-caller call with the
-    // table's DOMINANT argc. This prevents a minority-argc call (e.g. argc=1
-    // when the dominant dispatch is argc=2) from being selected ahead of the
-    // dominant-argc calls. Fall back to the first VM-caller call, then firstCall.
-    const dispatchCall =
-      r.allCalls.find((c) => c.caller && callers.has(c.caller) && c.argc === r.dominantArgc) ||
-      r.allCalls.find((c) => c.caller && callers.has(c.caller)) ||
-      r.firstCall;
-
-    // Find the caller event that CORRESPONDS to this dispatch call: the nearest
-    // same-name `caller` event that precedes the dispatch call in execution
-    // order (events are pushed in execution order, so a caller body-start hook
-    // immediately precedes the dispatch it performs). This binds caller/qab/
-    // program-bytes to the actual invocation, not merely the first caller event.
-    const dispatchIdx = trace.events.indexOf(dispatchCall);
-    let boundCaller = null;
-    for (let i = dispatchIdx - 1; i >= 0; i--) {
-      const ev = trace.events[i];
-      if (ev.t === 'caller' && ev.name === dispatchCall.caller) {
-        boundCaller = ev;
-        break;
+    // Helper: check if a byte table is valid (non-empty, non-all-zero, not handler table).
+    function isValidProgramBytes(bytes, handlerB64) {
+      if (!bytes || typeof bytes.length !== 'number' || bytes.length === 0) return false;
+      if (handlerB64 && bytes.base64 === handlerB64) return false;
+      // Reject native code strings
+      if (bytes.type === 'string' && bytes.sample && bytes.sample.includes('[native code]')) return false;
+      if (bytes.base64) {
+        try {
+          const binary = atob(bytes.base64);
+          for (let i = 0; i < binary.length; i++) {
+            if (binary.charCodeAt(i) !== 0) return true;
+          }
+          return false;
+        } catch (e) {
+          return true;
+        }
       }
-    }
-    // Fallback: if no preceding same-name caller event exists (e.g. a hand-
-    // authored trace), use the first caller event with that name, else the first
-    // caller event overall.
-    if (!boundCaller) {
-      boundCaller = callerEvents.find((e) => e.name === dispatchCall.caller) || callerEvents[0] || null;
+      return true;
     }
 
-    // piEntry.tableBytes must be the VM PROGRAM table from the BOUND caller
-    // invocation's arguments, NOT the handler-function table bytes. The handler
-    // table is used ONLY for elementKind (detecting function elements). We PREFER
-    // a Uint8Array (the actual program byte table) over a base64 string, and we
-    // require the program bytes to be DISTINCT from the handler table bytes and
-    // to have a real (non-zero) length. If the bound caller has no usable program
-    // bytes, fall back to the entry events (the program may be passed to pi).
-    const handlerB64 = dispatchCall.tableBytes && dispatchCall.tableBytes.base64;
-    function pickProgramFromArgs(args) {
+    // Helper: pick program bytes from args, preferring Uint8Array/Array over strings
+    function pickProgramFromArgs(args, handlerB64) {
       if (!args) return null;
       const typed = [];
       const strings = [];
       for (const a of args) {
         if (!a || typeof a !== 'object' || !a.base64 || typeof a.length !== 'number' || a.length === 0) continue;
-        // Must be distinct from the handler-function table bytes.
         if (handlerB64 && a.base64 === handlerB64) continue;
+        if (!isValidProgramBytes(a, handlerB64)) continue;
         if (a.type === '[object Uint8Array]' || a.type === 'Uint8Array' || a.type === 'Array') {
           typed.push(a);
         } else if (a.type === 'string') {
@@ -185,93 +168,98 @@ function identifyDispatch(trace, tableElements = {}) {
       if (strings.length) return strings[strings.length - 1];
       return null;
     }
-    // Helper: check if a byte table is valid (non-empty, non-all-zero, not handler table).
-    function isValidProgramBytes(bytes, handlerB64) {
-      if (!bytes || typeof bytes.length !== 'number' || bytes.length === 0) return false;
-      if (handlerB64 && bytes.base64 === handlerB64) return false;
-      // Check for all-zero bytes (base64 of all zeros is a repeating pattern)
-      if (bytes.base64) {
-        // Decode base64 and check if all bytes are zero
-        try {
-          const binary = atob(bytes.base64);
-          for (let i = 0; i < binary.length; i++) {
-            if (binary.charCodeAt(i) !== 0) return true; // Found non-zero byte
-          }
-          return false; // All zeros
-        } catch (e) {
-          // If atob fails, assume valid (can't verify)
-          return true;
-        }
+
+    // Helper: extract qab from caller args
+    function extractQab(callerEvent) {
+      if (!callerEvent || !callerEvent.args) return null;
+      if (callerEvent.args.length > 3 && typeof callerEvent.args[3] === 'number') {
+        return callerEvent.args[3];
+      } else if (callerEvent.args.length === 3 && typeof callerEvent.args[1] === 'number') {
+        return callerEvent.args[1];
       }
-      return true;
+      return null;
     }
 
-    // Priority 1: use the machine's program field (machine['da']) captured at the
-    // dispatch site. This is the ACTUAL program bytes used by the VM dispatch,
-    // and takes precedence over caller/entry args which may be stale or from a
-    // different invocation.
+    // Helper: find the nearest caller event for a dispatch call
+    function findBoundCaller(call) {
+      const dispatchIdx = trace.events.indexOf(call);
+      for (let i = dispatchIdx - 1; i >= 0; i--) {
+        const ev = trace.events[i];
+        if (ev.t === 'caller' && ev.name === call.caller) {
+          return ev;
+        }
+      }
+      return callerEvents.find((e) => e.name === call.caller) || callerEvents[0] || null;
+    }
+
+    // Score each dominant-argc VM-caller call by its nearest caller evidence
+    const candidateCalls = r.allCalls.filter((c) => c.caller && callers.has(c.caller) && c.argc === r.dominantArgc);
+    let dispatchCall = null;
+    let boundCaller = null;
     let tableBytes = null;
-    if (dispatchCall.machine) {
-      // Prefer machine.da if valid
-      if (dispatchCall.machine.da && isValidProgramBytes(dispatchCall.machine.da, handlerB64)) {
-        tableBytes = dispatchCall.machine.da;
-      } else {
-        // Bounded enumeration of other machine fields (<=60)
-        const machineKeys = Object.keys(dispatchCall.machine);
-        for (let i = 0; i < Math.min(machineKeys.length, 60); i++) {
-          const key = machineKeys[i];
-          if (key === 'da') continue; // Already checked
-          const candidate = dispatchCall.machine[key];
-          if (isValidProgramBytes(candidate, handlerB64)) {
-            tableBytes = candidate;
-            break;
+    let qab = null;
+
+    for (const call of candidateCalls) {
+      const caller = findBoundCaller(call);
+      const handlerB64 = call.tableBytes && call.tableBytes.base64;
+
+      // Try to find valid program bytes
+      let candidateBytes = null;
+      if (call.machine) {
+        if (call.machine.da && isValidProgramBytes(call.machine.da, handlerB64)) {
+          candidateBytes = call.machine.da;
+        } else {
+          const machineKeys = Object.keys(call.machine);
+          for (let i = 0; i < Math.min(machineKeys.length, 60); i++) {
+            const key = machineKeys[i];
+            if (key === 'da') continue;
+            const candidate = call.machine[key];
+            if (isValidProgramBytes(candidate, handlerB64)) {
+              candidateBytes = candidate;
+              break;
+            }
           }
         }
       }
-    }
-    // Priority 2: fall back to the bound caller's arguments.
-    if (!tableBytes && boundCaller) {
-      tableBytes = pickProgramFromArgs(boundCaller.args);
-    }
-    // Priority 2b: scan ALL caller events with the same name as the bound
-    // caller — a different invocation of the same function may carry the
-    // program bytes (e.g. the first invocation has a token, a later one has
-    // the Uint8Array program table).
-    if (!tableBytes && boundCaller) {
-      for (const ev of callerEvents) {
-        if (ev.name !== boundCaller.name) continue;
-        tableBytes = pickProgramFromArgs(ev.args);
-        if (tableBytes) break;
+      if (!candidateBytes && caller) {
+        candidateBytes = pickProgramFromArgs(caller.args, handlerB64);
+      }
+      if (!candidateBytes && caller) {
+        for (const ev of callerEvents) {
+          if (ev.name !== caller.name) continue;
+          candidateBytes = pickProgramFromArgs(ev.args, handlerB64);
+          if (candidateBytes) break;
+        }
+      }
+
+      const candidateQab = extractQab(caller);
+      const candidateTableLen = candidateBytes && typeof candidateBytes.length === 'number' ? candidateBytes.length : null;
+      const hasValidProgramBytes = candidateBytes && candidateTableLen > 0 && candidateBytes.base64 && candidateBytes.base64.length > 0;
+      const hasValidQab = candidateQab !== null && typeof candidateQab === 'number';
+
+      // Select the first VALID dispatch call
+      if (hasValidProgramBytes && hasValidQab) {
+        dispatchCall = call;
+        boundCaller = caller;
+        tableBytes = candidateBytes;
+        qab = candidateQab;
+        break;
       }
     }
-    // Priority 3: fall back to entry events.
-    if (!tableBytes) {
-      for (const ev of entryEvents) {
-        tableBytes = pickProgramFromArgs(ev.args);
-        if (tableBytes) break;
-      }
-    }
-    // If no program bytes are available from any source, fail bounded.
-    if (!tableBytes) {
-      throw Object.assign(new Error('oracle_not_reached: no program bytes available from machine fields, caller args, or entry events'), {
+
+    // If no valid dispatch call found, fail bounded
+    if (!dispatchCall) {
+      throw Object.assign(new Error('oracle_not_reached: no valid dispatch call with program bytes and qab'), {
         code: 'oracle_not_reached',
-        detail: { tableBytes: null },
+        detail: {
+          table: r.table,
+          candidateCalls: candidateCalls.length,
+        },
       });
     }
+
     const tableLen = tableBytes && typeof tableBytes.length === 'number' ? tableBytes.length : null;
 
-    // The qab (key register) is a numeric argument of the BOUND caller event.
-    // Convention: gbb(hbb,oab,pab,qab,rab) -> qab is args[3] (index 3) for
-    // 4+ arg callers. For the observed 3-arg caller shape (pc, qab, machine)
-    // the key register is at args[1].
-    let qab = null;
-    if (boundCaller && boundCaller.args) {
-      if (boundCaller.args.length > 3 && typeof boundCaller.args[3] === 'number') {
-        qab = boundCaller.args[3];
-      } else if (boundCaller.args.length === 3 && typeof boundCaller.args[1] === 'number') {
-        qab = boundCaller.args[1];
-      }
-    }
     return {
       // dispatch descriptor
       table: r.table,

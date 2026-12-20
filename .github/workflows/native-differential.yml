@@ -56,6 +56,27 @@ jobs:
       - name: Run offline projector and verdict tests
         run: uv run --extra dev pytest tests/profile_lab/test_opcode43_projector.py tests/profile_lab/test_differential_verdict.py tests/profile_lab/test_cdp_capture_raw.py -v
 
+      - name: Install differential test dependencies
+        shell: bash
+        run: |
+          if [ -f "$DV_DIR/package-lock.json" ]; then
+            npm ci --prefix "$DV_DIR" --ignore-scripts --no-audit --no-fund
+          else
+            npm install --prefix "$DV_DIR" --ignore-scripts --no-audit --no-fund
+          fi
+
+      - name: Build browser bundle for offline tests
+        shell: bash
+        run: |
+          node "$DV_DIR/build-browser-bundle.cjs" -o "$DV_DIR/out/browser-bundle.js"
+          test -f "$DV_DIR/out/browser-bundle.js"
+
+      - name: Run dynamic instrumentation offline tests
+        shell: bash
+        run: |
+          # Test dynamic Function/Blob/eval instrumentation in Node VM (no browser needed)
+          node "$DV_DIR/test_dynamic_instrumentation.cjs"
+
   chrome-and-native-differential:
     name: Authorized Chrome + Native Differential
     runs-on: ubuntu-latest
@@ -171,6 +192,22 @@ jobs:
             "$BUYTEA_DIR/orchestrator.decoded.js" \
             -o "$DV_DIR/out/script.aststate.js"
           test -f "$DV_DIR/out/script.aststate.js"
+
+      - name: Build browser bundle for dynamic code instrumentation
+        shell: bash
+        run: |
+          # Bundle probe-instrument.cjs + discover.cjs for the browser to intercept
+          # dynamic code generation (Function, Blob, eval) and instrument generated
+          # code before execution. This is injected via Page.addScriptToEvaluateOnNewDocument.
+          node "$DV_DIR/build-browser-bundle.cjs" -o "$DV_DIR/out/browser-bundle.js"
+          test -f "$DV_DIR/out/browser-bundle.js"
+
+      - name: Build and test the dynamic-code browser bundle
+        shell: bash
+        run: |
+          node "$DV_DIR/build-browser-bundle.cjs" -o "$DV_DIR/out/browser-bundle.js"
+          test -f "$DV_DIR/out/browser-bundle.js"
+          node --test "$DV_DIR/test_dynamic_instrumentation.cjs"
 
       - name: Capture the Chrome opcode43 oracle
         shell: bash
