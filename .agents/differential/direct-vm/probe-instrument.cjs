@@ -100,12 +100,22 @@ const PROBE_RECORDER = `(function(){
     elementKind: elementKind,
     recordCall: function(table, tableObj, opcode, argc, site, caller, machine){
       if (ev.length < cap) {
+        // Push the base event FIRST so enrichment failures can never lose it.
+        var evt = {
+          t:'call', table: table, opcode: opcode, argc: argc, site: site,
+          tableBytes: null, elementKind: 'unknown',
+          caller: caller || null,
+          machine: null
+        };
+        ev.push(evt);
+        // Enrich tableBytes (guarded: tableObj may be a Proxy or null).
+        try { evt.tableBytes = toBytes(tableObj); } catch(e){}
+        // Enrich elementKind (guarded: tableObj getters may throw).
+        try { evt.elementKind = elementKind(tableObj); } catch(e){}
+        // Enrich machine snapshot (guarded: machine may be null/undefined/Proxy).
         try {
-          var machineSnap = null;
-          if (machine) {
-            machineSnap = {};
-            // Bounded enumeration of machine fields (<=60) to capture program
-            // byte candidates. Prefer machine.da if valid, then other fields.
+          if (machine != null) {
+            var machineSnap = {};
             var fieldCount = 0;
             for (var key in machine) {
               if (fieldCount >= 60) break;
@@ -115,13 +125,8 @@ const PROBE_RECORDER = `(function(){
                 if (bytes) machineSnap[key] = bytes;
               } catch(e){}
             }
+            evt.machine = machineSnap;
           }
-          ev.push({
-            t:'call', table: table, opcode: opcode, argc: argc, site: site,
-            tableBytes: toBytes(tableObj), elementKind: elementKind(tableObj),
-            caller: caller || null,
-            machine: machineSnap
-          });
         } catch(e){}
       }
       return opcode;

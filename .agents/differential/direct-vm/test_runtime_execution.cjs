@@ -529,3 +529,96 @@ test('rejects table where dominant-argc calls occur only outside VM caller', () 
   // Dominant argc=2 is only in the unrelated caller, so the table must be rejected.
   expectRejected(trace, 'dominant-argc calls only outside VM caller must reject');
 });
+
+test('recordCall emits base event when machine is undefined', () => {
+  // When the dispatch call passes no machine argument (or undefined), the
+  // probe must still emit the base call event — enrichment must not prevent it.
+  const source = [
+    'var handlers = new Array();',
+    'var program = new Uint8Array([17, 34, 51, 68]);',
+    'var executionLog = [];',
+    'handlers.push(function (machine) { executionLog.push("h0"); });',
+    'handlers.push(function (machine) { executionLog.push("h1"); });',
+    'function runVM(pc, machine, bytes, qab, extra) {',
+    '  if (bytes.length === 0) return "empty";',
+    // Dispatch with undefined machine argument
+    '  (pc, handlers[0])(undefined);',
+    '  (pc, handlers[1])(undefined);',
+    '  return qab;',
+    '}',
+    'function startVM(input, options) {',
+    '  return runVM(1, null, program, 73, options);',
+    '}',
+    'window.executionResult = startVM({ key: "vm" }, {});',
+  ].join('\n');
+  const { trace } = execute(source);
+  const calls = trace.events.filter((e) => e.t === 'call' && e.table === 'handlers');
+  assert.equal(calls.length, 2, 'both calls emitted despite undefined machine');
+  assert.equal(calls[0].opcode, 0);
+  assert.equal(calls[1].opcode, 1);
+  assert.ok(calls.every((c) => c.machine === null), 'machine is null for undefined arg');
+  assert.ok(calls.every((c) => c.caller === 'runVM'), 'caller is recorded');
+});
+
+test('recordCall emits base event when machine is a throwing Proxy', () => {
+  // A Proxy whose ownKeys/get throws must not prevent the base call event.
+  // The probe's enrichment (machine field enumeration) must be guarded.
+  const source = [
+    'var handlers = new Array();',
+    'var program = new Uint8Array([17, 34, 51, 68]);',
+    'var executionLog = [];',
+    'handlers.push(function (machine) { executionLog.push("h0"); });',
+    'handlers.push(function (machine) { executionLog.push("h1"); });',
+    'function runVM(pc, machine, bytes, qab, extra) {',
+    '  if (bytes.length === 0) return "empty";',
+    // Create a throwing Proxy as the machine argument
+    '  var badMachine = new Proxy({}, {',
+    '    ownKeys: function() { throw new Error("ownKeys blocked"); },',
+    '    get: function() { throw new Error("get blocked"); },',
+    '    getOwnPropertyDescriptor: function() { throw new Error("gopd blocked"); }',
+    '  });',
+    '  (pc, handlers[0])(badMachine);',
+    '  (pc, handlers[1])(badMachine);',
+    '  return qab;',
+    '}',
+    'function startVM(input, options) {',
+    '  return runVM(1, null, program, 73, options);',
+    '}',
+    'window.executionResult = startVM({ key: "vm" }, {});',
+  ].join('\n');
+  const { trace } = execute(source);
+  const calls = trace.events.filter((e) => e.t === 'call' && e.table === 'handlers');
+  assert.equal(calls.length, 2, 'both calls emitted despite throwing Proxy machine');
+  assert.equal(calls[0].opcode, 0);
+  assert.equal(calls[1].opcode, 1);
+  assert.ok(calls.every((c) => c.caller === 'runVM'), 'caller is recorded');
+});
+
+test('recordCall still captures machine.da for normal machine objects', () => {
+  // Verify that the guarded enrichment does not break normal machine.da capture.
+  const source = [
+    'var handlers = new Array();',
+    'var program = new Uint8Array([17, 34, 51, 68]);',
+    'var executionLog = [];',
+    'function Machine(key) { this.key = key; this.da = program; }',
+    'handlers.push(function (machine) { executionLog.push("h:" + machine.key); });',
+    'handlers.push(function (machine) { executionLog.push("unused"); });',
+    'function runVM(pc, machine, bytes, qab, extra) {',
+    '  if (bytes.length === 0) return "empty";',
+    '  (pc, handlers[0])(machine);',
+    '  return qab;',
+    '}',
+    'function startVM(input, options) {',
+    '  var machine = new Machine(input.key);',
+    '  return runVM(1, machine, program, 73, options);',
+    '}',
+    'window.executionResult = startVM({ key: "real-vm" }, {});',
+  ].join('\n');
+  const { trace } = execute(source);
+  const calls = trace.events.filter((e) => e.t === 'call' && e.table === 'handlers');
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].machine, 'machine snapshot is captured');
+  assert.ok(calls[0].machine.da, 'machine.da is captured');
+  assert.equal(calls[0].machine.da.length, 4, 'machine.da has correct length');
+  assert.equal(calls[0].machine.da.base64, 'ESIzRA==', 'machine.da base64 matches program');
+});
