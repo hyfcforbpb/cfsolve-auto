@@ -10,6 +10,7 @@ var executionLog = [];
 
 function Machine(key) {
   this.key = key;
+  this.da = program;
 }
 
 handlers.push(function (machine) {

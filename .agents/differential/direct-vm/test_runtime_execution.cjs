@@ -107,7 +107,7 @@ test('accepts a dynamic handler table that grows from length 1 to 256', () => {
     'var handlers = new Array();',
     'var program = new Uint8Array([17, 34, 51, 68]);',
     'var executionLog = [];',
-    'function Machine(key) { this.key = key; }',
+    'function Machine(key) { this.key = key; this.da = program; }',
     'handlers.push(function (machine) { executionLog.push("h:" + machine.key); });',
     'function runVM(pc, machine, bytes, qab, extra) {',
     '  if (bytes.length === 0) return "empty";',
@@ -251,4 +251,42 @@ test('machine.da takes precedence over conflicting caller/entry args', () => {
   // Must NOT use caller bytes (AQID) or entry bytes (BAUG)
   assert.notEqual(result.piEntry.tableBytes.base64, 'AQID');
   assert.notEqual(result.piEntry.tableBytes.base64, 'BAUG');
+});
+
+test('bounded enumeration finds program under non-da machine field', () => {
+  // machine.da is absent; the real program is under machine.prog. An all-zero
+  // handler-function table is also present (must not be selected).
+  const machineProg = { type: '[object Uint8Array]', length: 8, base64: 'cyEeFbziDVo=' };
+  const allZeroBytes = { type: '[object Uint8Array]', length: 256, base64: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==' };
+  const trace = {
+    events: [
+      { t: 'entry', name: 'startVM', site: 1000, args: ['AA==', 'object', 'object'] },
+      { t: 'caller', name: 'runVM', site: 500, args: [1, 'object', 0, 218, 'object'] },
+      { t: 'call', table: 'zI', opcode: 0, argc: 1, site: 600, tableBytes: allZeroBytes, elementKind: 'functions', caller: 'runVM', machine: { prog: machineProg, other: allZeroBytes } },
+    ],
+  };
+  const result = identifyDispatch(trace, { zI: 'functions' });
+  assert.equal(result.table, 'zI');
+  assert.equal(result.caller, 'runVM');
+  assert.equal(result.gbb[0].qab, 218);
+  assert.equal(result.piEntry.tableBytes.base64, 'cyEeFbziDVo=', 'finds program under machine.prog');
+  assert.equal(result.piEntry.tableLen, 8);
+  // Must NOT use all-zero handler table bytes
+  assert.notEqual(result.piEntry.tableBytes.base64, allZeroBytes.base64);
+});
+
+test('fails oracle_not_reached when no valid program bytes in machine fields', () => {
+  // machine.da is absent, other fields are all-zero or invalid
+  const allZeroBytes = { type: '[object Uint8Array]', length: 256, base64: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==' };
+  const trace = {
+    events: [
+      { t: 'entry', name: 'startVM', site: 1000, args: ['AA==', 'object', 'object'] },
+      { t: 'caller', name: 'runVM', site: 500, args: [1, 'object', 0, 218, 'object'] },
+      { t: 'call', table: 'zI', opcode: 0, argc: 1, site: 600, tableBytes: allZeroBytes, elementKind: 'functions', caller: 'runVM', machine: { other: allZeroBytes } },
+    ],
+  };
+  assert.throws(() => identifyDispatch(trace, { zI: 'functions' }), (error) => {
+    assert.equal(error.code, 'oracle_not_reached');
+    return true;
+  });
 });

@@ -101,11 +101,26 @@ const PROBE_RECORDER = `(function(){
     recordCall: function(table, tableObj, opcode, argc, site, caller, machine){
       if (ev.length < cap) {
         try {
+          var machineSnap = null;
+          if (machine) {
+            machineSnap = {};
+            // Bounded enumeration of machine fields (<=60) to capture program
+            // byte candidates. Prefer machine.da if valid, then other fields.
+            var fieldCount = 0;
+            for (var key in machine) {
+              if (fieldCount >= 60) break;
+              fieldCount++;
+              try {
+                var bytes = toBytes(machine[key]);
+                if (bytes) machineSnap[key] = bytes;
+              } catch(e){}
+            }
+          }
           ev.push({
             t:'call', table: table, opcode: opcode, argc: argc, site: site,
             tableBytes: toBytes(tableObj), elementKind: elementKind(tableObj),
             caller: caller || null,
-            machine: machine ? { da: toBytes(machine.da) } : null
+            machine: machineSnap
           });
         } catch(e){}
       }

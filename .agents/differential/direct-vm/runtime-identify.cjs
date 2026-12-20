@@ -152,13 +152,49 @@ function identifyDispatch(trace, tableElements = {}) {
       if (strings.length) return strings[strings.length - 1];
       return null;
     }
+    // Helper: check if a byte table is valid (non-empty, non-all-zero, not handler table).
+    function isValidProgramBytes(bytes, handlerB64) {
+      if (!bytes || typeof bytes.length !== 'number' || bytes.length === 0) return false;
+      if (handlerB64 && bytes.base64 === handlerB64) return false;
+      // Check for all-zero bytes (base64 of all zeros is a repeating pattern)
+      if (bytes.base64) {
+        // Decode base64 and check if all bytes are zero
+        try {
+          const binary = atob(bytes.base64);
+          for (let i = 0; i < binary.length; i++) {
+            if (binary.charCodeAt(i) !== 0) return true; // Found non-zero byte
+          }
+          return false; // All zeros
+        } catch (e) {
+          // If atob fails, assume valid (can't verify)
+          return true;
+        }
+      }
+      return true;
+    }
+
     // Priority 1: use the machine's program field (machine['da']) captured at the
     // dispatch site. This is the ACTUAL program bytes used by the VM dispatch,
     // and takes precedence over caller/entry args which may be stale or from a
     // different invocation.
     let tableBytes = null;
-    if (dispatchCall.machine && dispatchCall.machine.da) {
-      tableBytes = dispatchCall.machine.da;
+    if (dispatchCall.machine) {
+      // Prefer machine.da if valid
+      if (dispatchCall.machine.da && isValidProgramBytes(dispatchCall.machine.da, handlerB64)) {
+        tableBytes = dispatchCall.machine.da;
+      } else {
+        // Bounded enumeration of other machine fields (<=60)
+        const machineKeys = Object.keys(dispatchCall.machine);
+        for (let i = 0; i < Math.min(machineKeys.length, 60); i++) {
+          const key = machineKeys[i];
+          if (key === 'da') continue; // Already checked
+          const candidate = dispatchCall.machine[key];
+          if (isValidProgramBytes(candidate, handlerB64)) {
+            tableBytes = candidate;
+            break;
+          }
+        }
+      }
     }
     // Priority 2: fall back to the bound caller's arguments.
     if (!tableBytes && boundCaller) {
@@ -173,7 +209,7 @@ function identifyDispatch(trace, tableElements = {}) {
     }
     // If no program bytes are available from any source, fail bounded.
     if (!tableBytes) {
-      throw Object.assign(new Error('oracle_not_reached: no program bytes available from machine.da, caller args, or entry events'), {
+      throw Object.assign(new Error('oracle_not_reached: no program bytes available from machine fields, caller args, or entry events'), {
         code: 'oracle_not_reached',
         detail: { tableBytes: null },
       });
