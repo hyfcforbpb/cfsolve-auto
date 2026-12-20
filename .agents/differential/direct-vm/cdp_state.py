@@ -158,11 +158,31 @@ def main():
     state_value = drain.get("result", {}).get("value")
     state = json.loads(state_value) if state_value else None
 
-    # RUNTIME FALLBACK: when static mode yields no state, drain window.__vmProbe,
-    # save the probe trace runner-local, and invoke runtime-identify.cjs to
-    # produce the SAME state shape as static mode. Subprocess stdout/stderr is
-    # sanitized so raw state never prints.
-    if state is None:
+    # Check if the static state is complete (has all required snapshot fields).
+    # Incomplete static states must fall back to probe, not just null states.
+    def _state_complete(s):
+        if not s:
+            return False
+        pi_entry = s.get("piEntry") or {}
+        table_bytes = pi_entry.get("tableBytes") or {}
+        base64 = table_bytes.get("base64")
+        table_len = pi_entry.get("tableLen")
+        pi_dispatch = s.get("piDispatch") or {}
+        opcode = pi_dispatch.get("opcode")
+        gbb = s.get("gbb") or []
+        qab = gbb[0].get("qab") if gbb else None
+        return (
+            isinstance(base64, str) and len(base64) > 0
+            and isinstance(table_len, int) and table_len > 0
+            and isinstance(opcode, int)
+            and isinstance(qab, int)
+        )
+
+    # RUNTIME FALLBACK: when static mode yields no state OR an incomplete state,
+    # drain window.__vmProbe, save the probe trace runner-local, and invoke
+    # runtime-identify.cjs to produce the SAME state shape as static mode.
+    # Subprocess stdout/stderr is sanitized so raw state never prints.
+    if not _state_complete(state):
         probe_drain = cdp.call("Runtime.evaluate", {
             "expression": "JSON.stringify(window.__vmProbe || null)",
             "returnByValue": True,

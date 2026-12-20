@@ -703,3 +703,84 @@ test('static-success: probe fallback produces state when __vmState is null', () 
   const { parseScript } = require('./discover.cjs');
   parseScript(code);
 });
+
+// ---------------------------------------------------------------------------
+// 21. State completeness: incomplete static states must trigger probe fallback
+// ---------------------------------------------------------------------------
+
+test('state completeness: incomplete static state triggers probe fallback', () => {
+  // Simulate the _state_complete logic from cdp_state.py
+  function _state_complete(s) {
+    if (!s) return false;
+    const piEntry = s.piEntry || {};
+    const tableBytes = piEntry.tableBytes || {};
+    const base64 = tableBytes.base64;
+    const tableLen = piEntry.tableLen;
+    const piDispatch = s.piDispatch || {};
+    const opcode = piDispatch.opcode;
+    const gbb = s.gbb || [];
+    const qab = gbb[0] && gbb[0].qab;
+    return (
+      typeof base64 === 'string' && base64.length > 0
+      && typeof tableLen === 'number' && tableLen > 0
+      && typeof opcode === 'number'
+      && typeof qab === 'number'
+    );
+  }
+
+  // Complete state: all fields present
+  const completeState = {
+    piEntry: { tableBytes: { base64: 'cyEeFbziDVo=' }, tableLen: 8 },
+    piDispatch: { opcode: 0 },
+    gbb: [{ qab: 73 }],
+  };
+  assert.strictEqual(_state_complete(completeState), true, 'complete state is complete');
+
+  // Incomplete states: missing required fields
+  assert.strictEqual(_state_complete(null), false, 'null state is incomplete');
+  assert.strictEqual(_state_complete({}), false, 'empty state is incomplete');
+  assert.strictEqual(_state_complete({ piEntry: {} }), false, 'missing tableBytes is incomplete');
+  assert.strictEqual(_state_complete({ piEntry: { tableBytes: {} } }), false, 'missing base64 is incomplete');
+  assert.strictEqual(_state_complete({ piEntry: { tableBytes: { base64: '' } } }), false, 'empty base64 is incomplete');
+  assert.strictEqual(_state_complete({ piEntry: { tableBytes: { base64: 'cyEeFbziDVo=' } } }), false, 'missing tableLen is incomplete');
+  assert.strictEqual(_state_complete({ piEntry: { tableBytes: { base64: 'cyEeFbziDVo=' }, tableLen: 0 } }), false, 'zero tableLen is incomplete');
+  assert.strictEqual(_state_complete({ piEntry: { tableBytes: { base64: 'cyEeFbziDVo=' }, tableLen: 8 } }), false, 'missing piDispatch is incomplete');
+  assert.strictEqual(_state_complete({ piEntry: { tableBytes: { base64: 'cyEeFbziDVo=' }, tableLen: 8 }, piDispatch: {} }), false, 'missing opcode is incomplete');
+  assert.strictEqual(_state_complete({ piEntry: { tableBytes: { base64: 'cyEeFbziDVo=' }, tableLen: 8 }, piDispatch: { opcode: 0 } }), false, 'missing gbb is incomplete');
+  assert.strictEqual(_state_complete({ piEntry: { tableBytes: { base64: 'cyEeFbziDVo=' }, tableLen: 8 }, piDispatch: { opcode: 0 }, gbb: [] }), false, 'empty gbb is incomplete');
+  assert.strictEqual(_state_complete({ piEntry: { tableBytes: { base64: 'cyEeFbziDVo=' }, tableLen: 8 }, piDispatch: { opcode: 0 }, gbb: [{}] }), false, 'missing qab is incomplete');
+});
+
+test('state completeness: complete static state stays primary', () => {
+  // A complete static state should NOT trigger probe fallback
+  function _state_complete(s) {
+    if (!s) return false;
+    const piEntry = s.piEntry || {};
+    const tableBytes = piEntry.tableBytes || {};
+    const base64 = tableBytes.base64;
+    const tableLen = piEntry.tableLen;
+    const piDispatch = s.piDispatch || {};
+    const opcode = piDispatch.opcode;
+    const gbb = s.gbb || [];
+    const qab = gbb[0] && gbb[0].qab;
+    return (
+      typeof base64 === 'string' && base64.length > 0
+      && typeof tableLen === 'number' && tableLen > 0
+      && typeof opcode === 'number'
+      && typeof qab === 'number'
+    );
+  }
+
+  const completeState = {
+    piEntry: { tableBytes: { base64: 'cyEeFbziDVo=' }, tableLen: 8 },
+    piDispatch: { opcode: 0 },
+    gbb: [{ qab: 73 }],
+  };
+
+  // Complete state should be used as-is (primary), not trigger fallback
+  assert.strictEqual(_state_complete(completeState), true);
+  // The fallback condition is `not _state_complete(state)`, so complete state
+  // means fallback is NOT triggered.
+  const shouldFallback = !_state_complete(completeState);
+  assert.strictEqual(shouldFallback, false, 'complete state does not trigger fallback');
+});
