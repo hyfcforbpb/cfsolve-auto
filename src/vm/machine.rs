@@ -265,7 +265,7 @@ mod tests {
                class M { constructor() { \
                  this.regs = {}; var regs = this.regs; \
                  this.mask = 0; this.pcField = 0; this.keyField = 1; \
-                 this.programField = 2; this.cellsField = 3; \
+                 this.programField = 2; this.cellsField = 3; this.P = 2; this.C = 3; \
                  regs.D = this.pcField; regs.F = this.keyField; \
                } } \
                var IY = [(m) => { m.answer = 23; }]; \
