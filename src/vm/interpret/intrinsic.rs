@@ -307,55 +307,62 @@ fn unary_operator_codes(function: &Function<'_>) -> Option<Vec<(u8, u8)>> {
 }
 
 fn unary_statement_codes(statement: &Statement<'_>, native: &mut Vec<u8>) -> Option<()> {
-    if let Statement::BlockStatement(block) = statement {
-        for statement in &block.body {
-            unary_statement_codes(statement, native)?;
-        }
-        return Some(());
-    }
-    if let Statement::SwitchStatement(switch) = statement {
-        if matches!(
-            switch.discriminant.without_parentheses(),
-            Expression::Identifier(identifier) if identifier.name == "operator"
-        ) {
-            for case in &switch.cases {
-                let Some(test) = &case.test else {
-                    continue;
-                };
-                let Expression::NumericLiteral(number) = test.without_parentheses() else {
-                    return None;
-                };
-                native.push(convert::byte(number.value)?);
+    match statement {
+        Statement::BlockStatement(block) => {
+            for statement in &block.body {
+                unary_statement_codes(statement, native)?;
             }
+            Some(())
         }
-        return Some(());
-    }
-    let Statement::IfStatement(conditional) = statement else {
-        return Some(());
-    };
-    if let Expression::BinaryExpression(test) = conditional.test.without_parentheses()
-        && matches!(
-            test.operator,
-            BinaryOperator::Equality | BinaryOperator::StrictEquality
-        )
-    {
-        let code = match (
-            test.left.without_parentheses(),
-            test.right.without_parentheses(),
-        ) {
-            (Expression::NumericLiteral(number), _) => Some(number.value),
-            (_, Expression::NumericLiteral(number)) => Some(number.value),
-            _ => None,
-        };
-        if let Some(code) = code {
-            native.push(convert::byte(code)?);
+        Statement::SwitchStatement(switch) => {
+            if matches!(
+                switch.discriminant.without_parentheses(),
+                Expression::Identifier(identifier) if identifier.name == "operator"
+            ) {
+                for case in &switch.cases {
+                    let Some(test) = &case.test else {
+                        continue;
+                    };
+                    let Expression::NumericLiteral(number) = test.without_parentheses() else {
+                        return None;
+                    };
+                    native.push(convert::byte(number.value)?);
+                }
+            }
+            Some(())
         }
+        Statement::IfStatement(conditional) => {
+            if let Expression::BinaryExpression(test) = conditional.test.without_parentheses()
+                && matches!(
+                    test.operator,
+                    BinaryOperator::Equality | BinaryOperator::StrictEquality
+                )
+            {
+                let code = match (
+                    test.left.without_parentheses(),
+                    test.right.without_parentheses(),
+                ) {
+                    (Expression::NumericLiteral(number), _) => Some(number.value),
+                    (_, Expression::NumericLiteral(number)) => Some(number.value),
+                    _ => None,
+                };
+                if let Some(code) = code {
+                    native.push(convert::byte(code)?);
+                }
+            }
+            unary_statement_codes(&conditional.consequent, native)?;
+            if let Some(alternate) = &conditional.alternate {
+                unary_statement_codes(alternate, native)?;
+            }
+            Some(())
+        }
+        Statement::ReturnStatement(_) | Statement::ExpressionStatement(_) | Statement::ThrowStatement(_) => {
+            // These statements don't contain operator comparisons to extract
+            Some(())
+        }
+        _ => Some(()),
     }
-    unary_statement_codes(&conditional.consequent, native)?;
-    if let Some(alternate) = &conditional.alternate {
-        unary_statement_codes(alternate, native)?;
-    }
-    Some(())
+}
 }
 
 pub(crate) fn unary_operator(code: f64) -> Option<UnaryOperator> {
