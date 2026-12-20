@@ -1105,6 +1105,22 @@ mod tests {
             let t4 = CONVERT_PRIMITIVE.replace("    var temporary;\n", "").replace("var method = temporary =", "var temporary =").replace("$get", "getMethod").replace("$apply", "invoke").replace("$unwrap", "unwrap").replace("$realm", "realm");
             eprintln!("DIAG: dynamic_converts variant4 (var temporary + concrete names) = {}", pattern::matches(
                 &pattern::template(&t4), native.script, convert_fn, &pattern::binary_helpers(&native)).is_some());
+            // Check if a simple $get placeholder can match a declared function
+            let simple_template = "function test(value) { return $get(value, 0); }";
+            let simple_source = r#"
+                function getMethod(object, key) { return object[key]; }
+                function test(value) { return getMethod(value, 0); }
+            "#;
+            let mut simple_native = crate::vm::session::Session::new(simple_source);
+            crate::vm::interpret::prepare(&mut simple_native);
+            let simple_test = simple_native.declared("test");
+            let simple_match = pattern::matches(
+                &pattern::template(simple_template),
+                simple_native.script,
+                simple_test,
+                &pattern::binary_helpers(&simple_native),
+            );
+            eprintln!("DIAG: simple $get match with declared function = {}", simple_match.is_some());
             // Check unproxies
             let unproxy_fn = native.declared("unproxy");
             eprintln!("DIAG: unproxies(unproxy) = {}", unproxies(&native, unproxy_fn));
