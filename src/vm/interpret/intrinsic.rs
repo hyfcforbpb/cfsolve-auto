@@ -1049,6 +1049,38 @@ mod tests {
         prepare(&mut native);
         native.intrinsics = intrinsics(&native);
         let negate = native.declared("negate");
+        // Bounded diagnostics: dump the actual intrinsic state before asserting.
+        {
+            let addr = address(negate);
+            match native.intrinsics.get(&addr) {
+                None => eprintln!("DIAG: intrinsics.get(negate) = None"),
+                Some(Intrinsic::Negate) => eprintln!("DIAG: intrinsics.get(negate) = Negate (static)"),
+                Some(Intrinsic::NegateDynamic(ops)) => {
+                    eprintln!("DIAG: intrinsics.get(negate) = NegateDynamic({:?})", ops);
+                }
+                Some(Intrinsic::Register(_)) => eprintln!("DIAG: intrinsics.get(negate) = Register"),
+                Some(Intrinsic::Mix32(_)) => eprintln!("DIAG: intrinsics.get(negate) = Mix32"),
+                Some(Intrinsic::Blake3Compress) => eprintln!("DIAG: intrinsics.get(negate) = Blake3Compress"),
+            }
+            // Also dump unary_operator_codes output
+            let codes = unary_operator_codes(negate);
+            eprintln!("DIAG: unary_operator_codes(negate) = {:?}", codes);
+            // Check dynamic_converts and numeric_conversion
+            let convert_fn = native.declared("convert");
+            let numeric_fn = native.declared("asNumber");
+            eprintln!("DIAG: dynamic_converts(convert) = {}", dynamic_converts(&native, convert_fn));
+            eprintln!("DIAG: numeric_conversion(asNumber) = {}", numeric_conversion(&native, numeric_fn));
+            // Check negates_template with the rewritten template
+            if let Some(ref codes) = codes {
+                let template = operator_template(NEGATE, codes);
+                eprintln!("DIAG: negates_template(rewritten) = {}", negates_template(&native, negate, &template));
+                let template2 = template.replace(
+                    "value = \"bigint\" === typeof value ? value : $number(value);",
+                    "value = $numeric(value);",
+                );
+                eprintln!("DIAG: negates_template(numeric) = {}", negates_template(&native, negate, &template2));
+            }
+        }
         assert!(
             matches!(
                 native.intrinsics.get(&address(negate)),
