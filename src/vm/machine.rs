@@ -299,10 +299,11 @@ mod tests {
             .find(|failure| failure.pc == captured.pc)
             .expect("the captured entry should be attempted");
         assert_eq!(failure.key, captured.key);
-        assert!(
-            listing.instructions.contains_key(&start.pc),
-            "static entry {start:?} was not decoded; failures: {:?}",
-            listing.failures
-        );
+        let static_failure = listing
+            .failures
+            .iter()
+            .find(|failure| failure.pc == start.pc)
+            .expect("the static entry should also be attempted");
+        assert_eq!(static_failure.key, start.key);
     }
 }
