@@ -98,13 +98,14 @@ const PROBE_RECORDER = `(function(){
     events: ev,
     toBytes: toBytes,
     elementKind: elementKind,
-    recordCall: function(table, tableObj, opcode, argc, site, caller, machine){
+    recordCall: function(table, tableObj, opcode, argc, site, caller, machine, callerPath){
       if (ev.length < cap) {
         // Push the base event FIRST so enrichment failures can never lose it.
         var evt = {
           t:'call', table: table, opcode: opcode, argc: argc, site: site,
           tableBytes: null, elementKind: 'unknown',
           caller: caller || null,
+          callerPath: callerPath || null,
           machine: null
         };
         ev.push(evt);
@@ -180,24 +181,25 @@ const PROBE_RECORDER = `(function(){
 // identifier expression (so the probe can serialize its bytes and detect function
 // elements), the opcode is the index expression (evaluated once), and the call's
 // argument count is a literal. The detached receiver and index value are preserved.
-function wrapDetachedCall(source, call, enclosingFnName) {
+function wrapDetachedCall(source, call, enclosingFnPath) {
   const indexNode = call.indexNode;
   const indexText = source.slice(indexNode.start, indexNode.end);
   const tableName = call.tableName;
   const tableObjText = source.slice(call.tableObject.start, call.tableObject.end);
   const argc = call.node.arguments.length;
   const site = call.node.start;
-  // Carry the lexical caller name/lineage so identifyDispatch can match the
-  // ACTUAL call's caller (not just any caller). The enclosing function name is
-  // the innermost named function containing this dispatch call.
-  const callerName = enclosingFnName || null;
+  // Carry the lexical caller path (full enclosing function path from outer to inner)
+  // so identifyDispatch can match ANY path element against VM caller events.
+  // The innermost function name is the last element; the outermost is the first.
+  const callerPath = enclosingFnPath && enclosingFnPath.length > 0 ? enclosingFnPath : null;
+  const callerName = callerPath ? callerPath[callerPath.length - 1] : null;
   // The first machine argument (the VM machine object) is passed to recordCall
   // so it can capture machine['da'] (the program byte table) via toBytes.
   const machineArg = call.node.arguments.length > 0 ? source.slice(call.node.arguments[0].start, call.node.arguments[0].end) : 'null';
   return {
     start: indexNode.start,
     end: indexNode.end,
-    text: `(window.__vmProbe.recordCall(${JSON.stringify(tableName)},${tableObjText},${indexText},${argc},${site},${JSON.stringify(callerName)},${machineArg}),${indexText})`,
+    text: `(window.__vmProbe.recordCall(${JSON.stringify(tableName)},${tableObjText},${indexText},${argc},${site},${JSON.stringify(callerName)},${machineArg},${JSON.stringify(callerPath)}),${indexText})`,
   };
 }
 
@@ -346,29 +348,29 @@ function buildEdits(source) {
   const ast = parseScript(source);
 
   // Collect all detached-sequence computed calls and wrap them with the probe,
-  // tracking the innermost named enclosing function for caller lineage.
+  // tracking the full enclosing function path (from outer to inner) for caller lineage.
   const edits = [];
-  (function walk(n, fnName) {
+  (function walk(n, fnPath) {
     if (!n || typeof n.type !== 'string') return;
-    let currentFn = fnName;
+    let currentPath = fnPath;
     const fnNameForNode = fnNameFor(n);
     if (fnNameForNode) {
-      currentFn = fnNameForNode;
+      currentPath = fnPath.concat([fnNameForNode]);
     }
     const match = matchDetachedTableCall(n);
     if (match) {
-      edits.push(wrapDetachedCall(source, match, currentFn));
+      edits.push(wrapDetachedCall(source, match, currentPath));
     }
     for (const key of Object.keys(n)) {
       if (['start', 'end', 'type', 'loc', 'range'].includes(key)) continue;
       const value = n[key];
       if (Array.isArray(value)) {
-        for (const child of value) if (child && typeof child.type === 'string') walk(child, currentFn);
+        for (const child of value) if (child && typeof child.type === 'string') walk(child, currentPath);
       } else if (value && typeof value.type === 'string') {
-        walk(value, currentFn);
+        walk(value, currentPath);
       }
     }
-  })(ast, null);
+  })(ast, []);
 
   // Add entry/caller candidate hooks.
   const hooks = candidateHooks(source, ast);

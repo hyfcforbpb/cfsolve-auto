@@ -681,3 +681,31 @@ test('rejects incomplete candidate with invalid program bytes and qab=null', () 
     return true;
   });
 });
+
+test('nested dispatcher lineage: selects outer VM caller with qab/program bytes', () => {
+  // Regression test for nested dispatcher: arraytables0 has `go` inside `runVM`.
+  // call.caller='go' but caller event is runVM. The identifier must match any
+  // callerPath element against VM caller events and bind qab/program bytes to
+  // the actual VM caller (runVM), not the inner go.
+  const validProgram = {
+    type: '[object Uint8Array]',
+    length: 8,
+    byteLength: 8,
+    base64: 'cyEeFbziDVo=',
+  };
+  const trace = {
+    events: [
+      { t: 'entry', name: 'startVM', site: 1000, args: ['object', 'object'] },
+      // Outer VM caller with qab and program bytes
+      { t: 'caller', name: 'runVM', site: 500, args: [1, 'object', validProgram, 73, 'object'] },
+      // Dispatch call from inner `go` function, but callerPath includes runVM
+      { t: 'call', table: 'zI', opcode: 0, argc: 1, site: 600, tableBytes: { type: 'Array', length: 3, base64: 'AA==' }, elementKind: 'functions', caller: 'go', callerPath: ['runVM', 'go'], machine: { da: validProgram } },
+    ],
+  };
+  const result = identifyDispatch(trace, { zI: 'functions' });
+  assert.equal(result.table, 'zI');
+  assert.equal(result.caller, 'go', 'caller field is the inner function name');
+  assert.equal(result.gbb[0].qab, 73, 'qab comes from outer runVM caller event');
+  assert.equal(result.piEntry.tableBytes.base64, 'cyEeFbziDVo=', 'program bytes from runVM args');
+  assert.equal(result.piEntry.tableLen, 8);
+});

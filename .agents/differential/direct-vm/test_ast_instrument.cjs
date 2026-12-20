@@ -159,7 +159,7 @@ test('instrument: synthetic fixture uses discovered local names', () => {
   // the dispatch call's machine argument (m). The fixture writes
   // `(0, zq[regs[1]])(m)` (space after the comma); the instrumenter preserves
   // the original spacing and the detached receiver.
-  assert.ok(code.includes('(0, zq[((window.__vmState.recordPrDispatch(regs[1],m),regs[1]),(window.__vmProbe.recordCall("zq",zq,regs[1],1,1428,"alphaDispatch",m),regs[1]))])(m)'),
+  assert.ok(code.includes('(0, zq[((window.__vmState.recordPrDispatch(regs[1],m),regs[1]),(window.__vmProbe.recordCall("zq",zq,regs[1],1,1428,"alphaDispatch",m,["alphaDispatch"]),regs[1]))])(m)'),
     'pR detached-sequence form preserved');
   assert.ok(code.includes('recordPiDispatch(regs[0],m)'),
     'pi index wrapped');
@@ -178,12 +178,12 @@ test('instrument: fixed script preserves detached receiver and index', (t) => {
   // pi: (f7, IY[ ... f5[0] ... ])(fP) — detached receiver f7 kept, index f5[0]
   // kept, and the dispatch call's machine argument fP recorded.
   assert.ok(
-    code.includes('(f7,IY[((window.__vmState.recordPiDispatch(f5[0],fP),f5[0]),(window.__vmProbe.recordCall("IY",IY,f5[0],1,408118,"pi",fP),f5[0]))])(fP)'),
+    code.includes('(f7,IY[((window.__vmState.recordPiDispatch(f5[0],fP),f5[0]),(window.__vmProbe.recordCall("IY",IY,f5[0],1,408118,"pi",fP,["fn_20499","fn_55266","fn_97993","fn_102537","fn_103971","pi"]),f5[0]))])(fP)'),
     'pi detached receiver + index preserved',
   );
   // pR: (0, IY[ ... f5[1] ... ])(f8) — machine argument f8 recorded.
   assert.ok(
-    code.includes('(0,IY[((window.__vmState.recordPrDispatch(f5[1],f8),f5[1]),(window.__vmProbe.recordCall("IY",IY,f5[1],1,380227,"pR",f8),f5[1]))])(f8)'),
+    code.includes('(0,IY[((window.__vmState.recordPrDispatch(f5[1],f8),f5[1]),(window.__vmProbe.recordCall("IY",IY,f5[1],1,380227,"pR",f8,["fn_20499","fn_55266","fn_97993","fn_102537","fn_103971","pR"]),f5[1]))])(f8)'),
     'pR detached receiver + index preserved',
   );
 });
@@ -545,7 +545,7 @@ test('runtime identification: finds real dispatch by function elements + 1 arg +
   const trace = {
     events: [
       { t: 'entry', name: 'startVM', site: 1000 },
-      { t: 'caller', name: 'runVM', site: 500 },
+      { t: 'caller', name: 'runVM', site: 500, args: [1, 'object', { type: '[object Uint8Array]', length: 8, base64: 'cyEeFbziDVo=' }, 73, 'object'] },
       { t: 'call', table: 'wH', opcode: 3, argc: 1, site: 200, caller: 'runVM' },
       { t: 'call', table: 'zI', opcode: 0, argc: 1, site: 600, caller: 'runVM', machine: { da: { type: '[object Uint8Array]', length: 8, base64: 'cyEeFbziDVo=' } } },
       { t: 'call', table: 'zI', opcode: 0, argc: 1, site: 650, caller: 'runVM', machine: { da: { type: '[object Uint8Array]', length: 8, base64: 'cyEeFbziDVo=' } } },

@@ -67,9 +67,16 @@ function identifyDispatch(trace, tableElements = {}) {
     // When no dominant argc is known (e.g. hand-authored trace), fall back to
     // accepting any VM-caller call.
     const dominantArgcNum = dominantArgc ? Number(dominantArgc[0]) : null;
+    // Check if any path element matches a VM caller (for nested dispatcher lineage)
+    const hasVmCaller = (c) => {
+      if (c.callerPath && Array.isArray(c.callerPath)) {
+        return c.callerPath.some((name) => callers.has(name));
+      }
+      return c.caller && callers.has(c.caller);
+    };
     const inVmCaller = dominantArgcNum !== null
-      ? tCalls.some((c) => c.caller && callers.has(c.caller) && c.argc === dominantArgcNum)
-      : tCalls.some((c) => c.caller && callers.has(c.caller));
+      ? tCalls.some((c) => hasVmCaller(c) && c.argc === dominantArgcNum)
+      : tCalls.some((c) => hasVmCaller(c));
     // The MAXIMUM observed table length across ALL dispatch calls on this table.
     // A dynamic handler table may be observed at length 1 early and grow (e.g.
     // 1 -> 256) as handlers are registered; using the max accepts such growing
@@ -180,20 +187,55 @@ function identifyDispatch(trace, tableElements = {}) {
       return null;
     }
 
-    // Helper: find the nearest caller event for a dispatch call
+    // Helper: find the nearest caller event for a dispatch call, matching any path element
+    // Prioritize callers with valid program bytes and qab over inner nested callers
     function findBoundCaller(call) {
       const dispatchIdx = trace.events.indexOf(call);
+      // Build the set of caller names to match (from callerPath or caller)
+      const callerNames = call.callerPath && Array.isArray(call.callerPath)
+        ? call.callerPath
+        : (call.caller ? [call.caller] : []);
+
+      // Collect all matching caller events (nearest first)
+      const matchingCallers = [];
       for (let i = dispatchIdx - 1; i >= 0; i--) {
         const ev = trace.events[i];
-        if (ev.t === 'caller' && ev.name === call.caller) {
-          return ev;
+        if (ev.t === 'caller' && callerNames.includes(ev.name)) {
+          matchingCallers.push(ev);
         }
       }
-      return callerEvents.find((e) => e.name === call.caller) || callerEvents[0] || null;
+
+      // If no matching callers found, fallback to first caller event matching any path element
+      if (matchingCallers.length === 0) {
+        for (const name of callerNames) {
+          const found = callerEvents.find((e) => e.name === name);
+          if (found) matchingCallers.push(found);
+        }
+      }
+
+      // Prioritize callers with valid program bytes and qab
+      const handlerB64 = call.tableBytes && call.tableBytes.base64;
+      for (const caller of matchingCallers) {
+        const qab = extractQab(caller);
+        const programBytes = pickProgramFromArgs(caller.args, handlerB64);
+        if (qab !== null && programBytes) {
+          return caller;
+        }
+      }
+
+      // Fallback: return the nearest matching caller
+      return matchingCallers[0] || callerEvents[0] || null;
     }
 
     // Score each dominant-argc VM-caller call by its nearest caller evidence
-    const candidateCalls = r.allCalls.filter((c) => c.caller && callers.has(c.caller) && c.argc === r.dominantArgc);
+    const candidateCalls = r.allCalls.filter((c) => {
+      if (c.argc !== r.dominantArgc) return false;
+      // Check if any path element matches a VM caller
+      if (c.callerPath && Array.isArray(c.callerPath)) {
+        return c.callerPath.some((name) => callers.has(name));
+      }
+      return c.caller && callers.has(c.caller);
+    });
     let dispatchCall = null;
     let boundCaller = null;
     let tableBytes = null;
