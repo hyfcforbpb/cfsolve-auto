@@ -61,11 +61,15 @@ function identifyDispatch(trace, tableElements = {}) {
     const fnElements = tCalls.some((c) => c.elementKind === 'functions') || tableElements[table] === 'functions';
     // The actual call's caller must be a VM caller (a function with a length
     // guard). A table qualifies as a VM-caller candidate if it is dispatched by
-    // a VM caller AT LEAST ONCE (`some`), even if it is also dispatched by an
-    // unrelated caller. This ensures a decoy dispatched both by the VM caller
-    // and by an unrelated caller still counts as a candidate, so two such
-    // candidates surface as AMBIGUOUS rather than silently picking the first.
-    const inVmCaller = tCalls.some((c) => c.caller && callers.has(c.caller));
+    // a VM caller AT LEAST ONCE with the DOMINANT argc. If dominant-argc calls
+    // occur only outside the VM caller, the table is NOT a valid candidate —
+    // a minority-argc VM-caller call must not substitute for the real dispatch.
+    // When no dominant argc is known (e.g. hand-authored trace), fall back to
+    // accepting any VM-caller call.
+    const dominantArgcNum = dominantArgc ? Number(dominantArgc[0]) : null;
+    const inVmCaller = dominantArgcNum !== null
+      ? tCalls.some((c) => c.caller && callers.has(c.caller) && c.argc === dominantArgcNum)
+      : tCalls.some((c) => c.caller && callers.has(c.caller));
     // The MAXIMUM observed table length across ALL dispatch calls on this table.
     // A dynamic handler table may be observed at length 1 early and grow (e.g.
     // 1 -> 256) as handlers are registered; using the max accepts such growing

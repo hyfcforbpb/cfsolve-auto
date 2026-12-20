@@ -491,3 +491,41 @@ test('dispatchCall selects dominant argc when dominant call comes first', () => 
   assert.equal(result.argc, 2, 'dispatchCall uses dominant argc=2 regardless of order');
   assert.equal(result.opcode, 1, 'first dominant-argc call has opcode=1');
 });
+
+test('rejects table where dominant-argc calls occur only outside VM caller', () => {
+  // A table with minority argc=1 calls in the VM caller but dominant argc=2
+  // calls only in an unrelated caller. The table must be rejected because the
+  // dominant dispatch pattern does not occur inside the VM caller.
+  const source = [
+    'var handlers = new Array();',
+    'var program = new Uint8Array([17, 34, 51, 68]);',
+    'var executionLog = [];',
+    'function Machine(key) { this.key = key; this.da = program; }',
+    'handlers.push(function (machine) { executionLog.push("h0:" + machine.key); });',
+    'handlers.push(function (machine) { executionLog.push("h1:" + machine.key); });',
+    'handlers.push(function (machine) { executionLog.push("h2:" + machine.key); });',
+    // VM caller: only minority argc=1 call
+    'function runVM(pc, machine, bytes, qab, extra) {',
+    '  if (bytes.length === 0) return "empty";',
+    '  (pc, handlers[0])(machine);',
+    '  return qab;',
+    '}',
+    // Unrelated caller: dominant argc=2 calls (4 calls = 80% of total 5)
+    'function unrelatedCaller(machine) {',
+    '  (0, handlers[1])(machine, program);',
+    '  (0, handlers[2])(machine, program);',
+    '  (0, handlers[1])(machine, program);',
+    '  (0, handlers[2])(machine, program);',
+    '}',
+    'function startVM(input, options) {',
+    '  var machine = new Machine(input.key);',
+    '  unrelatedCaller(machine);',
+    '  return runVM(1, machine, program, 73, options);',
+    '}',
+    'window.executionResult = startVM({ key: "real-vm" }, {});',
+  ].join('\n');
+  const { trace } = execute(source);
+  // The handlers table has 5 calls: 1× argc=1 (VM caller) + 4× argc=2 (unrelated).
+  // Dominant argc=2 is only in the unrelated caller, so the table must be rejected.
+  expectRejected(trace, 'dominant-argc calls only outside VM caller must reject');
+});
