@@ -287,12 +287,19 @@ mod tests {
         .unwrap();
         let definition = Definition::from_script(parsed.script()).unwrap();
         let machine = Machine::try_new(&definition).unwrap();
-        let captured = Position::new(1, 17);
+        let start = machine.entry();
+        let captured = machine
+            .instruction(&[0, 0], start.pc, start.key)
+            .unwrap()
+            .paths
+            .into_iter()
+            .find_map(|path| path.exit.continues_at())
+            .expect("the static entry should have a successor");
         let listing = machine
             .disassemble_from_entry(&[0, 0], captured, &[], &[])
             .unwrap();
         assert_eq!(listing.functions.first(), Some(&captured));
-        assert_eq!(listing.instructions[&1].key, 17, "{:?}", listing.instructions[&1]);
-        assert!(listing.instructions.contains_key(&0));
+        assert_eq!(listing.instructions[&captured.pc].key, captured.key);
+        assert!(listing.instructions.contains_key(&start.pc));
     }
 }
