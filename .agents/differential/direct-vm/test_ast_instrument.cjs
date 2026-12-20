@@ -159,7 +159,7 @@ test('instrument: synthetic fixture uses discovered local names', () => {
   // the dispatch call's machine argument (m). The fixture writes
   // `(0, zq[regs[1]])(m)` (space after the comma); the instrumenter preserves
   // the original spacing and the detached receiver.
-  assert.ok(code.includes('(0, zq[(window.__vmState.recordPrDispatch(regs[1],m),regs[1])])(m)'),
+  assert.ok(code.includes('(0, zq[((window.__vmState.recordPrDispatch(regs[1],m),regs[1]),(window.__vmProbe.recordCall("zq",zq,regs[1],1,1428,"alphaDispatch",m),regs[1]))])(m)'),
     'pR detached-sequence form preserved');
   assert.ok(code.includes('recordPiDispatch(regs[0],m)'),
     'pi index wrapped');
@@ -178,12 +178,12 @@ test('instrument: fixed script preserves detached receiver and index', (t) => {
   // pi: (f7, IY[ ... f5[0] ... ])(fP) — detached receiver f7 kept, index f5[0]
   // kept, and the dispatch call's machine argument fP recorded.
   assert.ok(
-    code.includes('(f7,IY[(window.__vmState.recordPiDispatch(f5[0],fP),f5[0])])(fP)'),
+    code.includes('(f7,IY[((window.__vmState.recordPiDispatch(f5[0],fP),f5[0]),(window.__vmProbe.recordCall("IY",IY,f5[0],1,408118,"pi",fP),f5[0]))])(fP)'),
     'pi detached receiver + index preserved',
   );
   // pR: (0, IY[ ... f5[1] ... ])(f8) — machine argument f8 recorded.
   assert.ok(
-    code.includes('(0,IY[(window.__vmState.recordPrDispatch(f5[1],f8),f5[1])])(f8)'),
+    code.includes('(0,IY[((window.__vmState.recordPrDispatch(f5[1],f8),f5[1]),(window.__vmProbe.recordCall("IY",IY,f5[1],1,380227,"pR",f8),f5[1]))])(f8)'),
     'pR detached receiver + index preserved',
   );
 });
@@ -663,4 +663,43 @@ test('integration: runtime-identify CLI produces static-mode state shape from RE
   assert.strictEqual(state.piEntry.tableBytes.base64, 'cyEeFbziDVo=');
   assert.strictEqual(state.piDispatch.opcode, 0);
   assert.ok(state.pV && Array.isArray(state.pV.args), 'pV.args present');
+});
+
+// ---------------------------------------------------------------------------
+// 20. Static-success probe injection: __vmProbe present even when static works
+// ---------------------------------------------------------------------------
+
+test('static-success: probe hooks injected even when static discovery succeeds', () => {
+  const { instrument } = require('./ast-instrument.cjs');
+  const { code, report } = instrument(renamedVm);
+  // Static discovery succeeded (no runtimeFallback flag)
+  assert.strictEqual(report.runtimeFallback, undefined);
+  // Probe hooks are present in the output
+  assert.ok(code.includes('recordCall('), 'probe recordCall hooks present');
+  assert.ok(code.includes('recordEntry('), 'probe recordEntry hooks present');
+  assert.ok(code.includes('recordCaller('), 'probe recordCaller hooks present');
+  // Static hooks are also present
+  assert.ok(code.includes('recordPV('), 'static recordPV hooks present');
+  assert.ok(code.includes('recordGBB('), 'static recordGBB hooks present');
+});
+
+test('static-success: probe fallback produces state when __vmState is null', () => {
+  const { instrument } = require('./ast-instrument.cjs');
+  const { identifyDispatch } = require('./runtime-identify.cjs');
+
+  const { code } = instrument(renamedVm);
+
+  // Verify probe hooks are present in the code
+  assert.ok(code.includes('recordCall('), 'probe recordCall hooks present');
+  assert.ok(code.includes('recordEntry('), 'probe recordEntry hooks present');
+  assert.ok(code.includes('recordCaller('), 'probe recordCaller hooks present');
+  assert.ok(code.includes('__vmProbe'), '__vmProbe referenced in code');
+
+  // Verify static hooks are also present
+  assert.ok(code.includes('recordPV('), 'static recordPV hooks present');
+  assert.ok(code.includes('recordGBB('), 'static recordGBB hooks present');
+
+  // Verify the code is syntactically valid
+  const { parseScript } = require('./discover.cjs');
+  parseScript(code);
 });

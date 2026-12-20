@@ -52,11 +52,12 @@ function paramNames(fnNode) {
 }
 
 function instrument(source) {
-  // STATIC-FIRST: try the structural discovery. When it fails (e.g. `arrayTables:
-  // 0`, or a handler table built with `new Array()` / `.push()` and thus no
-  // ArrayExpression), fall back to the RUNTIME probe instrumenter, which wraps
-  // every detached computed call so the real dispatch can be identified at
-  // runtime by function elements + single machine arg + actual VM caller.
+  // STATIC-FIRST: try the structural discovery on the ORIGINAL code. When it
+  // fails (e.g. `arrayTables: 0`, or a handler table built with `new Array()` /
+  // `.push()` and thus no ArrayExpression), fall back to the RUNTIME probe
+  // instrumenter, which wraps every detached computed call so the real dispatch
+  // can be identified at runtime by function elements + single machine arg +
+  // actual VM caller.
   let discovered;
   try {
     discovered = discover(source);
@@ -72,6 +73,14 @@ function instrument(source) {
     throw err;
   }
   const { dispatch, caller, entry } = discovered;
+
+  // ALWAYS run probe.instrument on ORIGINAL code first, then apply static
+  // instrument edits on the probe output. The probe hook sequence ends in the
+  // index identifier, so static discovery should not wrap it again. This
+  // preserves detached receiver/index and avoids double recordCall recursion/
+  // timeout.
+  const { instrument: probeInstrument } = require('./probe-instrument.cjs');
+  const { code: probeCode } = probeInstrument(source);
 
   const edits = [];
   const push = (offset, text) => edits.push({ offset, text });
@@ -156,20 +165,62 @@ function instrument(source) {
     });
   }
 
-  // Apply all edits against the ORIGINAL AST offsets in a single coordinated
-  // pass. Normalize every edit to a {start, end, text} range (a body-start
-  // injection is a zero-width range start===end), then apply from the end of the
-  // file backward so earlier offsets stay valid. Mixing replacements and
-  // insertions in separate passes would shift offsets and corrupt the output.
-  const ranges = edits.map((e) =>
+  // Merge static edits with probe edits on ORIGINAL source. For same zero-width
+  // body-start offset, concatenate hook statements directly. For same replacement
+  // range (index), join the two wrapper texts with `,` so both recorders execute
+  // in a sequence. For other ranges apply descending offset order once.
+  const { buildEdits } = require('./probe-instrument.cjs');
+  const probeEdits = buildEdits(source);
+
+  // Normalize static edits to ranges
+  const staticRanges = edits.map((e) =>
     e.offset !== undefined
       ? { start: e.offset, end: e.offset, text: e.text }
       : { start: e.start, end: e.end, text: e.text },
   );
-  ranges.sort((a, b) => b.start - a.start || b.end - a.end);
+
+  // Merge ranges: combine same ranges, apply descending offset order
+  const mergedRanges = [];
+  const usedProbe = new Set();
+
+  for (const sr of staticRanges) {
+    let merged = false;
+    for (let i = 0; i < probeEdits.length; i++) {
+      const pr = probeEdits[i];
+      if (usedProbe.has(i)) continue;
+
+      // Same zero-width body-start offset: concatenate hook statements
+      if (sr.start === sr.end && pr.start === pr.end && sr.start === pr.start) {
+        mergedRanges.push({ start: sr.start, end: sr.end, text: sr.text + pr.text });
+        usedProbe.add(i);
+        merged = true;
+        break;
+      }
+      // Same replacement range: join wrapper texts with `,`
+      if (sr.start === pr.start && sr.end === pr.end && sr.start !== sr.end) {
+        mergedRanges.push({ start: sr.start, end: sr.end, text: `(${sr.text},${pr.text})` });
+        usedProbe.add(i);
+        merged = true;
+        break;
+      }
+    }
+    if (!merged) {
+      mergedRanges.push(sr);
+    }
+  }
+
+  // Add remaining probe edits
+  for (let i = 0; i < probeEdits.length; i++) {
+    if (!usedProbe.has(i)) {
+      mergedRanges.push(probeEdits[i]);
+    }
+  }
+
+  // Apply descending offset order once
+  mergedRanges.sort((a, b) => b.start - a.start || b.end - a.end);
 
   let out = source;
-  for (const r of ranges) {
+  for (const r of mergedRanges) {
     out = out.slice(0, r.start) + r.text + out.slice(r.end);
   }
 
@@ -185,7 +236,7 @@ function instrument(source) {
     pRKeyReg,
   };
 
-  return { code: RECORDER + out, report };
+  return { code: RECORDER + require('./probe-instrument.cjs').PROBE_RECORDER + out, report };
 }
 
 function main() {

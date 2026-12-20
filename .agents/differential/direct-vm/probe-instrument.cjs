@@ -274,7 +274,7 @@ function candidateHooks(source, ast) {
   return hooks;
 }
 
-function instrument(source) {
+function buildEdits(source) {
   const ast = parseScript(source);
 
   // Collect all detached-sequence computed calls and wrap them with the probe,
@@ -309,6 +309,12 @@ function instrument(source) {
     edits.push({ start: h.offset, end: h.offset, text: h.text });
   }
 
+  return edits;
+}
+
+function instrument(source) {
+  const edits = buildEdits(source);
+
   // Apply all edits against the ORIGINAL AST offsets in a single coordinated
   // descending pass (zero-width insertions and range replacements together).
   const ranges = edits.map((e) => ({ start: e.start, end: e.end, text: e.text }));
@@ -338,4 +344,4 @@ function main() {
 }
 
 if (require.main === module) main();
-module.exports = { instrument, PROBE_RECORDER };
+module.exports = { instrument, buildEdits, PROBE_RECORDER };
