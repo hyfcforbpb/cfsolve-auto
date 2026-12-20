@@ -1,6 +1,7 @@
 //! Audit-only recovery includes initialization's timer callbacks. It does not change the
 //! options, key material, or globals used by the payload encoder.
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use oxc::syntax::operator::BinaryOperator;
@@ -11,20 +12,48 @@ use crate::js::{JsValue, json};
 use crate::listing::fold::{Frame, Known};
 use crate::vm::{Effect, Listing, Term};
 
+pub(super) fn factory_sources(listing: &Listing) -> BTreeMap<String, String> {
+    let mut sources = BTreeMap::new();
+    let mut frame = Frame::<Held>::default();
+    for (&pc, instruction) in &listing.instructions {
+        for path in &instruction.paths {
+            frame.begin();
+            let at_pc = |frame: &Frame<Held>, value: &Term| evaluate(pc, frame, value);
+            frame.follow(pc, &path.effects, at_pc, |frame, effect| {
+                for argument in effect.call().map_or(&[][..], |(_, arguments)| arguments) {
+                    if let Some((name, source)) = frame
+                        .resolve(argument)
+                        .as_ref()
+                        .and_then(|known| known.text())
+                        .and_then(factory_source)
+                    {
+                        sources.insert(name.to_owned(), source.to_owned());
+                    }
+                }
+            });
+        }
+    }
+    sources
+}
+
+fn factory_source(source: &str) -> Option<(&str, &str)> {
+    let function = source.strip_prefix("function ")?;
+    let (name, _) = function.split_once('(')?;
+    challenge::is_hex_name(name).then_some((name, source))
+}
+
 pub(super) fn read(listing: &Listing, installed: &mut Installed) {
     let mut frame = Frame::<Held>::default();
     for (&pc, instruction) in &listing.instructions {
         for path in &instruction.paths {
             frame.begin();
-            frame.follow(pc, &path.effects, evaluate, |frame, effect| {
+            let at_pc = |frame: &Frame<Held>, value: &Term| evaluate(pc, frame, value);
+            frame.follow(pc, &path.effects, at_pc, |frame, effect| {
                 // The key factory is declared by evaluating a literal function definition,
                 // after a Trusted Types wrapper has returned that same source string.
                 for argument in effect.call().map_or(&[][..], |(_, arguments)| arguments) {
                     if let Some(known) = frame.resolve(argument)
-                        && let Some(text) = known.text()
-                        && let Some(function) = text.strip_prefix("function ")
-                        && let Some((name, _)) = function.split_once('(')
-                        && challenge::is_hex_name(name)
+                        && let Some((name, _)) = known.text().and_then(factory_source)
                     {
                         installed.audit.insert(name.into(), "N".into());
                         installed
@@ -83,7 +112,7 @@ pub(super) fn read(listing: &Listing, installed: &mut Installed) {
     }
 }
 
-fn evaluate(frame: &Frame<Held>, value: &Term) -> Option<Known<Held>> {
+fn evaluate(pc: u32, frame: &Frame<Held>, value: &Term) -> Option<Known<Held>> {
     let string = |term: &Term| match frame.resolve(term) {
         Some(Known::Literal(JsValue::String(text))) => Some(text),
         _ => None,
@@ -128,5 +157,44 @@ fn evaluate(frame: &Frame<Held>, value: &Term) -> Option<Known<Held>> {
         }
         _ => {}
     }
-    super::evaluate(frame, value)
+    super::evaluate(pc, frame, value)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::vm::{Constant, Exit, Instruction, Path, Position};
+
+    #[test]
+    fn factory_sources_keep_the_existing_named_function_audit_mapping() {
+        let name = "_0123456789abcdef01234567";
+        let source = format!("function {name}(seed) {{ return function(input) {{}}; }}");
+        let listing = Listing {
+            instructions: BTreeMap::from([(
+                0,
+                Instruction {
+                    pc: 0,
+                    key: 0,
+                    opcode: 0,
+                    paths: vec![Path {
+                        conditions: Vec::new(),
+                        effects: vec![Effect::Let(
+                            0,
+                            Term::Call {
+                                callee: Box::new(Term::Global("eval".into())),
+                                this: None,
+                                arguments: vec![Term::Const(Constant::String(source.clone()))],
+                            },
+                        )],
+                        exit: Exit::Return,
+                    }],
+                },
+            )]),
+            functions: vec![Position::new(0, 0)],
+            ..Listing::default()
+        };
+        assert_eq!(factory_sources(&listing), BTreeMap::from([(name.into(), source)]));
+    }
 }

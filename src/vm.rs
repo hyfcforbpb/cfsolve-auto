@@ -26,6 +26,7 @@ mod value;
 
 pub use disassemble::catch_frame;
 pub(crate) use extract::{calls_runner, runner_name, runner_shape_summary};
+pub(crate) use interpret::key_factory;
 pub use machine::{Definition, Machine};
 pub use output::{
     Cause, Constant, Effect, Exit, Failure, Hidden, Instruction, Listing, Path, Position, Term,

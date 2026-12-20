@@ -15,6 +15,9 @@ use crate::vm::{HashMap, convert};
 /// Maximum symbolic branches explored per handler.
 pub(crate) const MAXIMUM_PATHS: usize = 64;
 
+/// Total handler runs, including equivalent paths discarded after comparison.
+const MAXIMUM_ATTEMPTS: usize = 4096;
+
 /// One instruction's handler, ready to run.
 pub(crate) struct Invocation<'session, 'ast> {
     pub session: &'session Session<'ast>,
@@ -93,7 +96,7 @@ pub(crate) fn explore<'ast>(invocation: &Invocation<'_, 'ast>) -> Option<Ways<'a
         let mut ways = Ways::default();
         let mut decisions = Vec::new();
         let mut snapshot: Option<Snapshot<'ast>> = None;
-        for _ in 0..MAXIMUM_PATHS {
+        for _ in 0..MAXIMUM_ATTEMPTS {
             let resumed = snapshot
                 .as_ref()
                 .filter(|snapshot| snapshot.resumes(&decisions));
@@ -180,7 +183,26 @@ pub(crate) fn explore<'ast>(invocation: &Invocation<'_, 'ast>) -> Option<Ways<'a
                 continue 'explore;
             }
             match way {
-                Ok(path) => ways.taken.push(Way { path, fields }),
+                Ok(path) => {
+                    let field_terms: Vec<_> = fields
+                        .iter()
+                        .map(|(name, value)| (name.clone(), value.expr()))
+                        .collect();
+                    if !ways.taken.iter().any(|existing| {
+                        existing.path.effects == path.effects
+                            && existing.path.exit == path.exit
+                            && existing
+                                .fields
+                                .iter()
+                                .map(|(name, value)| (name.clone(), value.expr()))
+                                .eq(field_terms.iter().cloned())
+                    }) {
+                        ways.taken.push(Way { path, fields });
+                        if ways.taken.len() > MAXIMUM_PATHS {
+                            return None;
+                        }
+                    }
+                }
                 Err(fault) => ways.faults.push(fault),
             }
             // Retry the last branch taken as `true` that has not yet been tried as `false`.
@@ -254,6 +276,8 @@ pub(crate) fn decode<'ast>(
 mod tests {
     use super::*;
     use crate::js::ast::ParsedScript;
+    use crate::vm::extract::{self, Argument, DispatchLoop};
+    use crate::vm::output::Exit;
     use crate::vm::session::Layout;
     use oxc::ast::AstKind;
 
@@ -351,5 +375,107 @@ mod tests {
                 assert_eq!(ways.taken[0].fields.get("answer").unwrap().number(), Some(23.0));
             }
         }
+    }
+
+    fn dispatch_loop<'a>(script: crate::js::ast::Script<'a>) -> DispatchLoop<'a> {
+        DispatchLoop {
+            function: script
+                .functions()
+                .find(|function| function.id.as_ref().is_some_and(|id| id.name == "dispatch"))
+                .expect("the dispatch function is declared"),
+            arguments: vec![Argument::Machine],
+        }
+    }
+
+    fn branching_invocation<'session, 'ast>(
+        session: &'session Session<'ast>,
+        handler: HandlerFunction<'ast>,
+        fields: &'session HashMap<String, Value<'ast>>,
+        decrypted: &'session Decrypted<'ast>,
+    ) -> Invocation<'session, 'ast> {
+        Invocation {
+            session,
+            program: &[],
+            pc: 40,
+            key: 9,
+            handler,
+            handler_arguments: &[Value::Machine],
+            fields,
+            decrypted,
+            known: &[],
+        }
+    }
+
+    fn branching_handler(script: crate::js::ast::Script<'_>) -> HandlerFunction<'_> {
+        let functions = extract::functions(&script.program.body);
+        extract::handlers(script, &functions, &dispatch_loop(script))
+            .expect("branching handler extracts")[&101]
+            .function
+    }
+
+    fn branching_session(script: crate::js::ast::Script<'_>) -> Session<'_> {
+        let mut session = Session::empty(script);
+        session.layout = Layout {
+            pc: 240,
+            key: 241,
+            program: 242,
+            cells: 243,
+        };
+        session
+    }
+
+    #[test]
+    fn equivalent_branch_outputs_do_not_exhaust_the_unique_path_limit() {
+        let parsed = ParsedScript::parse(
+            "test",
+            "function handle(m) {
+                if (m.r[1]) m.r.i += 0;
+                if (m.r[2]) m.r.i += 0;
+                if (m.r[3]) m.r.i += 0;
+                if (m.r[4]) m.r.i += 0;
+                if (m.r[5]) m.r.i += 0;
+                if (m.r[6]) m.r.i += 0;
+                if (m.r[7]) m.r.i += 0;
+                m.r.i++;
+            }
+             function dispatch(m) { switch (m.r.d) { case 101: handle(m); break; } }",
+        )
+        .expect("test script must parse");
+        let script = parsed.script();
+        let handler = branching_handler(script);
+        let fields = HashMap::from_iter([("r".into(), Value::Registers)]);
+        let decrypted = Decrypted::default();
+        let session = branching_session(script);
+        let ways = explore(&branching_invocation(&session, handler, &fields, &decrypted))
+            .expect("128 equivalent decision combinations stay bounded");
+        assert_eq!(ways.taken.len(), 1, "{:?}", ways.faults);
+        assert_eq!(ways.taken[0].path.exit, Exit::Next { pc: 41, key: 9 });
+    }
+
+    #[test]
+    fn genuinely_distinct_paths_still_exhaust_the_unique_path_limit() {
+        let parsed = ParsedScript::parse(
+            "test",
+            "function handle(m) {
+                if (m.r[1]) m.r[31] = 1;
+                if (m.r[2]) m.r[32] = 2;
+                if (m.r[3]) m.r[33] = 3;
+                if (m.r[4]) m.r[34] = 4;
+                if (m.r[5]) m.r[35] = 5;
+                if (m.r[6]) m.r[36] = 6;
+                if (m.r[7]) m.r[37] = 7;
+                m.r.i++;
+            }
+             function dispatch(m) { switch (m.r.d) { case 101: handle(m); break; } }",
+        )
+        .expect("test script must parse");
+        let script = parsed.script();
+        let handler = branching_handler(script);
+        let fields = HashMap::from_iter([("r".into(), Value::Registers)]);
+        let decrypted = Decrypted::default();
+        let session = branching_session(script);
+        assert!(
+            explore(&branching_invocation(&session, handler, &fields, &decrypted)).is_none()
+        );
     }
 }

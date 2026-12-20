@@ -195,7 +195,7 @@ impl<'ast> Value<'ast> {
         Self::String(JsString::from(text))
     }
 
-    pub(super) fn array(elements: Vec<Value<'ast>>) -> Self {
+    pub(in crate::vm) fn array(elements: Vec<Value<'ast>>) -> Self {
         Self::Array(Rc::new(RefCell::new(elements)))
     }
 
@@ -235,7 +235,7 @@ impl<'ast> Value<'ast> {
         matches!(self, Self::Symbolic(_))
     }
 
-    pub(super) fn expr(&self) -> Term {
+    pub(in crate::vm) fn expr(&self) -> Term {
         match self {
             Self::Undefined => Term::Const(Constant::Undefined),
             Self::Null => Term::Const(Constant::Null),

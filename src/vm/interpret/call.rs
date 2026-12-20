@@ -45,7 +45,7 @@ impl<'ast> Run<'ast, '_> {
         Value::function(Callable::Arrow { arrow, this, scope })
     }
 
-    pub(super) fn apply(
+    pub(in crate::vm) fn apply(
         &mut self,
         callee: Value<'ast>,
         this: Value<'ast>,

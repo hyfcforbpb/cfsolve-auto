@@ -125,7 +125,9 @@ impl<'ast> Session<'ast> {
         };
         (session.bindings, session.unavailable) =
             interpret::setup(&session, prelude, &body.statements);
-        session.state.insert(run.registers.clone(), Value::Registers);
+        session
+            .state
+            .insert(run.registers.clone(), Value::Registers);
         let constructed = construct(&mut Run::method(&session), constructor);
         recover_state(&mut session, run, &constructed)?;
         session.symbol_fields = constructed.objects;
@@ -139,6 +141,11 @@ impl<'ast> Session<'ast> {
         session.string_decoder = StringDecoder::recognize(&session);
         session.frozen = Frozen::of(&session.bindings);
         Ok(session)
+    }
+
+    /// Creates a session with no VM bindings or constructor state for isolated source evaluation.
+    pub(in crate::vm) fn isolated(script: Script<'ast>) -> Self {
+        Self::unevaluated(script, &[])
     }
 
     fn unevaluated(script: Script<'ast>, constructor: &'ast [Statement<'ast>]) -> Self {
@@ -185,9 +192,10 @@ impl<'ast> Session<'ast> {
 
 /// The field holding the register file, established from the run function before construction.
 fn register_file<'session, 'ast>(session: &'session Session<'ast>) -> Option<&'session str> {
-    session.state.iter().find_map(|(name, value)| {
-        matches!(value, Value::Registers).then_some(name.as_str())
-    })
+    session
+        .state
+        .iter()
+        .find_map(|(name, value)| matches!(value, Value::Registers).then_some(name.as_str()))
 }
 
 /// Whether `function` is exactly a three-argument PC/key index initializer.
@@ -383,16 +391,9 @@ fn construct_expression<'a>(
         Expression::CallExpression(call) => {
             if let Expression::Identifier(callee) = &call.callee
                 && let [file, pc_value, key_value] = &call.arguments[..]
-                && copied_field(
-                    run.source(),
-                    ast::argument_expression(file),
-                    copies,
-                )
-                .as_deref()
+                && copied_field(run.source(), ast::argument_expression(file), copies).as_deref()
                     == register_file(run.session())
-                && let Some(function) = run
-                    .session()
-                    .function(run.source().binding(callee))
+                && let Some(function) = run.session().function(run.source().binding(callee))
                 && pc_key_initializer(run.source(), function)
                 && let (Some(pc_field), Some(key_field)) = (
                     copied_field(run.source(), ast::argument_expression(pc_value), copies),
@@ -656,7 +657,10 @@ mod tests {
         );
         assert_eq!(constructed.pc.as_deref(), Some("pcField"));
         assert_eq!(constructed.key.as_deref(), Some("keyField"));
-        assert_eq!(constructed.fields.get("after").and_then(Value::number), Some(9.0));
+        assert_eq!(
+            constructed.fields.get("after").and_then(Value::number),
+            Some(9.0)
+        );
         assert_eq!(constructed.registers.len(), 1);
         assert_eq!(constructed.registers[0].file, "regs");
         assert_eq!(constructed.registers[0].mask, "mask");

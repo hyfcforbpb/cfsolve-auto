@@ -159,9 +159,10 @@ impl<'source> PreparedSession<'source> {
         let encoder = candidates::exactly_one(components.encoders, "XHR body encoder")?;
         let (initial_program, initialize_key) =
             candidates::exactly_one(components.programs, "literal initial VM program")?;
-        let payload_fields = candidates::exactly_one(components.templates, "first payload template")
-            .with_context(|| backward_diag.shape_summary())?
-            .with_context(|| backward_diag.shape_summary())?;
+        let payload_fields =
+            candidates::exactly_one(components.templates, "first payload template")
+                .with_context(|| backward_diag.shape_summary())?
+                .with_context(|| backward_diag.shape_summary())?;
 
         // The encoder assignment may be a standalone statement or part of a sequence or chain.
         // Search within IIFE statements without entering their nested functions.
@@ -180,21 +181,15 @@ impl<'source> PreparedSession<'source> {
             .context("decoding the initial VM program")?;
         // The program installs the key transform as `window[name] = factory(secret)`.
         let installed = installed::read(source, &initial_program, &root.key_transform)?;
-        let secret = installed.built.get(&root.key_transform).with_context(|| {
+        let built = installed.built.get(&root.key_transform).with_context(|| {
             format!(
                 "the initial VM program does not build the key transform {} [{}]",
                 root.key_transform,
                 installed.diagnostics.shape_text(),
             )
         })?;
-        // The transform reads the secret with `charCodeAt`, one byte each.
-        let bytes: Option<Vec<u8>> = secret
-            .chars()
-            .map(|character| u8::try_from(character).ok())
-            .collect();
-        let secret: [u8; KEY_LENGTH] = bytes
-            .and_then(|bytes| bytes.try_into().ok())
-            .with_context(|| format!("the key transform's secret is not {KEY_LENGTH} bytes"))?;
+        // The transform's secret was proven by execution probes; use the raw bytes directly.
+        let secret: [u8; KEY_LENGTH] = built.secret;
         let program = ExtractedProgram {
             request,
             iframe_url: iframe_url.clone(),

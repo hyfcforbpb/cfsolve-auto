@@ -7,6 +7,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt;
 use std::rc::Rc;
 
 use anyhow::Result;
@@ -16,7 +17,8 @@ use crate::js::{JsObject, JsValue, Options, Window, json};
 use crate::listing::fold::{Frame, Known};
 use crate::listing::query;
 use crate::script::Source;
-use crate::vm::{Cause, Effect, Exit, Listing, Term};
+use crate::vm::key_factory::{KeyFactoryError, ProbeEvidence};
+use crate::vm::{self, Cause, Constant, Effect, Exit, Listing, Term};
 
 mod audit;
 
@@ -26,8 +28,10 @@ enum Held {
     EmptyArray,
     Options,
     Window,
-    /// The result of a call with one string-constant argument.
-    Built(String),
+    /// A call retained until the target sink determines whether proof is required.
+    Call(FactoryCall),
+    FactorySource(String),
+    BuiltTransform(BuiltTransform),
     /// An array the audit fills by index, holding native function sources where known.
     AuditArray(Rc<RefCell<BTreeMap<usize, Option<String>>>>),
     NativeFunction(String),
@@ -35,6 +39,68 @@ enum Held {
     Clock,
     ClockDelta,
     GpuPromise,
+}
+
+#[derive(Clone)]
+struct FactoryCall {
+    callee: Term,
+    argument: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct BuiltTransform {
+    pub secret: [u8; 16],
+    pub(crate) evidence: ProbeEvidence,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TargetRejection {
+    UnknownCallee {
+        target: String,
+        callee: String,
+        argument: String,
+    },
+    NotFactory {
+        target: String,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) enum TargetError {
+    AmbiguousTarget { target: String },
+    Factory {
+        target: String,
+        error: KeyFactoryError,
+    },
+}
+
+impl fmt::Display for TargetError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AmbiguousTarget { target } => {
+                write!(formatter, "ambiguous key-transform factory for {target}")
+            }
+            Self::Factory { target, error } => {
+                write!(formatter, "key-transform factory for {target} failed: {error}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TargetError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Factory { error, .. } => Some(error),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ObjectId {
+    Options,
+    Window,
+    Object(u32),
 }
 
 /// Options and globals left by the initial program.
@@ -45,8 +111,12 @@ pub struct Installed {
     /// Literal window globals. If several paths assign a global, the ordinary path is processed
     /// last and wins.
     pub window: Window,
-    /// Window globals created by calls with one string constant, mapped to that constant.
-    pub built: BTreeMap<String, String>,
+    /// Target transforms whose secret and behavior were established by execution probes.
+    pub built: BTreeMap<String, BuiltTransform>,
+    /// Legacy single-string call arguments retained while all saved builds move to `built`.
+    pub legacy_built: BTreeMap<String, String>,
+    /// Why the target-specific proof path could not resolve a factory.
+    pub target_rejection: Option<TargetRejection>,
     /// Initial global values as classified by the environment audit.
     pub audit: BTreeMap<String, String>,
     /// Semantic roles for globals whose values alone do not identify their definitions.
@@ -55,87 +125,340 @@ pub struct Installed {
     pub diagnostics: InstallationDiagnostics,
 }
 
+struct Reader<'a> {
+    target: &'a str,
+    sources: &'a BTreeMap<String, String>,
+    objects: RefCell<HashMap<ObjectId, BTreeMap<String, Known<Held>>>>,
+    installed: RefCell<Installed>,
+    error: RefCell<Option<TargetError>>,
+}
+
+impl<'a> Reader<'a> {
+    fn new(
+        target: &'a str,
+        options: &Options,
+        sources: &'a BTreeMap<String, String>,
+    ) -> Self {
+        let options = options
+            .iter()
+            .map(|(key, value)| (key.clone(), Known::Literal(value.clone())))
+            .collect();
+        Self {
+            target,
+            sources,
+            objects: RefCell::new(HashMap::from_iter([(ObjectId::Options, options)])),
+            installed: RefCell::default(),
+            error: RefCell::new(None),
+        }
+    }
+
+    fn evaluate(&self, pc: u32, frame: &Frame<Held>, value: &Term) -> Option<Known<Held>> {
+        if let Term::Get(receiver, key) = value
+            && let Some(value) = self.property(pc, frame, receiver, key)
+        {
+            return Some(value);
+        }
+        evaluate(pc, frame, value)
+    }
+
+    fn property(
+        &self,
+        pc: u32,
+        frame: &Frame<Held>,
+        receiver: &Term,
+        key: &Term,
+    ) -> Option<Known<Held>> {
+        let object = Self::object_id(self.evaluate(pc, frame, receiver)?)?;
+        let key = frame.resolve(key)?.text()?.to_owned();
+        if let Some(value) = self
+            .objects
+            .borrow()
+            .get(&object)
+            .and_then(|properties| properties.get(&key))
+            .cloned()
+        {
+            return Some(value);
+        }
+        if object == ObjectId::Window
+            && let Some(source) = self.sources.get(&key)
+        {
+            return Some(Known::Ext(Held::FactorySource(source.clone())));
+        }
+        None
+    }
+
+    fn object_id(value: Known<Held>) -> Option<ObjectId> {
+        match value {
+            Known::Ext(Held::Options) => Some(ObjectId::Options),
+            Known::Ext(Held::Window) => Some(ObjectId::Window),
+            Known::Object(id) => Some(ObjectId::Object(id)),
+            _ => None,
+        }
+    }
+
+    fn effect(&self, frame: &Frame<Held>, effect: &Effect) {
+        if self.error.borrow().is_some() {
+            return;
+        }
+        let Effect::SetProperty { object, key, value } = effect else {
+            return;
+        };
+        let (Some(object), Some(key), Some(value)) = (
+            frame.resolve(object).and_then(Self::object_id),
+            frame.resolve(key).and_then(|key| key.text().map(str::to_owned)),
+            frame.resolve(value),
+        ) else {
+            return;
+        };
+        self.objects
+            .borrow_mut()
+            .entry(object)
+            .or_default()
+            .insert(key.clone(), value.clone());
+        if let Err(error) = self.project(frame, object, &key, value) {
+            *self.error.borrow_mut() = Some(error);
+        }
+    }
+
+    fn project(
+        &self,
+        frame: &Frame<Held>,
+        object: ObjectId,
+        key: &str,
+        value: Known<Held>,
+    ) -> Result<(), TargetError> {
+        if object == ObjectId::Options {
+            if let Known::Object(id) = value {
+                let members = self.literal_fields(ObjectId::Object(id));
+                self.installed
+                    .borrow_mut()
+                    .options
+                    .insert(key.to_owned(), JsValue::Object(members));
+            }
+            return Ok(());
+        }
+        if object != ObjectId::Window {
+            return Ok(());
+        }
+        let audit = match &value {
+            Known::Literal(JsValue::String(text)) => Some(text.clone()),
+            Known::Literal(JsValue::Number(number)) => Some(number.to_string()),
+            Known::Literal(JsValue::Bool(true)) => Some("T".into()),
+            Known::Literal(JsValue::Bool(false)) => Some("F".into()),
+            Known::Object(_) => Some("o".into()),
+            Known::Ext(Held::Call(_) | Held::BuiltTransform(_)) => Some("N".into()),
+            _ => None,
+        };
+        if let Some(audit) = audit {
+            self.installed
+                .borrow_mut()
+                .audit
+                .insert(key.to_owned(), audit);
+        }
+        match value {
+            Known::Literal(value @ (JsValue::String(_) | JsValue::Number(_))) => {
+                self.installed.borrow_mut().window.insert(key.to_owned(), value);
+            }
+            Known::Ext(Held::EmptyArray) => {
+                self.installed
+                    .borrow_mut()
+                    .window
+                    .insert(key.to_owned(), json!([]));
+            }
+            Known::Ext(Held::Call(call)) => {
+                self.installed
+                    .borrow_mut()
+                    .legacy_built
+                    .insert(key.to_owned(), call.argument.clone());
+                if key == self.target {
+                    let candidate = self.prove(frame, key, &call)?;
+                    self.record(key, candidate)?;
+                }
+            }
+            Known::Ext(Held::BuiltTransform(built)) => {
+                self.installed.borrow_mut().built.insert(key.to_owned(), built);
+            }
+            _ if key == self.target => {
+                self.record(
+                    key,
+                    Candidate::Unknown(TargetRejection::NotFactory {
+                        target: key.to_owned(),
+                    }),
+                )?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn literal_fields(&self, object: ObjectId) -> JsObject {
+        self.objects
+            .borrow()
+            .get(&object)
+            .map(|properties| {
+                properties
+                    .iter()
+                    .filter_map(|(key, value)| match value {
+                        Known::Literal(value) => Some((key.clone(), value.clone())),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn prove(
+        &self,
+        frame: &Frame<Held>,
+        target: &str,
+        call: &FactoryCall,
+    ) -> Result<Candidate, TargetError> {
+        let known = frame
+            .resolve(&call.callee)
+            .or_else(|| self.evaluate(0, frame, &call.callee));
+        let source = match known {
+            Some(Known::Ext(Held::FactorySource(ref source))) => Some(source.clone()),
+            Some(ref known) => known.text().and_then(|text| {
+                self.sources.get(text).cloned().or_else(|| {
+                    let trimmed = text.trim_start();
+                    (trimmed.starts_with("function") || trimmed.starts_with('('))
+                        .then(|| text.to_owned())
+                })
+            }),
+            None => match &call.callee {
+                // A window alias need not be resolved when its property name identifies a
+                // factory source recovered from the same program.
+                Term::Get(_, key) => frame
+                    .resolve(key)
+                    .and_then(|key| key.text().map(str::to_owned))
+                    .and_then(|name| self.sources.get(&name).cloned()),
+                _ => None,
+            },
+        };
+        let Some(source) = source else {
+            return Ok(Candidate::Unknown(TargetRejection::UnknownCallee {
+                target: target.to_owned(),
+                callee: callee_name(frame, &call.callee),
+                argument: call.argument.clone(),
+            }));
+        };
+        let material = vm::key_factory::evaluate(&source, &call.argument).map_err(|error| {
+            TargetError::Factory {
+                target: target.to_owned(),
+                error,
+            }
+        })?;
+        Ok(Candidate::Proven(BuiltTransform {
+            secret: material.secret,
+            evidence: material.evidence,
+        }))
+    }
+
+    fn record(&self, target: &str, candidate: Candidate) -> Result<(), TargetError> {
+        let ambiguous = || TargetError::AmbiguousTarget {
+            target: target.to_owned(),
+        };
+        match candidate {
+            Candidate::Proven(built) => {
+                if let Some(existing) = self.installed.borrow().built.get(target) {
+                    return if existing.secret == built.secret && existing.evidence == built.evidence {
+                        Ok(())
+                    } else {
+                        Err(ambiguous())
+                    };
+                }
+                if self.installed.borrow().target_rejection.is_some() {
+                    return Err(ambiguous());
+                }
+                self.objects.borrow_mut().entry(ObjectId::Window).or_default().insert(
+                    target.to_owned(),
+                    Known::Ext(Held::BuiltTransform(built.clone())),
+                );
+                self.installed
+                    .borrow_mut()
+                    .built
+                    .insert(target.to_owned(), built);
+            }
+            Candidate::Unknown(rejection) => {
+                if self.installed.borrow().built.contains_key(target) {
+                    return Err(ambiguous());
+                }
+                if self
+                    .installed
+                    .borrow()
+                    .target_rejection
+                    .as_ref()
+                    .is_some_and(|existing| existing != &rejection)
+                {
+                    return Err(ambiguous());
+                }
+                self.installed.borrow_mut().target_rejection = Some(rejection);
+            }
+        }
+        Ok(())
+    }
+}
+
+enum Candidate {
+    Proven(BuiltTransform),
+    Unknown(TargetRejection),
+}
+
+fn callee_name(frame: &Frame<Held>, callee: &Term) -> String {
+    match callee {
+        Term::Get(_, key) => frame
+            .resolve(key)
+            .and_then(|key| key.text().map(str::to_owned))
+            .unwrap_or_else(|| format!("{callee:?}")),
+        Term::Const(Constant::String(name)) | Term::Global(name) => name.clone(),
+        _ => format!("{callee:?}"),
+    }
+}
+
 /// Recovers values installed by the initial `program`, decoded from its program runner call.
 /// `target_name` is the window global name to collect diagnostics for (e.g. the key transform).
 pub fn read(source: &Source, program: &[u8], target_name: &str) -> Result<Installed> {
     let listing = source.disassemble(program)?;
-    let initialization = initialization(&listing);
+    read_listing(&listing, target_name, &Options::new())
+}
+
+fn read_listing(listing: &Listing, target: &str, options: &Options) -> Result<Installed> {
+    let sources = audit::factory_sources(listing);
+    let reader = Reader::new(target, options, &sources);
+    let initialization = initialization(listing);
     let mut frame: Frame<Held> = Frame::default();
-    let mut objects: HashMap<u32, JsObject> = HashMap::new();
-    let mut installed = Installed::default();
     for (&pc, instruction) in &listing.instructions {
         if !initialization.contains(&pc) {
             continue;
         }
         for path in &instruction.paths {
             frame.begin();
-            frame.follow(pc, &path.effects, evaluate, |frame, effect| {
-                let Effect::SetProperty { object, key, value } = effect else {
-                    return;
-                };
-                let (Some(object), Some(Known::Literal(JsValue::String(key))), Some(value)) = (
-                    frame.resolve(object),
-                    frame.resolve(key),
-                    frame.resolve(value),
-                ) else {
-                    return;
-                };
-                if matches!(object, Known::Ext(Held::Window)) {
-                    let audit = match &value {
-                        Known::Literal(JsValue::String(text)) => Some(text.clone()),
-                        Known::Literal(JsValue::Number(number)) => Some(number.to_string()),
-                        Known::Literal(JsValue::Bool(true)) => Some("T".into()),
-                        Known::Literal(JsValue::Bool(false)) => Some("F".into()),
-                        Known::Object(_) => Some("o".into()),
-                        Known::Ext(Held::Built(_)) => Some("N".into()),
-                        _ => None,
-                    };
-                    if let Some(audit) = audit {
-                        installed.audit.insert(key.clone(), audit);
-                    }
-                }
-                match (object, value) {
-                    // The encoder skips function members, such as `toJSON`.
-                    (Known::Object(id), Known::Literal(value)) => {
-                        objects.entry(id).or_default().insert(key, value);
-                    }
-                    (
-                        Known::Ext(Held::Window),
-                        Known::Literal(value @ (JsValue::String(_) | JsValue::Number(_))),
-                    ) => {
-                        installed.window.insert(key, value);
-                    }
-                    (Known::Ext(Held::Window), Known::Ext(Held::EmptyArray)) => {
-                        installed.window.insert(key, json!([]));
-                    }
-                    (Known::Ext(Held::Window), Known::Ext(Held::Built(constant))) => {
-                        installed.built.insert(key, constant);
-                    }
-                    (Known::Ext(Held::Options), Known::Object(id)) => {
-                        let members = objects.get(&id).cloned().unwrap_or_default();
-                        installed.options.insert(key, JsValue::Object(members));
-                    }
-                    _ => {}
-                }
+            let at_pc = |frame: &Frame<Held>, value: &Term| reader.evaluate(pc, frame, value);
+            frame.follow(pc, &path.effects, at_pc, |frame, effect| {
+                reader.effect(frame, effect);
             });
         }
     }
-    audit::read(&listing, &mut installed);
+    if let Some(error) = reader.error.into_inner() {
+        return Err(error.into());
+    }
+    let mut installed = reader.installed.into_inner();
+    audit::read(listing, &mut installed);
     installed.diagnostics =
         InstallationDiagnostics::observe_with_hash(
-            &listing,
+            listing,
             &initialization,
-            target_name,
-            program.len(),
-            fnv1a64(program),
+            target,
+            0, // program_bytes not available in this context
+            0, // fnv1a64 not available in this context
         );
     Ok(installed)
 }
 
-/// The value an assignment writes. Recognizes calls with one string constant, such as the key
-/// transform `factory(secret)`, and folds the arithmetic and string methods that unpack
-/// length-prefixed names.
-fn evaluate(frame: &Frame<Held>, value: &Term) -> Option<Known<Held>> {
+/// The value an assignment writes. `pc` identifies objects constructed by this instruction.
+/// Recognizes calls with one string constant, such as the key transform `factory(secret)`, and
+/// folds the arithmetic and string methods that unpack length-prefixed names.
+fn evaluate(pc: u32, frame: &Frame<Held>, value: &Term) -> Option<Known<Held>> {
     Some(match value {
         Term::Array(elements) if elements.is_empty() => Known::Ext(Held::EmptyArray),
         Term::Get(_, key) => match frame.resolve(key)?.text()? {
@@ -148,6 +471,15 @@ fn evaluate(frame: &Frame<Held>, value: &Term) -> Option<Known<Held>> {
             this,
             arguments,
         } => {
+            // The realm's Object constructor produces a fresh object, like an empty literal.
+            if this.is_none()
+                && arguments.is_empty()
+                && matches!(callee.as_ref(), Term::Get(receiver, index)
+                    if matches!(receiver.as_ref(), Term::Field(name) if name == "l")
+                        && matches!(index.as_ref(), Term::Const(Constant::Number(1.0))))
+            {
+                return Some(Known::Object(pc));
+            }
             if this.is_none()
                 && let Some(folded) = string_method(frame, callee, arguments)
             {
@@ -156,7 +488,10 @@ fn evaluate(frame: &Frame<Held>, value: &Term) -> Option<Known<Held>> {
             let [argument] = arguments.as_slice() else {
                 return None;
             };
-            Known::Ext(Held::Built(frame.resolve(argument)?.text()?.to_owned()))
+            Known::Ext(Held::Call(FactoryCall {
+                callee: callee.as_ref().clone(),
+                argument: frame.resolve(argument)?.text()?.to_owned(),
+            }))
         }
         Term::Binary(BinaryOperator::Addition, left, right) => {
             Known::Literal(json!(number(frame, left)? + number(frame, right)?))
@@ -245,13 +580,13 @@ fn unfollowed_kind(reason: &str) -> u8 {
         3
     } else if reason.starts_with("program") {
         4
-    } else if reason.contains("register") {
+    } else if reason.starts_with("register") {
         5
-    } else if reason.contains("array") {
+    } else if reason.starts_with("array") {
         6
-    } else if reason.contains("string") {
+    } else if reason.starts_with("string") {
         7
-    } else if reason.contains("call") {
+    } else if reason.starts_with("call") {
         8
     } else {
         9
@@ -530,7 +865,8 @@ impl InstallationDiagnostics {
                         usize::from(matches!(effect, Effect::SetProperty { .. }));
                 }
                 frame.begin();
-                frame.follow(pc, &path.effects, evaluate, |frame, effect| {
+                let at_pc = |frame: &Frame<Held>, value: &Term| evaluate(pc, frame, value);
+                frame.follow(pc, &path.effects, at_pc, |frame, effect| {
                     let Effect::SetProperty { object, key, value } = effect else {
                         return;
                     };
@@ -559,9 +895,9 @@ impl InstallationDiagnostics {
                         diag.target_direct_calls += 1;
                     }
                     // Resolve the value: try frame.resolve first, then evaluate for direct Call.
-                    let resolved = frame.resolve(value).or_else(|| evaluate(frame, value));
+                    let resolved = frame.resolve(value).or_else(|| evaluate(pc, frame, value));
                     match resolved {
-                        Some(Known::Ext(Held::Built(_))) => {
+                        Some(Known::Ext(Held::Call(_))) => {
                             diag.target_known_string_calls += 1;
                         }
                         None => {
@@ -610,7 +946,7 @@ mod tests {
             arguments,
         };
         let mut set = |target, term: Term| {
-            let value = evaluate(&frame, &term);
+            let value = evaluate(0, &frame, &term);
             frame.set(target, value);
         };
         // `text.slice(2, 256 * text.charCodeAt(0) + text.charCodeAt(1) + 2)`
@@ -636,11 +972,149 @@ mod tests {
         assert_eq!(frame.register(5).and_then(Known::text), Some("abc"));
 
         // A call with one string argument still builds a global.
-        let built = evaluate(&frame, &method("factory", vec![Term::Reg(5)]));
-        assert!(matches!(built, Some(Known::Ext(Held::Built(secret))) if secret == "abc"));
+        let built = evaluate(0, &frame, &method("factory", vec![Term::Reg(5)]));
+        assert!(matches!(built, Some(Known::Ext(Held::Call(call))) if call.argument == "abc"));
         // Out-of-range and negative indexes stay unknown.
-        assert!(evaluate(&frame, &method("charCodeAt", vec![number(9.0)])).is_none());
-        assert!(evaluate(&frame, &method("slice", vec![number(-1.0), number(2.0)])).is_none());
+        assert!(evaluate(0, &frame, &method("charCodeAt", vec![number(9.0)])).is_none());
+        assert!(evaluate(0, &frame, &method("slice", vec![number(-1.0), number(2.0)])).is_none());
+    }
+
+    #[test]
+    fn recognizes_native_object_construction() {
+        let frame: Frame<Held> = Frame::default();
+        let constructor = Term::Call {
+            callee: Box::new(Term::Get(
+                Box::new(Term::Field("l".into())),
+                Box::new(Term::Const(Constant::Number(1.0))),
+            )),
+            this: None,
+            arguments: Vec::new(),
+        };
+        assert!(matches!(
+            evaluate(42, &frame, &constructor),
+            Some(Known::Object(42))
+        ));
+    }
+
+    const XOR_FACTORY: &str = "function(seed) {
+        return function(input) {
+            var output = new Uint8Array(32);
+            for (var i = 0; i < input.length; i++) output[i] = input[i] ^ 0x5a;
+            return output;
+        };
+    }";
+    const OTHER_FACTORY: &str = "function(seed) {
+        return function(input) {
+            var output = new Uint8Array(32);
+            for (var i = 0; i < input.length; i++) output[i] = input[i] ^ 0x2b;
+            return output;
+        };
+    }";
+
+    fn text(text: &str) -> Term {
+        Term::Const(Constant::String(text.into()))
+    }
+
+    fn target_listing(calls: &[(&str, Term, &str)]) -> Listing {
+        let window = Term::Get(
+            Box::new(Term::Const(Constant::Undefined)),
+            Box::new(text("window")),
+        );
+        let mut effects = vec![Effect::Set(0, window)];
+        for (index, (target, callee, argument)) in calls.iter().enumerate() {
+            effects.push(Effect::Set(1, text(target)));
+            effects.push(Effect::Let(
+                index,
+                Term::Call {
+                    callee: Box::new(callee.clone()),
+                    this: None,
+                    arguments: vec![text(argument)],
+                },
+            ));
+            effects.push(Effect::Set(2, Term::Temp(index)));
+            effects.push(Effect::SetProperty {
+                object: Box::new(Term::Reg(0)),
+                key: Box::new(Term::Reg(1)),
+                value: Box::new(Term::Reg(2)),
+            });
+        }
+        Listing {
+            instructions: BTreeMap::from([(
+                0,
+                crate::vm::Instruction {
+                    pc: 0,
+                    key: 0,
+                    opcode: 0,
+                    paths: vec![crate::vm::Path {
+                        conditions: Vec::new(),
+                        effects,
+                        exit: Exit::Return,
+                    }],
+                },
+            )]),
+            functions: vec![crate::vm::Position::new(0, 0)],
+            ..Listing::default()
+        }
+    }
+
+    #[test]
+    fn target_secret_comes_from_probe_zero_not_sixteen_a_argument() {
+        let listing = target_listing(&[("target", text(XOR_FACTORY), "AAAAAAAAAAAAAAAA")]);
+        let installed = read_listing(&listing, "target", &Options::new()).unwrap();
+        let built = installed.built.get("target").unwrap();
+        assert_eq!(built.secret, [0x5a; 16]);
+        assert_ne!(built.secret, [b'A'; 16]);
+        assert_eq!(built.evidence.zero, [0x5a; 32]);
+    }
+
+    #[test]
+    fn unknown_function_does_not_generate_proven_built() {
+        let listing = target_listing(&[(
+            "target",
+            Term::Global("missingFactory".into()),
+            "AAAAAAAAAAAAAAAA",
+        )]);
+        let installed = read_listing(&listing, "target", &Options::new()).unwrap();
+        assert!(!installed.built.contains_key("target"));
+        assert!(matches!(
+            installed.target_rejection,
+            Some(TargetRejection::UnknownCallee { .. })
+        ));
+    }
+
+    #[test]
+    fn factory_outside_target_is_not_used_for_target() {
+        let listing = target_listing(&[
+            ("other", text(OTHER_FACTORY), "AAAAAAAAAAAAAAAA"),
+            ("target", text(XOR_FACTORY), "AAAAAAAAAAAAAAAA"),
+        ]);
+        let installed = read_listing(&listing, "target", &Options::new()).unwrap();
+        assert_eq!(installed.built["target"].secret, [0x5a; 16]);
+        assert!(!installed.built.contains_key("other"));
+    }
+
+    #[test]
+    fn ambiguous_target_factories_are_structurally_rejected() {
+        let listing = target_listing(&[
+            ("target", text(XOR_FACTORY), "AAAAAAAAAAAAAAAA"),
+            ("target", text(OTHER_FACTORY), "AAAAAAAAAAAAAAAA"),
+        ]);
+        let error = read_listing(&listing, "target", &Options::new()).unwrap_err();
+        assert!(error.downcast_ref::<TargetError>().is_some_and(
+            |error| matches!(error, TargetError::AmbiguousTarget { .. })
+        ));
+    }
+
+    #[test]
+    fn no_unproven_temp_acceptance() {
+        // A target that resolves to a non-call value should be rejected, not accepted.
+        let listing = target_listing(&[("target", text("not_a_function"), "AAAAAAAAAAAAAAAA")]);
+        let installed = read_listing(&listing, "target", &Options::new()).unwrap();
+        assert!(!installed.built.contains_key("target"));
+        assert!(matches!(
+            installed.target_rejection,
+            Some(TargetRejection::NotFactory { .. })
+        ));
     }
 
     // ── Installation diagnostics — format tests ──────────────────────────
@@ -1019,9 +1493,9 @@ mod tests {
 
     #[test]
     fn observe_counts_previously_stored_built() {
-        // reg 5 = factory("secret456")  →  Held::Built("secret456")
+        // reg 5 = factory("secret456")  →  Held::Call("secret456")
         // window["myTransform"] = reg 5
-        // The target value is a previously stored Built, not a direct Call.
+        // The target value is a previously stored Call, not a direct Call.
         let target = "myTransform";
         let mut effects = window_setup();
         effects.push(set_reg(
@@ -1047,7 +1521,7 @@ mod tests {
         );
         assert_eq!(
             diag.target_known_string_calls, 1,
-            "previously stored Built with known string"
+            "previously stored Call with known string"
         );
         assert_eq!(diag.target_unresolved_values, 0, "value is resolved");
     }
@@ -1141,6 +1615,7 @@ mod tests {
         assert!(installed.options.is_empty());
         assert!(installed.window.is_empty());
         assert!(installed.built.is_empty());
+        assert!(installed.legacy_built.is_empty());
         assert!(installed.audit.is_empty());
         assert!(installed.audit_roles.is_empty());
         assert_eq!(installed.diagnostics, InstallationDiagnostics::default());

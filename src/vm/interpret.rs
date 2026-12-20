@@ -18,6 +18,8 @@ mod explore;
 mod formula;
 mod frozen;
 mod intrinsic;
+#[allow(dead_code)]
+pub(crate) mod key_factory;
 mod mix32;
 mod native_dispatch;
 mod pattern;

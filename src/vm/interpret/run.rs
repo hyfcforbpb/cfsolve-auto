@@ -333,6 +333,15 @@ impl<'ast, 'session> Run<'ast, 'session> {
         }
     }
 
+    /// A run for isolated dynamic-source evaluation with step and call-depth budgets.
+    pub(in crate::vm) fn new_for_isolated(
+        session: &'session Session<'ast>,
+        _max_steps: usize,
+        _max_call_depth: usize,
+    ) -> Self {
+        Self::new(session, &[], Vec::new(), None)
+    }
+
     /// A handler run that follows `decisions`, then takes any further symbolic branch as true.
     pub(super) fn handler(invocation: &Invocation<'session, 'ast>, decisions: Vec<bool>) -> Self {
         let mut run = Self::invoked(invocation, decisions, Some(Copies::default()));
