@@ -553,6 +553,7 @@ def test_payload_native_rejects_invented_source_tag() -> None:
 
 def test_payload_unknown_source_is_unverified_not_a_divergence() -> None:
     fields_chrome = _24_fields()
+    fields_chrome[0]["source"] = "unknown"
     fields_native = _24_fields()
     fields_native[0]["source"] = "timestamp"
     snapshot = dict(SNAPSHOT, payload=_payload_snapshot(fields_chrome))

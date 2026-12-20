@@ -962,7 +962,7 @@ test('state completeness: complete static state stays primary', () => {
 
 test('send anchor records shape and evaluates its argument once', () => {
   const vm = require('node:vm');
-  const source = renamedVm + '\nvar count=0; var payload={a:1}; var xhr={send:function(v){window.sent=v;}}; xhr.send((count++,payload));';
+  const source = renamedVm.replace('deltaEntry("AA==", this, {}, handlerNop, handlerNop);', '') + '\nvar count=0; var payload={a:1}; var xhr={send:function(v){window.sent=v;}}; xhr.send((count++,payload));';
   const { code } = instrument(source);
   const sandbox = { console: { log() {} } };
   sandbox.window = sandbox;
