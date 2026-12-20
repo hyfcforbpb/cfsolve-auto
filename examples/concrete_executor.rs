@@ -266,17 +266,16 @@ impl InstructionMachine for NativeMachine<'_> {
     }
 }
 
+type ExecutionOutcome = (Vec<StepSummary>, Option<FirstUnsupported>, Option<BudgetExceeded>);
+
 fn walk_bounded(
     machine: &mut impl InstructionMachine,
     program: &[u8],
     entry: Position,
     limit: usize,
     time_budget: std::time::Duration,
-    expected_first_opcode: u8,
-) -> std::result::Result<
-    (Vec<StepSummary>, Option<FirstUnsupported>, Option<BudgetExceeded>),
-    (u32, u8, Cause),
-> {
+    _expected_first_opcode: u8,
+) -> std::result::Result<ExecutionOutcome, (u32, u8, Cause)> {
     let mut position = entry;
     let mut steps = Vec::with_capacity(limit);
     let mut first_unsupported = None;
@@ -298,17 +297,17 @@ fn walk_bounded(
             .instruction(program, position.pc, position.key)
             .map_err(|cause| (position.pc, position.key, cause))?;
 
-        let step = summarize_step(index, &instruction, expected_first_opcode);
+        let step = summarize_step(index, &instruction, _expected_first_opcode);
 
         // Check for first unsupported operation
-        if first_unsupported.is_none() {
-            if let Some(reason_kind) = find_unfollowed_reason_kind(&instruction) {
-                first_unsupported = Some(FirstUnsupported {
-                    step_index: index,
-                    opcode: instruction.opcode,
-                    reason_kind,
-                });
-            }
+        if first_unsupported.is_none()
+            && let Some(reason_kind) = find_unfollowed_reason_kind(&instruction)
+        {
+            first_unsupported = Some(FirstUnsupported {
+                step_index: index,
+                opcode: instruction.opcode,
+                reason_kind,
+            });
         }
 
         steps.push(step);
