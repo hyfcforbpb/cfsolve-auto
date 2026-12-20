@@ -775,3 +775,64 @@ test('prefers named qab param over shape fallback', () => {
   const result = identifyDispatch(trace, { zI: 'functions' });
   assert.equal(result.gbb[0].qab, 73, 'named qab param takes precedence over shape fallback');
 });
+
+test('rejects invalid named qab without falling back to other args', () => {
+  // When a named qab parameter exists but its value is invalid (>255 or nonnumeric),
+  // fail closed with qab=null; do NOT fall back to other args (e.g. args[3]).
+  const validProgram = {
+    type: '[object Uint8Array]',
+    length: 8,
+    byteLength: 8,
+    base64: 'cyEeFbziDVo=',
+  };
+  const trace = {
+    events: [
+      { t: 'entry', name: 'startVM', site: 1000, args: ['object', 'object'] },
+      // Named qab at args[1]=999 (invalid), but args[3]=73 (valid) — must NOT fall back
+      { t: 'caller', name: 'runVM', site: 500, args: [1, 999, validProgram, 73, 'object'], paramNames: ['pc', 'qab', 'prog', 'keyReg', 'extra'] },
+      { t: 'call', table: 'zI', opcode: 0, argc: 1, site: 600, tableBytes: { type: 'Array', length: 3, base64: 'AA==' }, elementKind: 'functions', caller: 'runVM', machine: { da: validProgram } },
+    ],
+  };
+  assert.throws(() => identifyDispatch(trace, { zI: 'functions' }), (error) => {
+    assert.equal(error.code, 'oracle_not_reached');
+    assert.ok(error.message.includes('no valid dispatch call'));
+    return true;
+  });
+});
+
+test('real execution: caller events include paramNames from fn.params', () => {
+  // Verify that probe-instrumented code emits paramNames on caller events,
+  // including AssignmentPattern names (e.g. qab=73 -> 'qab').
+  const source = [
+    'var handlers = new Array();',
+    'var program = new Uint8Array([17, 34, 51, 68]);',
+    'var executionLog = [];',
+    'function Machine(key) { this.key = key; this.da = program; }',
+    'handlers.push(function (machine) { executionLog.push("h:" + machine.key); });',
+    'handlers.push(function (machine) { executionLog.push("unused"); });',
+    // Function with named qab parameter (AssignmentPattern with default)
+    'function runVM(pc, machine, bytes, qab = 73, extra) {',
+    '  if (bytes.length === 0) return "empty";',
+    '  (pc, handlers[0])(machine);',
+    '  return qab;',
+    '}',
+    'function startVM(input, options) {',
+    '  var machine = new Machine(input.key);',
+    '  return runVM(1, machine, program, undefined, options);',
+    '}',
+    'window.executionResult = startVM({ key: "real-vm" }, {});',
+  ].join('\n');
+  const { trace } = execute(source);
+  const callerEvent = trace.events.find((e) => e.t === 'caller' && e.name === 'runVM');
+  assert.ok(callerEvent, 'caller event exists');
+  assert.ok(callerEvent.paramNames, 'paramNames is present on caller event');
+  assert.equal(callerEvent.paramNames.length, 5, 'paramNames has 5 elements');
+  assert.equal(callerEvent.paramNames[0], 'pc');
+  assert.equal(callerEvent.paramNames[1], 'machine');
+  assert.equal(callerEvent.paramNames[2], 'bytes');
+  assert.equal(callerEvent.paramNames[3], 'qab', 'paramNames includes AssignmentPattern name qab');
+  assert.equal(callerEvent.paramNames[4], 'extra');
+  // Verify named qab preference works with real paramNames
+  const result = identifyDispatch(trace);
+  assert.equal(result.gbb[0].qab, 73, 'named qab=73 is extracted via paramNames');
+});

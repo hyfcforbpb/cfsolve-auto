@@ -179,6 +179,8 @@ function identifyDispatch(trace, tableElements = {}) {
     // Helper: extract qab from caller args, with 0..255 range validation.
     // Prefer named qab/key/dispatchKey params when available, otherwise shape fallback
     // args[3] (4+ args) or args[1] (3 args) ONLY if in range.
+    // If a named qab/key/dispatchKey parameter exists but its value is invalid
+    // (>255 or nonnumeric), fail closed with qab=null; do NOT fall back to other args.
     function extractQab(callerEvent) {
       if (!callerEvent || !callerEvent.args) return null;
       const args = callerEvent.args;
@@ -190,7 +192,9 @@ function identifyDispatch(trace, tableElements = {}) {
           const name = paramNames[i];
           if (name === 'qab' || name === 'key' || name === 'dispatchKey' || name === 'keyReg') {
             const v = args[i];
+            // Named param exists: fail closed if invalid, do NOT fall back.
             if (typeof v === 'number' && v >= 0 && v <= 255) return v;
+            return null; // Invalid named qab: fail closed
           }
         }
       }

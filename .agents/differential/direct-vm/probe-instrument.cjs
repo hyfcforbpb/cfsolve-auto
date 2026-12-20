@@ -153,7 +153,7 @@ const PROBE_RECORDER = `(function(){
         } catch(e){}
       }
     },
-    recordCaller: function(name, site, args){
+    recordCaller: function(name, site, args, paramNames){
       if (ev.length < cap) {
         try {
           var argSnaps = [];
@@ -167,7 +167,7 @@ const PROBE_RECORDER = `(function(){
               }
             }
           }
-          ev.push({ t:'caller', name: name, site: site, args: argSnaps });
+          ev.push({ t:'caller', name: name, site: site, args: argSnaps, paramNames: paramNames || null });
         } catch(e){}
       }
     }
@@ -291,6 +291,13 @@ function candidateHooks(source, ast) {
       if (p.type === 'AssignmentPattern' && p.left.type === 'Identifier') return p.left.name;
       return 'undefined';
     }).join(',');
+    // Extract parameter NAMES for named qab/key/dispatchKey preference.
+    // Includes AssignmentPattern names (e.g. qab=73 -> 'qab').
+    const paramNames = params.map((p) => {
+      if (p.type === 'Identifier') return p.name;
+      if (p.type === 'AssignmentPattern' && p.left.type === 'Identifier') return p.left.name;
+      return null;
+    });
 
     const fnName = fnNameFor(fn);
     const isExpressionBody = fn.body.type !== 'BlockStatement';
@@ -300,11 +307,13 @@ function candidateHooks(source, ast) {
       name: fnName,
       site: fn.start,
       paramArray,
+      paramNames,
     } : null;
     const callerHook = hasLengthGuard ? {
       name: fnName,
       site: fn.start,
       paramArray,
+      paramNames,
     } : null;
 
     if (isExpressionBody) {
@@ -316,7 +325,7 @@ function candidateHooks(source, ast) {
         recordCalls.push(`window.__vmProbe.recordEntry(${JSON.stringify(entryHook.name)},${entryHook.site},[${entryHook.paramArray}])`);
       }
       if (callerHook) {
-        recordCalls.push(`window.__vmProbe.recordCaller(${JSON.stringify(callerHook.name)},${callerHook.site},[${callerHook.paramArray}])`);
+        recordCalls.push(`window.__vmProbe.recordCaller(${JSON.stringify(callerHook.name)},${callerHook.site},[${callerHook.paramArray}],${JSON.stringify(callerHook.paramNames)})`);
       }
       if (recordCalls.length > 0) {
         hooks.push({
@@ -336,7 +345,7 @@ function candidateHooks(source, ast) {
       if (callerHook) {
         hooks.push({
           offset: fn.body.start + 1,
-          text: `try{window.__vmProbe.recordCaller(${JSON.stringify(callerHook.name)},${callerHook.site},[${callerHook.paramArray}]);}catch(e){}`,
+          text: `try{window.__vmProbe.recordCaller(${JSON.stringify(callerHook.name)},${callerHook.site},[${callerHook.paramArray}],${JSON.stringify(callerHook.paramNames)});}catch(e){}`,
         });
       }
     }
