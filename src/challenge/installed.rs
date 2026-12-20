@@ -1107,13 +1107,13 @@ mod tests {
 
     #[test]
     fn no_unproven_temp_acceptance() {
-        // A target that resolves to a non-call value should be rejected, not accepted.
+        // An unresolved callee must be rejected, not accepted as a proven factory.
         let listing = target_listing(&[("target", text("not_a_function"), "AAAAAAAAAAAAAAAA")]);
         let installed = read_listing(&listing, "target", &Options::new(), &[]).unwrap();
         assert!(!installed.built.contains_key("target"));
         assert!(matches!(
             installed.target_rejection,
-            Some(TargetRejection::NotFactory { .. })
+            Some(TargetRejection::UnknownCallee { .. })
         ));
     }
 
