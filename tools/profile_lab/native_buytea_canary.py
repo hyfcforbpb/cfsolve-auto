@@ -273,21 +273,59 @@ def error_stage(exc: BaseException) -> str:
     return "unclassified"
 
 
+def _parse_target_rejection(text: str) -> str | None:
+    """Extract target_rejection class from native error text.
+
+    Returns a safe enum string or None. Never exposes raw names or messages.
+    """
+    lower = text.lower()
+    if "ambiguous key-transform factory" in lower:
+        return "ambiguous"
+    if "unresolvedcallee" in lower:
+        return "unknown_callee"
+    if "unsupporteddynamiccode" in lower:
+        return "unsupported_dynamic_code"
+    if "probemismatch" in lower:
+        return "probe_mismatch"
+    if "budgetexceeded" in lower:
+        return "budget_exceeded"
+    return None
+
+
+def _parse_factory_source_count(text: str) -> int | None:
+    """Extract factory source count from native error text.
+
+    Looks for [factory_sources:N] pattern. Returns None if not found.
+    """
+    match = re.search(r"\[factory_sources:(\d+)\]", text)
+    if match:
+        return int(match.group(1))
+    return None
+
+
 def _failure(exc: BaseException) -> dict[str, Any]:
     result: dict[str, Any] = {
         "status": "FAILED",
         "category": categorize_error(exc),
         "stage": error_stage(exc),
     }
-    shapes = parse_install_shapes(str(exc))
+    text = str(exc)
+    shapes = parse_install_shapes(text)
     if shapes is not None:
         result["install_shapes"] = shapes
-    flow_shapes = parse_flow_shapes(str(exc))
+    flow_shapes = parse_flow_shapes(text)
     if flow_shapes is not None:
         result["flow_shapes"] = flow_shapes
-    dispatch_shapes = parse_dispatch_shapes(str(exc))
+    dispatch_shapes = parse_dispatch_shapes(text)
     if dispatch_shapes is not None:
         result["dispatch_shapes"] = dispatch_shapes
+    # Bounded fixed-shape diagnostics for target rejection and factory sources.
+    rejection = _parse_target_rejection(text)
+    if rejection is not None:
+        result["target_rejection"] = rejection
+    factory_count = _parse_factory_source_count(text)
+    if factory_count is not None:
+        result["factory_source_count"] = factory_count
     return result
 
 

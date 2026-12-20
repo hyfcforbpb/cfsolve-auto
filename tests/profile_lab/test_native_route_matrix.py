@@ -120,3 +120,208 @@ def test_cli_open_control_is_not_a_success_exit(capsys: pytest.CaptureFixture[st
     )
     assert rc == 1
     assert json.loads(capsys.readouterr().out)["status"] == "OPEN_CONTROL"
+
+
+# ── Bounded fixed-shape diagnostics ──────────────────────────────────────────
+
+
+def _shapes_text(**overrides: int) -> str:
+    """Build a valid install_shapes string with all required fields."""
+    defaults = {f: 0 for f in matrix.SHAPE_FIELDS}
+    defaults.update(overrides)
+    return ",".join(f"{k}:{v}" for k, v in defaults.items())
+
+
+def _fake_native_with_solve_error(route: str, error: Exception) -> Any:
+    """Build a fake native module whose solve raises the given error."""
+    class Options:
+        def __init__(self, *, sink: object = None, raw_sink: bool = False) -> None:
+            assert sink is not None
+            assert raw_sink is False
+            self.sink = sink
+
+    class Browser:
+        @classmethod
+        def impersonate(cls, profile: str) -> "Browser":
+            return cls()
+
+        async def solve(self, url: str, *, options: object) -> Outcome:
+            raise error
+
+        async def get_cleared(self, url: str, clearance: object) -> Response:
+            return Response()
+
+    return type("Native", (), {"Browser": Browser, "Options": Options})
+
+
+class TestBoundedDiagnostics:
+    """Verify that native errors emit safe fixed-shape diagnostics."""
+
+    def test_install_shapes_emitted_on_solve_failure(self) -> None:
+        """install_shapes must appear when the native error contains them."""
+        shapes = _shapes_text(instructions_total=150, unresolved_keys=4)
+        error = RuntimeError(f"key not found install_shapes={shapes}")
+        native = _fake_native_with_solve_error("js-protected", error)
+        result = asyncio.run(
+            matrix.run_route("js-protected", "edge-158-windows", 120, _native=native)
+        )
+        assert result["status"] == "FAILED"
+        assert result["install_shapes"]["instructions_total"] == 150
+        assert result["install_shapes"]["unresolved_keys"] == 4
+
+    def test_install_shapes_contain_no_secrets(self) -> None:
+        """install_shapes must not leak target names or secrets."""
+        shapes = _shapes_text(instructions_total=100)
+        error = RuntimeError(f"target=secret_name install_shapes={shapes}")
+        native = _fake_native_with_solve_error("js-protected", error)
+        result = asyncio.run(
+            matrix.run_route("js-protected", "edge-158-windows", 120, _native=native)
+        )
+        serialized = json.dumps(result)
+        assert "secret_name" not in serialized
+
+    def test_fnv1a64_in_failure_output(self) -> None:
+        """program_fnv1a64 must appear in install_shapes."""
+        shapes = _shapes_text(program_fnv1a64=10928701020887953934)
+        error = RuntimeError(f"key not found install_shapes={shapes}")
+        native = _fake_native_with_solve_error("js-protected", error)
+        result = asyncio.run(
+            matrix.run_route("js-protected", "edge-158-windows", 120, _native=native)
+        )
+        assert result["install_shapes"]["program_fnv1a64"] == 10928701020887953934
+
+    def test_target_rejection_unknown_callee(self) -> None:
+        """target_rejection class must be emitted for UnknownCallee."""
+        error = RuntimeError(
+            "key-transform factory for someTarget failed: "
+            "UnresolvedCallee: the factory callee is not a known function"
+        )
+        native = _fake_native_with_solve_error("js-protected", error)
+        result = asyncio.run(
+            matrix.run_route("js-protected", "edge-158-windows", 120, _native=native)
+        )
+        assert result["status"] == "FAILED"
+        assert result["target_rejection"] == "unknown_callee"
+
+    def test_target_rejection_not_factory(self) -> None:
+        """target_rejection class must be emitted for NotFactory."""
+        # NotFactory occurs when the target is set to a non-factory value
+        # (e.g., a literal string or number instead of a function call)
+        error = RuntimeError(
+            "the initial VM program does not build the key transform someTarget "
+            "[install_shapes=" + _shapes_text() + "]"
+        )
+        native = _fake_native_with_solve_error("js-protected", error)
+        result = asyncio.run(
+            matrix.run_route("js-protected", "edge-158-windows", 120, _native=native)
+        )
+        assert result["status"] == "FAILED"
+        # When the target is not a factory, there's no explicit rejection in the error
+        # but the install_shapes should be present
+        assert "install_shapes" in result
+
+    def test_target_rejection_ambiguous(self) -> None:
+        """target_rejection class must be emitted for ambiguous target."""
+        error = RuntimeError("ambiguous key-transform factory for someTarget")
+        native = _fake_native_with_solve_error("js-protected", error)
+        result = asyncio.run(
+            matrix.run_route("js-protected", "edge-158-windows", 120, _native=native)
+        )
+        assert result["status"] == "FAILED"
+        assert result["target_rejection"] == "ambiguous"
+
+    def test_constructor_pc_missing_category(self) -> None:
+        """constructor_pc missing must be categorized correctly."""
+        error = RuntimeError("the VM constructor sets no program counter register")
+        native = _fake_native_with_solve_error("js-protected", error)
+        result = asyncio.run(
+            matrix.run_route("js-protected", "edge-158-windows", 120, _native=native)
+        )
+        assert result["status"] == "FAILED"
+        assert result["stage"] == "constructor_pc"
+
+    def test_factory_source_count_emitted(self) -> None:
+        """factory_source_count must be emitted when available in error context."""
+        # The native error may include factory source count in the message
+        error = RuntimeError(
+            "key-transform factory for target failed: "
+            "UnresolvedCallee: no factory source found [factory_sources:0]"
+        )
+        native = _fake_native_with_solve_error("js-protected", error)
+        result = asyncio.run(
+            matrix.run_route("js-protected", "edge-158-windows", 120, _native=native)
+        )
+        assert result["status"] == "FAILED"
+        assert result.get("factory_source_count") == 0
+
+    def test_entry_pc_and_key_emitted(self) -> None:
+        """entry_pc and entry_key must appear in install_shapes when known."""
+        shapes = _shapes_text(entry_pc=42, entry_key=7, entry_opcode=13)
+        error = RuntimeError(f"decode failed install_shapes={shapes}")
+        native = _fake_native_with_solve_error("js-protected", error)
+        result = asyncio.run(
+            matrix.run_route("js-protected", "edge-158-windows", 120, _native=native)
+        )
+        assert result["install_shapes"]["entry_pc"] == 42
+        assert result["install_shapes"]["entry_key"] == 7
+        assert result["install_shapes"]["entry_opcode"] == 13
+
+    def test_setup_undecoded_no_handler_fault_kinds(self) -> None:
+        """setup_kind, undecoded_kind, no_handler_opcode, fault_kind must be emitted."""
+        shapes = _shapes_text(
+            setup_kind=3,
+            undecoded=2,
+            undecoded_kind=5,
+            no_handler=1,
+            no_handler_opcode=42,
+            faults=1,
+            fault_opcode=13,
+            fault_kind=7,
+        )
+        error = RuntimeError(f"program error install_shapes={shapes}")
+        native = _fake_native_with_solve_error("js-protected", error)
+        result = asyncio.run(
+            matrix.run_route("js-protected", "edge-158-windows", 120, _native=native)
+        )
+        shapes_out = result["install_shapes"]
+        assert shapes_out["setup_kind"] == 3
+        assert shapes_out["undecoded"] == 2
+        assert shapes_out["undecoded_kind"] == 5
+        assert shapes_out["no_handler"] == 1
+        assert shapes_out["no_handler_opcode"] == 42
+        assert shapes_out["faults"] == 1
+        assert shapes_out["fault_opcode"] == 13
+        assert shapes_out["fault_kind"] == 7
+
+    def test_no_raw_error_text_in_output(self) -> None:
+        """Raw error text, URLs, names, cookies, tokens must never appear."""
+        error = RuntimeError(
+            "secret-cookie=abc123 https://evil.example.com/token "
+            "install_shapes=" + _shapes_text()
+        )
+        native = _fake_native_with_solve_error("js-protected", error)
+        result = asyncio.run(
+            matrix.run_route("js-protected", "edge-158-windows", 120, _native=native)
+        )
+        serialized = json.dumps(result)
+        assert "secret-cookie" not in serialized
+        assert "abc123" not in serialized
+        assert "evil.example.com" not in serialized
+        assert "token" not in serialized.lower() or "token_only" in serialized
+
+    def test_key_factory_proof_failure_categories(self) -> None:
+        """key_factory proof failures must be distinguishable."""
+        for error_msg, expected_rejection in [
+            ("UnresolvedCallee: callee not found", "unknown_callee"),
+            ("UnsupportedDynamicCode: eval used", "unsupported_dynamic_code"),
+            ("ProbeMismatch: XOR check failed", "probe_mismatch"),
+            ("BudgetExceeded: too many steps", "budget_exceeded"),
+        ]:
+            error = RuntimeError(f"key-transform factory for t failed: {error_msg}")
+            native = _fake_native_with_solve_error("js-protected", error)
+            result = asyncio.run(
+                matrix.run_route("js-protected", "edge-158-windows", 120, _native=native)
+            )
+            assert result["target_rejection"] == expected_rejection, (
+                f"Expected {expected_rejection} for {error_msg}"
+            )

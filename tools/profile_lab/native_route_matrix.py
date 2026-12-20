@@ -9,11 +9,17 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 import sys
 import time
 from pathlib import Path
 
-from tools.profile_lab.native_buytea_canary import categorize_error, error_stage
+from tools.profile_lab.native_buytea_canary import (
+    SHAPE_FIELDS,
+    categorize_error,
+    error_stage,
+    parse_install_shapes,
+)
 from tools.profile_lab.native_capture import NativeCapture
 
 ROUTES = {
@@ -62,6 +68,69 @@ def _has_cf_clearance(clearance: object) -> bool:
         and bool(cookie.value.strip())
         for cookie in cookies
     )
+
+
+def _parse_target_rejection(text: str) -> str | None:
+    """Extract target_rejection class from native error text.
+
+    Returns a safe enum string or None. Never exposes raw names or messages.
+    """
+    lower = text.lower()
+    if "ambiguous key-transform factory" in lower:
+        return "ambiguous"
+    if "unresolvedcallee" in lower:
+        return "unknown_callee"
+    if "unsupporteddynamiccode" in lower:
+        return "unsupported_dynamic_code"
+    if "probemismatch" in lower:
+        return "probe_mismatch"
+    if "budgetexceeded" in lower:
+        return "budget_exceeded"
+    # Check for NotFactory pattern: the target was set to a non-factory value
+    if "key-transform factory for" in lower and "failed:" in lower:
+        # If none of the above matched but it's a factory error, it's likely NotFactory
+        # or another factory-related rejection
+        if "not a factory" in lower or "notfactory" in lower:
+            return "not_factory"
+    return None
+
+
+def _parse_factory_source_count(text: str) -> int | None:
+    """Extract factory source count from native error text.
+
+    Looks for [factory_sources:N] pattern. Returns None if not found.
+    """
+    match = re.search(r"\[factory_sources:(\d+)\]", text)
+    if match:
+        return int(match.group(1))
+    return None
+
+
+def _failure_diagnostics(exc: BaseException) -> dict[str, object]:
+    """Build safe diagnostic fields from a native exception.
+
+    Emits only fixed-shape integers and enums. Never emits raw error text,
+    names, source, cookies, tokens, or bodies.
+    """
+    result: dict[str, object] = {}
+    text = str(exc)
+
+    # Parse install_shapes if present
+    shapes = parse_install_shapes(text)
+    if shapes is not None:
+        result["install_shapes"] = shapes
+
+    # Parse target_rejection class
+    rejection = _parse_target_rejection(text)
+    if rejection is not None:
+        result["target_rejection"] = rejection
+
+    # Parse factory source count if present
+    factory_count = _parse_factory_source_count(text)
+    if factory_count is not None:
+        result["factory_source_count"] = factory_count
+
+    return result
 
 
 async def run_route(
@@ -155,6 +224,8 @@ async def run_route(
         result.update(category=categorize_error(exc))
         if result["stage"] == "solve":
             result["stage"] = error_stage(exc)
+        # Emit bounded fixed-shape diagnostics from native error context.
+        result.update(_failure_diagnostics(exc))
     finally:
         result["elapsed_ms"] = round((time.monotonic() - started) * 1000)
     return result

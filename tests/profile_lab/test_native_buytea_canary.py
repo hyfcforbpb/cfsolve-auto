@@ -545,6 +545,124 @@ class TestInstallShapesInFailure:
         assert result["install_shapes"]["program_fnv1a64"] == 10928701020887953934
 
 
+# ── Bounded fixed-shape diagnostics for target rejection ─────────────────────
+
+
+class TestBoundedDiagnostics:
+    """Verify target_rejection and factory_source_count in failure output."""
+
+    def test_target_rejection_unknown_callee(self) -> None:
+        canary = _import_canary()
+        native = _fake_native(
+            from_json_exc=RuntimeError(
+                "key-transform factory for someTarget failed: "
+                "UnresolvedCallee: the factory callee is not a known function"
+            ),
+        )
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=10,
+        )
+        assert result["status"] == "FAILED"
+        assert result["target_rejection"] == "unknown_callee"
+
+    def test_target_rejection_probe_mismatch(self) -> None:
+        canary = _import_canary()
+        native = _fake_native(
+            from_json_exc=RuntimeError(
+                "key-transform factory for someTarget failed: "
+                "ProbeMismatch: the transform does not XOR with a fixed secret"
+            ),
+        )
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=10,
+        )
+        assert result["status"] == "FAILED"
+        assert result["target_rejection"] == "probe_mismatch"
+
+    def test_target_rejection_budget_exceeded(self) -> None:
+        canary = _import_canary()
+        native = _fake_native(
+            from_json_exc=RuntimeError(
+                "key-transform factory for someTarget failed: "
+                "BudgetExceeded: too many steps"
+            ),
+        )
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=10,
+        )
+        assert result["status"] == "FAILED"
+        assert result["target_rejection"] == "budget_exceeded"
+
+    def test_target_rejection_unsupported_dynamic_code(self) -> None:
+        canary = _import_canary()
+        native = _fake_native(
+            from_json_exc=RuntimeError(
+                "key-transform factory for someTarget failed: "
+                "UnsupportedDynamicCode: eval used"
+            ),
+        )
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=10,
+        )
+        assert result["status"] == "FAILED"
+        assert result["target_rejection"] == "unsupported_dynamic_code"
+
+    def test_target_rejection_ambiguous(self) -> None:
+        canary = _import_canary()
+        native = _fake_native(
+            from_json_exc=RuntimeError("ambiguous key-transform factory for someTarget"),
+        )
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=10,
+        )
+        assert result["status"] == "FAILED"
+        assert result["target_rejection"] == "ambiguous"
+
+    def test_factory_source_count_emitted(self) -> None:
+        canary = _import_canary()
+        native = _fake_native(
+            from_json_exc=RuntimeError(
+                "key-transform factory for target failed: "
+                "UnresolvedCallee: no factory source found [factory_sources:0]"
+            ),
+        )
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=10,
+        )
+        assert result["status"] == "FAILED"
+        assert result["factory_source_count"] == 0
+
+    def test_no_raw_error_text_in_diagnostics(self) -> None:
+        """Raw error text, URLs, names, cookies, tokens must never appear."""
+        canary = _import_canary()
+        native = _fake_native(
+            from_json_exc=RuntimeError(
+                "secret-cookie=abc123 https://evil.example.com/token "
+                "key-transform factory for secretName failed: UnresolvedCallee: x"
+            ),
+        )
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=10,
+        )
+        serialized = json.dumps(result)
+        assert "secret-cookie" not in serialized
+        assert "abc123" not in serialized
+        assert "evil.example.com" not in serialized
+        assert "secretName" not in serialized
+
+    def test_constructor_pc_stage(self) -> None:
+        """constructor_pc missing must be categorized correctly."""
+        canary = _import_canary()
+        native = _fake_native(
+            from_json_exc=RuntimeError("the VM constructor sets no program counter register"),
+        )
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=10,
+        )
+        assert result["status"] == "FAILED"
+        assert result["stage"] == "constructor_pc"
+
+
 # ── CLI --execute with dependency injection ──────────────────────────────────
 
 
