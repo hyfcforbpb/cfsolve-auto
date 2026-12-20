@@ -648,6 +648,21 @@ mod tests {
     }
 
     #[test]
+    fn realm_helper_pc_key_indices_resolve_through_local_copies() {
+        // Realm builds name the PC/key index fields `G`/`I`. The constructor passes the
+        // register file and the pc/key source fields through local copies, so recognition
+        // must follow `copied_field` for every argument of the three-argument initializer.
+        let constructed = constructed(
+            "function init(file, pc, key) { file.G = pc; file.I = key; } \
+             function ctor() { var regs = this.regs; \
+             var p = this.pcField; var k = this.keyField; \
+             init(regs, p, k); }",
+        );
+        assert_eq!(constructed.pc.as_deref(), Some("pcField"));
+        assert_eq!(constructed.key.as_deref(), Some("keyField"));
+    }
+
+    #[test]
     fn helper_pc_key_indices_preserve_other_sequence_effects() {
         let constructed = constructed(
             "function init(file, pc, key) { file.G = pc; file.I = key; } \
