@@ -47,7 +47,15 @@ function identifyDispatch(trace, tableElements = {}) {
   // just any caller that happens to exist.
   const scored = [];
   for (const [table, tCalls] of byTable) {
-    const oneArg = tCalls.every((c) => c.argc === 1);
+    // VM dispatch passes a small, consistent number of machine arguments.
+    // Different variants may use argc=1 or argc=2. We check the DOMINANT argc
+    // (>=80% of calls) rather than requiring ALL calls to match, because the
+    // same table may also be called from non-VM contexts with different argcs.
+    const argcCounts = {};
+    for (const c of tCalls) argcCounts[c.argc] = (argcCounts[c.argc] || 0) + 1;
+    const dominantArgc = Object.entries(argcCounts).sort((a, b) => b[1] - a[1])[0];
+    const oneArg = dominantArgc && (Number(dominantArgc[0]) === 1 || Number(dominantArgc[0]) === 2)
+      && dominantArgc[1] / tCalls.length >= 0.8;
     // Function elements come from the captured table object's elementKind, with
     // an optional static tableElements override.
     const fnElements = tCalls.some((c) => c.elementKind === 'functions') || tableElements[table] === 'functions';
@@ -82,8 +90,25 @@ function identifyDispatch(trace, tableElements = {}) {
     });
   }
 
-  // Prefer a table with 1-arg dispatch AND function elements AND a VM caller.
+  // Prefer a table with consistent small-argc dispatch AND function elements AND a VM caller.
   const real = scored.filter((s) => s.oneArg && s.fnElements && s.inVmCaller);
+
+  // Tiebreak ambiguity: a real VM handler table dispatches MANY unique opcodes;
+  // decoy tables (small utility arrays) dispatch only 1-2. When multiple
+  // candidates match, prefer the one with strictly the most unique opcodes.
+  if (real.length > 1) {
+    const withOpcodes = real.map((s) => ({
+      ...s,
+      uniqueOpcodes: new Set(s.allCalls.map((c) => c.opcode)).size,
+    }));
+    withOpcodes.sort((a, b) => b.uniqueOpcodes - a.uniqueOpcodes);
+    if (withOpcodes[0].uniqueOpcodes > withOpcodes[1].uniqueOpcodes) {
+      // Clear winner by opcode diversity — narrow to just the winner.
+      real.length = 0;
+      real.push(withOpcodes[0]);
+    }
+  }
+
   // A LONE candidate is accepted only when it is a CREDIBLE VM handler table.
   // Function elements + a single machine argument + a VM caller are insufficient
   // on their own when the dispatched table is POSITIVELY known to hold at most
@@ -200,6 +225,17 @@ function identifyDispatch(trace, tableElements = {}) {
     if (!tableBytes && boundCaller) {
       tableBytes = pickProgramFromArgs(boundCaller.args);
     }
+    // Priority 2b: scan ALL caller events with the same name as the bound
+    // caller — a different invocation of the same function may carry the
+    // program bytes (e.g. the first invocation has a token, a later one has
+    // the Uint8Array program table).
+    if (!tableBytes && boundCaller) {
+      for (const ev of callerEvents) {
+        if (ev.name !== boundCaller.name) continue;
+        tableBytes = pickProgramFromArgs(ev.args);
+        if (tableBytes) break;
+      }
+    }
     // Priority 3: fall back to entry events.
     if (!tableBytes) {
       for (const ev of entryEvents) {
@@ -216,11 +252,17 @@ function identifyDispatch(trace, tableElements = {}) {
     }
     const tableLen = tableBytes && typeof tableBytes.length === 'number' ? tableBytes.length : null;
 
-    // The qab is the 4th argument (index 3) of the BOUND caller event's args,
-    // when present (gbb(hbb,oab,pab,qab,rab) -> qab is args[3]).
+    // The qab (key register) is a numeric argument of the BOUND caller event.
+    // Convention: gbb(hbb,oab,pab,qab,rab) -> qab is args[3] (index 3) for
+    // 4+ arg callers. For the observed 3-arg caller shape (pc, qab, machine)
+    // the key register is at args[1].
     let qab = null;
-    if (boundCaller && boundCaller.args && boundCaller.args.length > 3) {
-      qab = boundCaller.args[3];
+    if (boundCaller && boundCaller.args) {
+      if (boundCaller.args.length > 3 && typeof boundCaller.args[3] === 'number') {
+        qab = boundCaller.args[3];
+      } else if (boundCaller.args.length === 3 && typeof boundCaller.args[1] === 'number') {
+        qab = boundCaller.args[1];
+      }
     }
     return {
       // dispatch descriptor

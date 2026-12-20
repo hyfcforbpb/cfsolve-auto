@@ -253,6 +253,25 @@ def main():
                 n += len(v)
         return n
 
+    # Bounded diagnostics for probe recovery (raw events stay private).
+    probe_present = probe_trace is not None
+    probe_event_count = len(probe_trace.get("events", [])) if probe_trace else 0
+    probe_call_count = len([e for e in (probe_trace.get("events", []) if probe_trace else []) if e.get("t") == "call"])
+    probe_entry_count = len([e for e in (probe_trace.get("events", []) if probe_trace else []) if e.get("t") == "entry"])
+    probe_caller_count = len([e for e in (probe_trace.get("events", []) if probe_trace else []) if e.get("t") == "caller"])
+    probe_recovered_complete = _state_complete(state) if state else False
+    probe_error = None
+    if not probe_present:
+        probe_error = "empty_probe"
+    elif probe_event_count == 0:
+        probe_error = "empty_probe"
+    elif not probe_recovered_complete:
+        # Try to identify the error category from the recovery process
+        if probe_call_count == 0:
+            probe_error = "no_dispatch"
+        else:
+            probe_error = "identify_failed"
+
     summary = {
         "intercepted": intercepted["count"],
         "captured": state is not None,
@@ -263,6 +282,14 @@ def main():
         "gbb_call_count": _count_events(state) if state else 0,
         "state_sha256": state_sha256,
         "raw_file": "out/chrome-state.json",
+        # Bounded probe diagnostics (raw events stay private)
+        "probe_present": probe_present,
+        "probe_event_count": probe_event_count,
+        "probe_call_count": probe_call_count,
+        "probe_entry_count": probe_entry_count,
+        "probe_caller_count": probe_caller_count,
+        "probe_recovered_complete": probe_recovered_complete,
+        "probe_error": probe_error,
     }
     print(json.dumps(summary, indent=2))
 

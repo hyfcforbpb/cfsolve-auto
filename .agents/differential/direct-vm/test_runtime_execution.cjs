@@ -85,9 +85,9 @@ test('rejects a non-function program table even in the VM caller', () => {
 });
 
 test('rejects a multi-argument function-table call in the VM caller', () => {
-  const source = fixture.replace('  (pc, handlers[opcode])(machine);', '  (pc, handlers[opcode])(machine, bytes);');
+  const source = fixture.replace('  (pc, handlers[opcode])(machine);', '  (pc, handlers[opcode])(machine, bytes, qab);');
   const { trace } = execute(source);
-  assert.equal(trace.events.find((event) => event.table === 'handlers').argc, 2);
+  assert.equal(trace.events.find((event) => event.table === 'handlers').argc, 3);
   expectRejected(trace, 'handler dispatch must have exactly one machine argument');
 });
 
@@ -389,4 +389,33 @@ test('default qab parameter uses parameter name in formal-parameter array', () =
   assert.equal(result.table, 'handlers');
   // qab should be 73 (the default value), not undefined
   assert.equal(result.gbb[0].qab, 73, 'default qab parameter value is recorded');
+});
+
+test('3-arg caller shape extracts qab from args[1]', () => {
+  // Some variants use a 3-arg caller (pc, qab, machine) instead of the
+  // standard 5-arg gbb(hbb,oab,pab,qab,rab). The key register is at args[1].
+  const source = [
+    'var handlers = new Array();',
+    'var program = new Uint8Array([17, 34, 51, 68]);',
+    'var executionLog = [];',
+    'function Machine(key) { this.key = key; this.da = program; }',
+    'handlers.push(function (machine) { executionLog.push("h:" + machine.key); });',
+    'handlers.push(function (machine) { executionLog.push("unused"); });',
+    // 3-arg caller: (pc, qab, bytes) — qab is at index 1
+    'function runVM(pc, qab, bytes) {',
+    '  if (bytes.length === 0) return "empty";',
+    '  var machine = new Machine("vm");',
+    '  (pc, handlers[0])(machine);',
+    '  return qab;',
+    '}',
+    'function startVM(input, options) {',
+    '  var machine = new Machine(input.key);',
+    '  return runVM(1, 217, program);',
+    '}',
+    'window.executionResult = startVM({ key: "real-vm" }, {});',
+  ].join('\n');
+  const { trace } = execute(source);
+  const result = identifyDispatch(trace);
+  assert.equal(result.table, 'handlers');
+  assert.equal(result.gbb[0].qab, 217, 'qab extracted from args[1] in 3-arg caller');
 });
