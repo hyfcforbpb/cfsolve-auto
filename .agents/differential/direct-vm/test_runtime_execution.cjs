@@ -419,3 +419,75 @@ test('3-arg caller shape extracts qab from args[1]', () => {
   assert.equal(result.table, 'handlers');
   assert.equal(result.gbb[0].qab, 217, 'qab extracted from args[1] in 3-arg caller');
 });
+
+test('dispatchCall selects dominant argc when minority argc-1 call comes first', () => {
+  // A table dispatched mostly with argc=2 but with one early argc=1 call from
+  // the VM caller. The dispatchCall must bind to the dominant argc=2 call, not
+  // the minority argc=1 call that happens to come first.
+  const source = [
+    'var handlers = new Array();',
+    'var program = new Uint8Array([17, 34, 51, 68]);',
+    'var executionLog = [];',
+    'function Machine(key) { this.key = key; this.da = program; }',
+    'handlers.push(function (machine) { executionLog.push("h0:" + machine.key); });',
+    'handlers.push(function (machine) { executionLog.push("h1:" + machine.key); });',
+    'handlers.push(function (machine) { executionLog.push("h2:" + machine.key); });',
+    'function runVM(pc, machine, bytes, qab, extra) {',
+    '  if (bytes.length === 0) return "empty";',
+    // Minority argc=1 call (opcode 0) — comes FIRST in execution order
+    '  (pc, handlers[0])(machine);',
+    // Dominant argc=2 calls (opcodes 1,2,1,2) — the real dispatch pattern
+    '  (pc, handlers[1])(machine, bytes);',
+    '  (pc, handlers[2])(machine, bytes);',
+    '  (pc, handlers[1])(machine, bytes);',
+    '  (pc, handlers[2])(machine, bytes);',
+    '  return qab;',
+    '}',
+    'function startVM(input, options) {',
+    '  var machine = new Machine(input.key);',
+    '  return runVM(1, machine, program, 73, options);',
+    '}',
+    'window.executionResult = startVM({ key: "real-vm" }, {});',
+  ].join('\n');
+  const { trace } = execute(source);
+  const result = identifyDispatch(trace);
+  assert.equal(result.table, 'handlers');
+  // Must select an argc=2 call (dominant), NOT the argc=1 call (minority first)
+  assert.equal(result.argc, 2, 'dispatchCall uses dominant argc=2, not minority argc=1');
+  assert.equal(result.opcode, 1, 'first dominant-argc call has opcode=1');
+});
+
+test('dispatchCall selects dominant argc when dominant call comes first', () => {
+  // Same table but dominant argc=2 calls come first; minority argc=1 call is
+  // last. Verifies the selection is order-independent.
+  const source = [
+    'var handlers = new Array();',
+    'var program = new Uint8Array([17, 34, 51, 68]);',
+    'var executionLog = [];',
+    'function Machine(key) { this.key = key; this.da = program; }',
+    'handlers.push(function (machine) { executionLog.push("h0:" + machine.key); });',
+    'handlers.push(function (machine) { executionLog.push("h1:" + machine.key); });',
+    'handlers.push(function (machine) { executionLog.push("h2:" + machine.key); });',
+    'function runVM(pc, machine, bytes, qab, extra) {',
+    '  if (bytes.length === 0) return "empty";',
+    // Dominant argc=2 calls FIRST
+    '  (pc, handlers[1])(machine, bytes);',
+    '  (pc, handlers[2])(machine, bytes);',
+    '  (pc, handlers[1])(machine, bytes);',
+    '  (pc, handlers[2])(machine, bytes);',
+    // Minority argc=1 call LAST
+    '  (pc, handlers[0])(machine);',
+    '  return qab;',
+    '}',
+    'function startVM(input, options) {',
+    '  var machine = new Machine(input.key);',
+    '  return runVM(1, machine, program, 73, options);',
+    '}',
+    'window.executionResult = startVM({ key: "real-vm" }, {});',
+  ].join('\n');
+  const { trace } = execute(source);
+  const result = identifyDispatch(trace);
+  assert.equal(result.table, 'handlers');
+  assert.equal(result.argc, 2, 'dispatchCall uses dominant argc=2 regardless of order');
+  assert.equal(result.opcode, 1, 'first dominant-argc call has opcode=1');
+});

@@ -87,6 +87,7 @@ function identifyDispatch(trace, tableElements = {}) {
       firstCall: tCalls[0],
       allCalls: tCalls,
       maxTableLen,
+      dominantArgc: dominantArgc ? Number(dominantArgc[0]) : null,
     });
   }
 
@@ -124,11 +125,14 @@ function identifyDispatch(trace, tableElements = {}) {
   if (real.length === 1 && !loneTooSmall) {
     const r = real[0];
 
-    // Select THE dispatch call to bind to: the first call on this table that
-    // actually occurred inside a VM caller (its `caller` is in the caller set).
-    // inVmCaller is `some`, so firstCall may have come from an unrelated caller;
-    // we bind to the VM-caller dispatch instead. Fall back to firstCall.
-    const dispatchCall = r.allCalls.find((c) => c.caller && callers.has(c.caller)) || r.firstCall;
+    // Select THE dispatch call to bind to: the first VM-caller call with the
+    // table's DOMINANT argc. This prevents a minority-argc call (e.g. argc=1
+    // when the dominant dispatch is argc=2) from being selected ahead of the
+    // dominant-argc calls. Fall back to the first VM-caller call, then firstCall.
+    const dispatchCall =
+      r.allCalls.find((c) => c.caller && callers.has(c.caller) && c.argc === r.dominantArgc) ||
+      r.allCalls.find((c) => c.caller && callers.has(c.caller)) ||
+      r.firstCall;
 
     // Find the caller event that CORRESPONDS to this dispatch call: the nearest
     // same-name `caller` event that precedes the dispatch call in execution
