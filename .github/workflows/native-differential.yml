@@ -236,13 +236,14 @@ jobs:
           # captured a payload, merge it into the snapshot. If not, the
           # snapshot stays without a payload section and the verdict falls
           # back to entry+opcode comparison only.
-          uv run python - <<'PY'
+          uv run python - "$DV_DIR/out/chrome-state.json" "$DV_DIR/out/opcode43-snapshot.json" <<'PY'
           import json
+          import sys
           from pathlib import Path
           from tools.profile_lab import payload_projector
 
-          state_path = Path("$DV_DIR/out/chrome-state.json")
-          snapshot_path = Path("$DV_DIR/out/opcode43-snapshot.json")
+          state_path = Path(sys.argv[1])
+          snapshot_path = Path(sys.argv[2])
           raw = json.loads(state_path.read_text(encoding="utf-8"))
           snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
 

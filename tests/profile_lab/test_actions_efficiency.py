@@ -248,3 +248,8 @@ class TestFailClosedPreserved:
             assert "cookie" not in block.lower()
             assert "raw" not in block.lower()
             assert "decoded" not in block.lower()
+
+    def test_payload_projection_uses_runner_paths(self) -> None:
+        text = _read(NATIVE_DIFF_YML)
+        assert 'uv run python - "$DV_DIR/out/chrome-state.json" "$DV_DIR/out/opcode43-snapshot.json"' in text
+        assert 'Path("$DV_DIR/' not in text
