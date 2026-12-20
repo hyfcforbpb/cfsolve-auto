@@ -253,3 +253,23 @@ class TestFailClosedPreserved:
         text = _read(NATIVE_DIFF_YML)
         assert 'uv run python - "$DV_DIR/out/chrome-state.json" "$DV_DIR/out/opcode43-snapshot.json"' in text
         assert 'Path("$DV_DIR/' not in text
+
+
+class TestHybridProjection:
+    def test_corrected_hybrid_capture_feeds_strict_native_projection(self) -> None:
+        text = _read(NATIVE_DIFF_YML)
+        capture = text.index('uv run python "$DV_DIR/cdp_hybrid_v3.py"')
+        projection = text.index("uv run python -m tools.profile_lab.hybrid_projector")
+        payload = text.index("payload_projector.project(raw)")
+        assert capture < projection < payload
+        assert '"$DV_DIR/out/probe-trace.json"' in text[capture:projection]
+        assert '"$DV_DIR/out/corrected-snapshot.json"' in text[capture:payload]
+        assert '"$BUYTEA_DIR/orchestrator.decoded.js"' in text[capture:payload]
+        assert "runtime-identify.cjs" not in text
+        assert "tools.profile_lab.opcode43_projector" not in text
+
+    def test_offline_gate_includes_hybrid_projector_tests(self) -> None:
+        text = _read(NATIVE_DIFF_YML)
+        assert "tests/profile_lab/test_hybrid_projector.py" in text
+        offline_job = text.split("chrome-and-native-differential:", 1)[0]
+        assert "websocket-client==1.9.0" in offline_job

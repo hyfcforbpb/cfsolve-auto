@@ -194,66 +194,33 @@ def main():
             and type(qab) is int and 0 <= qab <= 255
         )
 
-    # RUNTIME FALLBACK: when static mode yields no state OR an incomplete state,
-    # drain window.__vmProbe, save the probe trace runner-local, and invoke
-    # runtime-identify.cjs to produce the SAME state shape as static mode.
-    # Subprocess stdout/stderr is sanitized so raw state never prints.
-    if not _state_complete(state):
-        # Set state=None BEFORE attempting recovery, so null/empty probe does not
-        # retain incomplete static state.
-        state = None
-        # Use a custom serializer to avoid circular references
-        probe_drain = cdp.call("Runtime.evaluate", {
-            "expression": """
-            (function() {
-              if (!window.__vmProbe || !window.__vmProbe.events) return JSON.stringify({events: []});
-              var seen = [];
-              return JSON.stringify({events: window.__vmProbe.events}, function(key, value) {
-                if (typeof value === 'object' && value !== null) {
-                  if (seen.indexOf(value) >= 0) return '[Circular]';
-                  seen.push(value);
-                }
-                return value;
-              });
-            })()
-            """,
-            "returnByValue": True,
-        })
-        print(f"Probe drain result type: {probe_drain.get('result', {}).get('type')}", file=sys.stderr)
-        probe_value = probe_drain.get("result", {}).get("value")
-        print(f"Probe value type: {type(probe_value)}, length: {len(probe_value) if probe_value else 0}", file=sys.stderr)
-        probe_trace = json.loads(probe_value) if probe_value else None
-        print(f"Probe trace: {probe_trace is not None}, events: {len(probe_trace.get('events', [])) if probe_trace else 0}", file=sys.stderr)
-        if probe_trace and probe_trace.get("events"):
-            import subprocess
+    # Always retain the probe trace for cdp_hybrid_v3. The native differential
+    # uses that corrected capture, not heuristic trace-to-state reconstruction.
+    probe_drain = cdp.call("Runtime.evaluate", {
+        "expression": """
+        (function() {
+          if (!window.__vmProbe || !window.__vmProbe.events) return JSON.stringify({events: []});
+          var seen = [];
+          return JSON.stringify({events: window.__vmProbe.events}, function(key, value) {
+            if (typeof value === 'object' && value !== null) {
+              if (seen.indexOf(value) >= 0) return '[Circular]';
+              seen.push(value);
+            }
+            return value;
+          });
+        })()
+        """,
+        "returnByValue": True,
+    })
+    probe_value = probe_drain.get("result", {}).get("value")
+    probe_trace = json.loads(probe_value) if probe_value else None
+    if probe_trace and probe_trace.get("events"):
+        (OUT_DIR / "probe-trace.json").write_text(json.dumps(probe_trace), encoding="utf-8")
 
-            trace_path = OUT_DIR / "probe-trace.json"
-            trace_path.write_text(json.dumps(probe_trace), encoding="utf-8")
-            state_path = OUT_DIR / "probe-state.json"
-            # Invoke runtime-identify.cjs; its stdout is a sanitized summary only.
-            proc = subprocess.run(
-                ["node", str(HERE / "runtime-identify.cjs"), str(trace_path), "-o", str(state_path)],
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-            # Sanitize subprocess output: do NOT forward raw state to our stdout.
-            if proc.returncode == 0 and state_path.exists():
-                identified = json.loads(state_path.read_text(encoding="utf-8"))
-                recovered_state = identified.get("state")
-                # Revalidate the recovered state with _state_complete before projection.
-                # If recovery is empty/fails/incomplete, set state=None instead of
-                # retaining incomplete static state.
-                if _state_complete(recovered_state):
-                    state = recovered_state
-                else:
-                    state = None
-            else:
-                # runtime-identify failed (oracle_not_reached or error); state stays None.
-                state = None
-        else:
-            # Empty or null probe trace: state stays None (incomplete static cleared).
-            state = None
+    # Legacy static state remains available for local payload diagnostics only.
+    # Incomplete static state is cleared; there is no string-token fallback.
+    if not _state_complete(state):
+        state = None
 
     out = {
         "target": TARGET_URL,
@@ -290,18 +257,17 @@ def main():
     probe_call_count = len([e for e in (probe_trace.get("events", []) if probe_trace else []) if e.get("t") == "call"])
     probe_entry_count = len([e for e in (probe_trace.get("events", []) if probe_trace else []) if e.get("t") == "entry"])
     probe_caller_count = len([e for e in (probe_trace.get("events", []) if probe_trace else []) if e.get("t") == "caller"])
-    probe_recovered_complete = _state_complete(state) if state else False
+    probe_trace_saved = bool(probe_trace and probe_trace.get("events"))
     probe_error = None
     if not probe_present:
         probe_error = "empty_probe"
     elif probe_event_count == 0:
         probe_error = "empty_probe"
-    elif not probe_recovered_complete:
-        # Try to identify the error category from the recovery process
+    elif not _state_complete(state):
         if probe_call_count == 0:
             probe_error = "no_dispatch"
         else:
-            probe_error = "identify_failed"
+            probe_error = "static_state_incomplete"
 
     summary = {
         "intercepted": intercepted["count"],
@@ -319,7 +285,7 @@ def main():
         "probe_call_count": probe_call_count,
         "probe_entry_count": probe_entry_count,
         "probe_caller_count": probe_caller_count,
-        "probe_recovered_complete": probe_recovered_complete,
+        "probe_trace_saved": probe_trace_saved,
         "probe_error": probe_error,
     }
     print(json.dumps(summary, indent=2))

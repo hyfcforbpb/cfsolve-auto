@@ -5,8 +5,8 @@ name: Native Differential
 #   2. decode it with decode_strings.cjs,
 #   3. instrument it with ast-instrument.cjs (structural/span-based, discovers
 #      renamed identifiers; acorn installed via npm ci),
-#   4. capture the Chrome opcode43 oracle via cdp_state.py (serves script.aststate.js),
-#   5. project the capture into the native_replay Snapshot shape,
+#   4. capture the cdp_state.py probe trace (serves script.aststate.js),
+#   5. correct it with cdp_hybrid_v3.py and strictly project native_replay input,
 #   6. run examples/native_replay.rs against the same decoded script + program,
 #   7. compare first opcode/pc/key and emit a one-line verdict.
 # Only the maintenance *scripts* are committed. Every raw/decoded/instrumented
@@ -54,7 +54,8 @@ jobs:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
       - name: Run offline projector and verdict tests
-        run: uv run --extra dev pytest tests/profile_lab/test_opcode43_projector.py tests/profile_lab/test_payload_projector.py tests/profile_lab/test_differential_verdict.py tests/profile_lab/test_cdp_capture_raw.py -v
+        run: |
+          uv run --extra dev --with websocket-client==1.9.0 pytest tests/profile_lab/test_opcode43_projector.py tests/profile_lab/test_hybrid_projector.py tests/profile_lab/test_payload_projector.py tests/profile_lab/test_differential_verdict.py tests/profile_lab/test_cdp_capture_raw.py -v
 
       - name: Install differential test dependencies
         shell: bash
@@ -220,12 +221,22 @@ jobs:
         run: |
           uv run python "$DV_DIR/cdp_state.py"
           test -f "$DV_DIR/out/chrome-state.json"
+          test -f "$DV_DIR/out/probe-trace.json"
 
-      - name: Project the raw capture into the native_replay snapshot shape
+      - name: Correct the probe trace with hybrid GBB and CDP Debugger capture
         shell: bash
         run: |
-          uv run python -m tools.profile_lab.opcode43_projector \
-            "$DV_DIR/out/chrome-state.json" \
+          uv run python "$DV_DIR/cdp_hybrid_v3.py" \
+            "$DV_DIR/out/probe-trace.json" \
+            --orchestrator "$BUYTEA_DIR/orchestrator.decoded.js" \
+            --output "$DV_DIR/out/corrected-snapshot.json"
+          test -f "$DV_DIR/out/corrected-snapshot.json"
+
+      - name: Strictly project the corrected hybrid snapshot for native replay
+        shell: bash
+        run: |
+          uv run python -m tools.profile_lab.hybrid_projector \
+            "$DV_DIR/out/corrected-snapshot.json" \
             "$BUYTEA_DIR/orchestrator.decoded.js" \
             --output "$DV_DIR/out/opcode43-snapshot.json"
 
