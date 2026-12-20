@@ -144,19 +144,6 @@ def main():
     cdp.call("Page.enable")
     cdp.call("Runtime.enable")
 
-    # Enable console log capture
-    console_logs = []
-    original_handle_event = cdp._handle_event
-    def handle_event_with_console(msg):
-        if msg.get("method") == "Runtime.consoleAPICalled":
-            params = msg.get("params", {})
-            args = params.get("args", [])
-            log_msg = " ".join(str(arg.get("value", arg.get("description", ""))) for arg in args)
-            console_logs.append(f"[{params.get('type')}] {log_msg}")
-            print(f"CONSOLE: [{params.get('type')}] {log_msg}", file=sys.stderr)
-        original_handle_event(msg)
-    cdp._handle_event = handle_event_with_console
-
     # Inject the browser bundle for dynamic code instrumentation (Function, Blob, eval)
     if BROWSER_BUNDLE.exists():
         browser_bundle_src = BROWSER_BUNDLE.read_text(encoding="utf-8")

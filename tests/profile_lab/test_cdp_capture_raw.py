@@ -144,3 +144,13 @@ def test_summary_contains_no_script_text(capture, monkeypatch, tmp_path) -> None
     out = tmp_path / "orchestrator.raw.js"
     summary = capture.capture_raw(out, capture.TARGET_URL, 2.0)
     assert "secret-challenge-body" not in json.dumps(summary)
+
+
+def test_cdp_state_never_forwards_console_values() -> None:
+    source = (REPO_ROOT / ".agents" / "differential" / "direct-vm" / "cdp_state.py").read_text(
+        encoding="utf-8"
+    )
+    # Secret page values/descriptions must not be forwarded into CI logs.
+    assert "Runtime.consoleAPICalled" not in source
+    assert "console_logs" not in source
+    assert 'arg.get("description"' not in source
