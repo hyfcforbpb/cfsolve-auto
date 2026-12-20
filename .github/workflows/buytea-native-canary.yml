@@ -23,6 +23,11 @@ on:
         required: false
         default: false
         type: boolean
+      native_route_matrix:
+        description: "Run each authorized BuyTea route once through the native engine"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -170,3 +175,11 @@ jobs:
     uses: ./.github/workflows/native-differential.yml
     with:
       execute_authorized_differential: true
+
+  native-route-matrix:
+    name: Authorized Native Route Matrix (reusable)
+    needs: [offline-tests]
+    if: inputs.native_route_matrix == true
+    uses: ./.github/workflows/native-route-matrix.yml
+    with:
+      execute_authorized_matrix: true

@@ -1,7 +1,7 @@
 name: Native Route Matrix
 
 on:
-  workflow_dispatch:
+  workflow_call:
     inputs:
       execute_authorized_matrix:
         description: "Run each authorized BuyTea native route once"
