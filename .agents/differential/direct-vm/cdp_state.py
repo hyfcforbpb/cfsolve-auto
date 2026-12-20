@@ -184,6 +184,9 @@ def main():
     # runtime-identify.cjs to produce the SAME state shape as static mode.
     # Subprocess stdout/stderr is sanitized so raw state never prints.
     if not _state_complete(state):
+        # Set state=None BEFORE attempting recovery, so null/empty probe does not
+        # retain incomplete static state.
+        state = None
         probe_drain = cdp.call("Runtime.evaluate", {
             "expression": "JSON.stringify(window.__vmProbe || null)",
             "returnByValue": True,
@@ -217,6 +220,9 @@ def main():
             else:
                 # runtime-identify failed (oracle_not_reached or error); state stays None.
                 state = None
+        else:
+            # Empty or null probe trace: state stays None (incomplete static cleared).
+            state = None
 
     out = {
         "target": TARGET_URL,

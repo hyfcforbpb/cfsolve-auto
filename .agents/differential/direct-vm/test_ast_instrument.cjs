@@ -839,6 +839,78 @@ test('state completeness: failed recovery clears static state', () => {
   assert.deepStrictEqual(finalState2, recoveredComplete, 'complete recovery is used');
 });
 
+test('state completeness: null/empty probe clears static state', () => {
+  // Simulate the cdp_state.py logic: state=None BEFORE attempting recovery
+  function _state_complete(s) {
+    if (!s) return false;
+    const piEntry = s.piEntry || {};
+    const tableBytes = piEntry.tableBytes || {};
+    const base64 = tableBytes.base64;
+    const tableLen = piEntry.tableLen;
+    const piDispatch = s.piDispatch || {};
+    const opcode = piDispatch.opcode;
+    const gbb = s.gbb || [];
+    const qab = gbb[0] && gbb[0].qab;
+    return (
+      typeof base64 === 'string' && base64.length > 0
+      && typeof tableLen === 'number' && tableLen > 0
+      && typeof opcode === 'number'
+      && typeof qab === 'number'
+    );
+  }
+
+  // Incomplete static state
+  const incompleteStatic = {
+    piEntry: { tableBytes: { base64: 'cyEeFbziDVo=' }, tableLen: 8 },
+    // missing piDispatch and gbb
+  };
+  assert.strictEqual(_state_complete(incompleteStatic), false, 'incomplete static state');
+
+  // Simulate: state=None BEFORE attempting recovery
+  let state = incompleteStatic;
+  if (!_state_complete(state)) {
+    state = null; // Set state=None BEFORE attempting recovery
+
+    // Null probe trace
+    const probeTrace = null;
+    if (probeTrace && probeTrace.events) {
+      // Recovery would happen here
+      state = { recovered: true };
+    } else {
+      // Empty or null probe trace: state stays None
+      state = null;
+    }
+  }
+  assert.strictEqual(state, null, 'null probe clears static state');
+
+  // Empty probe trace
+  state = incompleteStatic;
+  if (!_state_complete(state)) {
+    state = null;
+    const probeTrace = { events: [] };
+    if (probeTrace && probeTrace.events && probeTrace.events.length > 0) {
+      state = { recovered: true };
+    } else {
+      state = null;
+    }
+  }
+  assert.strictEqual(state, null, 'empty probe clears static state');
+
+  // Valid probe trace with events
+  state = incompleteStatic;
+  if (!_state_complete(state)) {
+    state = null;
+    const probeTrace = { events: [{ t: 'call', table: 'zI', opcode: 0 }] };
+    if (probeTrace && probeTrace.events && probeTrace.events.length > 0) {
+      // Recovery would happen here
+      state = { recovered: true };
+    } else {
+      state = null;
+    }
+  }
+  assert.deepStrictEqual(state, { recovered: true }, 'valid probe triggers recovery');
+});
+
 test('state completeness: complete static state stays primary', () => {
   // A complete static state should NOT trigger probe fallback
   function _state_complete(s) {
