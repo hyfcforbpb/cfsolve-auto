@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       execute_authorized_matrix:
-        description: "Run each authorized BuyTea native route once"
+        description: "Run authorized protected routes once with open negative controls"
         required: true
         default: false
         type: boolean
@@ -36,6 +36,8 @@ jobs:
         with:
           shared-key: canary-rust
           cache-on-failure: false
+      - name: Run offline route classification negative controls
+        run: uv run --extra dev pytest tests/profile_lab/test_native_route_matrix.py -q
       - name: Build and install locked native wheel
         run: |
           uv sync --extra dev
@@ -47,7 +49,9 @@ jobs:
       - name: Run one bounded native attempt per authorized route
         run: |
           set +e
-          for route in jsd-root turnstile interstitial js-protected; do
+          # Home and public are negative controls, never clearance targets.
+          # JS Detection is /resources/js-protected, not the open home page.
+          for route in home public turnstile interstitial js-protected; do
             timeout --signal=TERM --kill-after=10s 150s \
               uv run python -m tools.profile_lab.native_route_matrix \
               --execute --route "$route" --profile edge-158-windows --timeout 120 \

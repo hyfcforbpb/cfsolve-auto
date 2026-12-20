@@ -24,7 +24,7 @@ on:
         default: false
         type: boolean
       native_route_matrix:
-        description: "Run each authorized BuyTea route once through the native engine"
+        description: "Run protected BuyTea routes once with open negative controls"
         required: false
         default: false
         type: boolean
