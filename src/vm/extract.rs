@@ -1269,7 +1269,7 @@ fn handler_switches_in<'a>(function: &'a Function<'a>) -> Vec<&'a SwitchStatemen
     let Some(body) = function.body.as_deref() else {
         return found;
     };
-    for statement in &body.statements {
+    for statement in body.statements.iter() {
         handler_switches(statement, &mut found);
     }
     found
