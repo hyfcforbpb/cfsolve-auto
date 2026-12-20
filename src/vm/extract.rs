@@ -1253,12 +1253,13 @@ fn first_switch_in<'a>(function: &'a Function<'a>) -> Option<&'a SwitchStatement
 
 /// Finds the switch with direct handler calls, skipping an earlier opcode-decoding switch.
 fn handler_switch_in<'a>(function: &'a Function<'a>) -> Option<&'a SwitchStatement<'a>> {
-    function
-        .body
-        .as_deref()?
-        .statements
-        .iter()
-        .find_map(|statement| handler_switch(statement))
+    let mut found = None;
+    for statement in &function.body.as_deref()?.statements {
+        if let Some(switch) = handler_switch(statement) {
+            found = Some(switch);
+        }
+    }
+    found
 }
 
 fn handler_switch<'a>(statement: &'a Statement<'a>) -> Option<&'a SwitchStatement<'a>> {
@@ -1288,12 +1289,31 @@ fn handler_switch<'a>(statement: &'a Statement<'a>) -> Option<&'a SwitchStatemen
             });
             (calls && jumps && !returns).then_some(switch)
         }
-        Statement::BlockStatement(block) => block.body.iter().find_map(handler_switch),
+        Statement::BlockStatement(block) => {
+            let mut found = None;
+            for statement in &block.body {
+                if let Some(switch) = handler_switch(statement) {
+                    found = Some(switch);
+                }
+            }
+            found
+        }
         Statement::WhileStatement(looping) => handler_switch(&looping.body),
         Statement::ForStatement(looping) => handler_switch(&looping.body),
-        Statement::IfStatement(branch) => handler_switch(&branch.consequent)
-            .or_else(|| handler_switch(branch.alternate.as_ref()?)),
-        Statement::TryStatement(attempt) => attempt.block.body.iter().find_map(handler_switch),
+        Statement::IfStatement(branch) => {
+            let consequent = handler_switch(&branch.consequent);
+            let alternate = branch.alternate.as_ref().and_then(handler_switch);
+            alternate.or(consequent)
+        }
+        Statement::TryStatement(attempt) => {
+            let mut found = None;
+            for statement in &attempt.block.body {
+                if let Some(switch) = handler_switch(statement) {
+                    found = Some(switch);
+                }
+            }
+            found
+        }
         _ => None,
     }
 }
@@ -2577,6 +2597,65 @@ mod tests {
             assert_eq!(
                 names,
                 ["handlerA", "handlerB"],
+                "decoder functions must not be selected"
+            );
+        });
+    }
+
+    #[test]
+    fn handler_switch_skips_decoder_switch_with_break() {
+        // A decoder switch that uses `break` instead of `return` must not be
+        // mistaken for the handler dispatch switch. The handler switch calls
+        // functions declared beside the class; the decoder switch calls
+        // functions that are not handlers.
+        let source = r#"
+            function f(O) {
+                class M {}
+                function run(m, pc, key, cells) { dispatch(m); }
+                function dispatch(m) {
+                    for (setup; condition; update) {
+                        switch (x) {
+                            case 0: decodeA(m); break;
+                            case 1: decodeB(m); break;
+                        }
+                        switch (x) {
+                            case 0: handlerA(m); break;
+                            case 1: handlerB(m); break;
+                            case 83: handlerC(m); break;
+                        }
+                    }
+                }
+                function decodeA(m) {}
+                function decodeB(m) {}
+                function handlerA(m) {}
+                function handlerB(m) {}
+                function handlerC(m) {}
+                O.vlJM8 = function(p) { return run(new M(p), 0, 238, []); };
+            }
+        "#;
+        with_handlers_from(source, |map| {
+            assert_eq!(
+                map.len(),
+                3,
+                "the handler switch contains opcodes 0, 1, and 83"
+            );
+            assert!(
+                map.contains_key(&83),
+                "opcode 83 must be present in the handler table"
+            );
+            let mut names: Vec<&str> = map
+                .values()
+                .map(|handler| {
+                    let HandlerFunction::Function(function) = handler.function else {
+                        panic!("switch handlers must be functions");
+                    };
+                    function.id.as_ref().unwrap().name.as_str()
+                })
+                .collect();
+            names.sort_unstable();
+            assert_eq!(
+                names,
+                ["handlerA", "handlerB", "handlerC"],
                 "decoder functions must not be selected"
             );
         });
