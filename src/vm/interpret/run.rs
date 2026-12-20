@@ -346,6 +346,9 @@ impl<'ast, 'session> Run<'ast, 'session> {
         max_call_depth: usize,
     ) -> Self {
         let mut run = Self::new(session, &[], Vec::new(), None);
+        // Dynamic factory evaluation starts with a real root frame so function
+        // expressions and closures can resolve their lexical this/scope.
+        run.frames.push(Frame::new(Value::Undefined));
         run.fuel = Some(max_steps);
         run.max_call_depth = Some(max_call_depth);
         run

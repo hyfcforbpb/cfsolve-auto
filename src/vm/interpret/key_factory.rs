@@ -149,7 +149,7 @@ fn instantiate<'ast>(
 ) -> Result<Rc<Callable<'ast>>, KeyFactoryError> {
     let factory = run
         .expression(expression)
-        .map_err(|stop| factory_stop(stop, false))?;
+        .map_err(|stop| factory_stop(*stop, false))?;
     if !matches!(factory, Value::Function(_)) {
         return Err(KeyFactoryError::UnresolvedCallee(
             "the factory source did not evaluate to a function".into(),
@@ -161,7 +161,7 @@ fn instantiate<'ast>(
             Value::Undefined,
             vec![Value::String(JsString::from(argument))],
         )
-        .map_err(|stop| factory_stop(stop, false))?;
+        .map_err(|stop| factory_stop(*stop, false))?;
     let Value::Function(transform) = transform else {
         return Err(KeyFactoryError::UnresolvedCallee(
             "the factory did not return a callable transform".into(),
@@ -251,7 +251,7 @@ fn probe<'ast>(
         Value::Undefined,
         vec![Value::array(input_values)],
     );
-    let output = output.map_err(|stop| probe_stop(stop, false))?;
+    let output = output.map_err(|stop| probe_stop(*stop, false))?;
     concrete_bytes(output)
 }
 
@@ -287,8 +287,8 @@ fn concrete_bytes(value: Value<'_>) -> Result<[u8; PROBE_LENGTH], KeyFactoryErro
     Ok(bytes)
 }
 
-fn factory_stop(stop: Box<Stop<'_>>, _budget: bool) -> KeyFactoryError {
-    match *stop {
+fn factory_stop(stop: Stop<'_>, _budget: bool) -> KeyFactoryError {
+    match stop {
         Stop::Throw(value) => {
             KeyFactoryError::UnresolvedCallee(format!("the factory threw {}", value.expr()))
         }
@@ -302,8 +302,8 @@ fn factory_stop(stop: Box<Stop<'_>>, _budget: bool) -> KeyFactoryError {
     }
 }
 
-fn probe_stop(stop: Box<Stop<'_>>, _budget: bool) -> KeyFactoryError {
-    match *stop {
+fn probe_stop(stop: Stop<'_>, _budget: bool) -> KeyFactoryError {
+    match stop {
         Stop::Throw(value) => {
             KeyFactoryError::ProbeMismatch(format!("the transform threw {}", value.expr()))
         }
