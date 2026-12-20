@@ -49,6 +49,9 @@ pub(super) fn run_all<'ast>(
     locals: &mut Locals<'ast>,
 ) -> Evaluation<'ast, Flow<'ast>> {
     for statement in code {
+        if !run.consume_fuel() {
+            return Err(Stop::unsupported("execution fuel exhausted"));
+        }
         let flow = statement(run, locals)?;
         if !matches!(flow, Flow::Normal) {
             return Ok(flow);

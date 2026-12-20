@@ -71,6 +71,10 @@ pub(crate) struct Run<'ast, 'session> {
     pub(super) frames: Vec<Frame<'ast>>,
     /// Nested invocations, bounded to prevent recursion from overflowing the native stack.
     pub(super) call_depth: usize,
+    /// Maximum call depth for isolated runs; `None` means unbounded.
+    pub(super) max_call_depth: Option<usize>,
+    /// Remaining execution fuel for isolated runs; `None` means unbounded.
+    pub(super) fuel: Option<usize>,
     /// Scope of setup and of functions declared beside the class. After setup, those functions
     /// resolve through session bindings.
     pub(super) setup: Option<Scope<'ast>>,
@@ -336,10 +340,34 @@ impl<'ast, 'session> Run<'ast, 'session> {
     /// A run for isolated dynamic-source evaluation with step and call-depth budgets.
     pub(in crate::vm) fn new_for_isolated(
         session: &'session Session<'ast>,
-        _max_steps: usize,
-        _max_call_depth: usize,
+        max_steps: usize,
+        max_call_depth: usize,
     ) -> Self {
-        Self::new(session, &[], Vec::new(), None)
+        let mut run = Self::new(session, &[], Vec::new(), None);
+        run.fuel = Some(max_steps);
+        run.max_call_depth = Some(max_call_depth);
+        run
+    }
+
+    /// Consumes one unit of fuel. Returns `true` if fuel remains, `false` if exhausted.
+    pub(super) fn consume_fuel(&mut self) -> bool {
+        match &mut self.fuel {
+            Some(fuel) => {
+                if *fuel == 0 {
+                    false
+                } else {
+                    *fuel -= 1;
+                    true
+                }
+            }
+            None => true,
+        }
+    }
+
+    /// Checks whether the current call depth exceeds the maximum.
+    pub(super) fn call_depth_exceeded(&self) -> bool {
+        self.max_call_depth
+            .is_some_and(|max| self.call_depth >= max)
     }
 
     /// A handler run that follows `decisions`, then takes any further symbolic branch as true.

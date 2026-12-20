@@ -292,7 +292,13 @@ fn factory_stop(stop: Box<Stop<'_>>, _budget: bool) -> KeyFactoryError {
         Stop::Throw(value) => {
             KeyFactoryError::UnresolvedCallee(format!("the factory threw {}", value.expr()))
         }
-        Stop::Unsupported(reason) => KeyFactoryError::UnsupportedDynamicCode(reason),
+        Stop::Unsupported(reason) => {
+            if reason.contains("fuel exhausted") || reason.contains("call depth") {
+                KeyFactoryError::BudgetExceeded(reason)
+            } else {
+                KeyFactoryError::UnsupportedDynamicCode(reason)
+            }
+        }
     }
 }
 
@@ -301,7 +307,13 @@ fn probe_stop(stop: Box<Stop<'_>>, _budget: bool) -> KeyFactoryError {
         Stop::Throw(value) => {
             KeyFactoryError::ProbeMismatch(format!("the transform threw {}", value.expr()))
         }
-        Stop::Unsupported(reason) => KeyFactoryError::UnsupportedDynamicCode(reason),
+        Stop::Unsupported(reason) => {
+            if reason.contains("fuel exhausted") || reason.contains("call depth") {
+                KeyFactoryError::BudgetExceeded(reason)
+            } else {
+                KeyFactoryError::UnsupportedDynamicCode(reason)
+            }
+        }
     }
 }
 
@@ -535,5 +547,51 @@ mod tests {
         }
         // If it fails, it's because the worktree's interpreter doesn't support
         // all the operations. That's expected for a maintenance-only capture.
+    }
+
+    #[test]
+    fn hostile_infinite_loop_terminates_with_budget_exceeded() {
+        // An infinite loop in the factory should terminate with BudgetExceeded.
+        let source = r#"function(s) {
+            while (true) {}
+            return function(a) { return a; };
+        }"#;
+        let result = evaluate(source, "test");
+        assert!(matches!(result, Err(KeyFactoryError::BudgetExceeded(_))));
+    }
+
+    #[test]
+    fn hostile_infinite_recursion_terminates_with_budget_exceeded() {
+        // Infinite recursion in the factory should terminate with BudgetExceeded.
+        let source = r#"function f(s) {
+            return f(s);
+        }"#;
+        let result = evaluate(source, "test");
+        assert!(matches!(result, Err(KeyFactoryError::BudgetExceeded(_))));
+    }
+
+    #[test]
+    fn hostile_transform_infinite_loop_terminates_with_budget_exceeded() {
+        // An infinite loop in the transform should terminate with BudgetExceeded.
+        let source = r#"function(s) {
+            return function(a) {
+                while (true) {}
+                return a;
+            };
+        }"#;
+        let result = evaluate(source, "test");
+        assert!(matches!(result, Err(KeyFactoryError::BudgetExceeded(_))));
+    }
+
+    #[test]
+    fn hostile_transform_infinite_recursion_terminates_with_budget_exceeded() {
+        // Infinite recursion in the transform should terminate with BudgetExceeded.
+        let source = r#"function(s) {
+            return function f(a) {
+                return f(a);
+            };
+        }"#;
+        let result = evaluate(source, "test");
+        assert!(matches!(result, Err(KeyFactoryError::BudgetExceeded(_))));
     }
 }

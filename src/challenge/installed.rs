@@ -419,10 +419,10 @@ fn callee_name(frame: &Frame<Held>, callee: &Term) -> String {
 /// `target_name` is the window global name to collect diagnostics for (e.g. the key transform).
 pub fn read(source: &Source, program: &[u8], target_name: &str) -> Result<Installed> {
     let listing = source.disassemble(program)?;
-    read_listing(&listing, target_name, &Options::new())
+    read_listing(&listing, target_name, &Options::new(), program)
 }
 
-fn read_listing(listing: &Listing, target: &str, options: &Options) -> Result<Installed> {
+fn read_listing(listing: &Listing, target: &str, options: &Options, program: &[u8]) -> Result<Installed> {
     let sources = audit::factory_sources(listing);
     let reader = Reader::new(target, options, &sources);
     let initialization = initialization(listing);
@@ -449,8 +449,8 @@ fn read_listing(listing: &Listing, target: &str, options: &Options) -> Result<In
             listing,
             &initialization,
             target,
-            0, // program_bytes not available in this context
-            0, // fnv1a64 not available in this context
+            program.len(),
+            fnv1a64(program),
         );
     Ok(installed)
 }
@@ -1060,7 +1060,7 @@ mod tests {
     #[test]
     fn target_secret_comes_from_probe_zero_not_sixteen_a_argument() {
         let listing = target_listing(&[("target", text(XOR_FACTORY), "AAAAAAAAAAAAAAAA")]);
-        let installed = read_listing(&listing, "target", &Options::new()).unwrap();
+        let installed = read_listing(&listing, "target", &Options::new(), &[]).unwrap();
         let built = installed.built.get("target").unwrap();
         assert_eq!(built.secret, [0x5a; 16]);
         assert_ne!(built.secret, [b'A'; 16]);
@@ -1074,7 +1074,7 @@ mod tests {
             Term::Global("missingFactory".into()),
             "AAAAAAAAAAAAAAAA",
         )]);
-        let installed = read_listing(&listing, "target", &Options::new()).unwrap();
+        let installed = read_listing(&listing, "target", &Options::new(), &[]).unwrap();
         assert!(!installed.built.contains_key("target"));
         assert!(matches!(
             installed.target_rejection,
@@ -1088,7 +1088,7 @@ mod tests {
             ("other", text(OTHER_FACTORY), "AAAAAAAAAAAAAAAA"),
             ("target", text(XOR_FACTORY), "AAAAAAAAAAAAAAAA"),
         ]);
-        let installed = read_listing(&listing, "target", &Options::new()).unwrap();
+        let installed = read_listing(&listing, "target", &Options::new(), &[]).unwrap();
         assert_eq!(installed.built["target"].secret, [0x5a; 16]);
         assert!(!installed.built.contains_key("other"));
     }
@@ -1099,7 +1099,7 @@ mod tests {
             ("target", text(XOR_FACTORY), "AAAAAAAAAAAAAAAA"),
             ("target", text(OTHER_FACTORY), "AAAAAAAAAAAAAAAA"),
         ]);
-        let error = read_listing(&listing, "target", &Options::new()).unwrap_err();
+        let error = read_listing(&listing, "target", &Options::new(), &[]).unwrap_err();
         assert!(error.downcast_ref::<TargetError>().is_some_and(
             |error| matches!(error, TargetError::AmbiguousTarget { .. })
         ));
@@ -1109,7 +1109,7 @@ mod tests {
     fn no_unproven_temp_acceptance() {
         // A target that resolves to a non-call value should be rejected, not accepted.
         let listing = target_listing(&[("target", text("not_a_function"), "AAAAAAAAAAAAAAAA")]);
-        let installed = read_listing(&listing, "target", &Options::new()).unwrap();
+        let installed = read_listing(&listing, "target", &Options::new(), &[]).unwrap();
         assert!(!installed.built.contains_key("target"));
         assert!(matches!(
             installed.target_rejection,

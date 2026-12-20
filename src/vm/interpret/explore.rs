@@ -1,5 +1,6 @@
 //! Explores feasible paths through an instruction handler.
 
+use std::rc::Rc;
 use std::{mem, ptr};
 
 use super::copies::Copies;
@@ -184,18 +185,10 @@ pub(crate) fn explore<'ast>(invocation: &Invocation<'_, 'ast>) -> Option<Ways<'a
             }
             match way {
                 Ok(path) => {
-                    let field_terms: Vec<_> = fields
-                        .iter()
-                        .map(|(name, value)| (name.clone(), value.expr()))
-                        .collect();
                     if !ways.taken.iter().any(|existing| {
                         existing.path.effects == path.effects
                             && existing.path.exit == path.exit
-                            && existing
-                                .fields
-                                .iter()
-                                .map(|(name, value)| (name.clone(), value.expr()))
-                                .eq(field_terms.iter().cloned())
+                            && same_fields(&existing.fields, &fields)
                     }) {
                         ways.taken.push(Way { path, fields });
                         if ways.taken.len() > MAXIMUM_PATHS {
@@ -219,6 +212,51 @@ pub(crate) fn explore<'ast>(invocation: &Invocation<'_, 'ast>) -> Option<Ways<'a
             *last = false;
         }
         break None;
+    }
+}
+
+/// Whether two paths' final instance fields are equivalent for dedup. Unlike [`Value::expr`],
+/// which collapses distinct opaque values (functions, symbols, sets, maps, …) into the same
+/// `Term::Opaque`, this compares conservatively so paths that end with distinct opaque field
+/// values are never merged.
+fn same_fields<'ast>(
+    left: &HashMap<String, Value<'ast>>,
+    right: &HashMap<String, Value<'ast>>,
+) -> bool {
+    left.len() == right.len()
+        && left.iter().all(|(name, value)| {
+            right
+                .get(name)
+                .is_some_and(|other| same_value(value, other))
+        })
+}
+
+/// Conservative value equality for path dedup: primitives compare by contents, symbolic values by
+/// their term, and opaque values (arrays, objects, sets, maps, functions, symbols) by `Rc`
+/// identity so distinct instances are never treated as equal.
+fn same_value<'ast>(left: &Value<'ast>, right: &Value<'ast>) -> bool {
+    match (left, right) {
+        (Value::Undefined, Value::Undefined) | (Value::Null, Value::Null) => true,
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        // Compare bit patterns so distinct numbers (including 0.0 vs -0.0) are never merged.
+        (Value::Number(a), Value::Number(b)) => a.to_bits() == b.to_bits(),
+        (Value::String(a), Value::String(b)) => a == b,
+        (Value::Symbolic(a), Value::Symbolic(b)) => a == b,
+        (Value::Array(a), Value::Array(b)) => Rc::ptr_eq(a, b),
+        (Value::Object(a), Value::Object(b)) => Rc::ptr_eq(a, b),
+        (Value::Set(a), Value::Set(b)) => Rc::ptr_eq(a, b),
+        (Value::Map(a), Value::Map(b)) => Rc::ptr_eq(a, b),
+        (Value::Function(a), Value::Function(b)) => Rc::ptr_eq(a, b),
+        (Value::Symbol(a), Value::Symbol(b)) => Rc::ptr_eq(a, b),
+        // Namespaces are identified by their path, not their allocation.
+        (Value::Namespace(a), Value::Namespace(b)) => a == b,
+        (Value::Machine, Value::Machine)
+        | (Value::Registers, Value::Registers)
+        | (Value::Program, Value::Program)
+        | (Value::Cells, Value::Cells) => true,
+        (Value::RegisterSlots(a), Value::RegisterSlots(b)) => a == b,
+        (Value::Cell(a), Value::Cell(b)) => a == b,
+        _ => false,
     }
 }
 
@@ -477,5 +515,49 @@ mod tests {
         assert!(
             explore(&branching_invocation(&session, handler, &fields, &decrypted)).is_none()
         );
+    }
+
+    /// C1: `Value::expr` collapses distinct functions and symbols into the same `Term::Opaque`,
+    /// so dedup must compare fields conservatively. Two paths with identical effects and exit but
+    /// fields holding distinct `Function`/`Symbol` values must remain distinct.
+    #[test]
+    fn distinct_opaque_field_values_are_not_merged() {
+        // Two distinct bound functions: expr() collapses both to `Opaque("function")`.
+        let function_a = Value::function(Callable::Bind(Value::Undefined));
+        let function_b = Value::function(Callable::Bind(Value::Undefined));
+        // Sanity: expr() collapses both to the same opaque term, the C1 hazard.
+        assert_eq!(function_a.expr(), function_b.expr());
+        assert!(!same_value(&function_a, &function_b));
+        // A function compared with itself (same Rc) is equal.
+        assert!(same_value(&function_a, &function_a.clone()));
+
+        let symbol_a = Value::Symbol(Rc::new(()));
+        let symbol_b = Value::Symbol(Rc::new(()));
+        assert_eq!(symbol_a.expr(), symbol_b.expr());
+        assert!(!same_value(&symbol_a, &symbol_b));
+        assert!(same_value(&symbol_a, &symbol_a.clone()));
+
+        // Distinct opaque fields keep otherwise-identical field maps distinct.
+        let fields_a = HashMap::from_iter([
+            ("f".into(), function_a),
+            ("s".into(), symbol_a),
+            ("n".into(), Value::Number(1.0)),
+        ]);
+        let fields_b = HashMap::from_iter([
+            ("f".into(), function_b),
+            ("s".into(), symbol_b),
+            ("n".into(), Value::Number(1.0)),
+        ]);
+        assert!(!same_fields(&fields_a, &fields_b));
+        // Identical contents (same Rc identities) compare equal.
+        assert!(same_fields(&fields_a, &fields_a.clone()));
+
+        // Primitive differences are still caught, and 0.0 vs -0.0 are never merged.
+        let zero = HashMap::from_iter([("n".into(), Value::Number(0.0))]);
+        let neg_zero = HashMap::from_iter([("n".into(), Value::Number(-0.0))]);
+        assert!(!same_fields(&zero, &neg_zero));
+        // Different field names or counts are not equal.
+        let renamed = HashMap::from_iter([("m".into(), Value::Number(0.0))]);
+        assert!(!same_fields(&zero, &renamed));
     }
 }
