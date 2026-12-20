@@ -840,8 +840,19 @@ pub(super) fn handlers<'a>(
     dispatch: &DispatchLoop<'a>,
 ) -> Result<HashMap<u8, Handler<'a>>> {
     // Try switch-based dispatch first.
-    if let Some(switch) = handler_switch_in(dispatch.function) {
-        return handlers_from_switch(script, functions, dispatch, switch);
+    let switches = handler_switches_in(dispatch.function);
+    if !switches.is_empty() {
+        let mut merged = HashMap::default();
+        for switch in switches {
+            let handlers = handlers_from_switch(script, functions, dispatch, switch)?;
+            for (opcode, handler) in handlers {
+                // Later switches override earlier ones. This allows a decoder
+                // switch's opcodes to be replaced by the handler dispatch switch,
+                // while extended handler switches add new opcodes.
+                merged.insert(opcode, handler);
+            }
+        }
+        return Ok(merged);
     }
     // Fallback: array-dispatch via computed table call `(0, IY[pc])(m)`.
     handlers_from_array(script, functions, dispatch)
@@ -1251,18 +1262,17 @@ fn first_switch_in<'a>(function: &'a Function<'a>) -> Option<&'a SwitchStatement
         .find_map(first_switch)
 }
 
-/// Finds the switch with direct handler calls, skipping an earlier opcode-decoding switch.
-fn handler_switch_in<'a>(function: &'a Function<'a>) -> Option<&'a SwitchStatement<'a>> {
-    let mut found = None;
-    for statement in &function.body.as_deref()?.statements {
-        if let Some(switch) = handler_switch(statement) {
-            found = Some(switch);
-        }
+/// Finds all switches with direct handler calls, skipping opcode-decoding switches.
+/// Multiple handler dispatch switches may exist, each covering a subset of opcodes.
+fn handler_switches_in<'a>(function: &'a Function<'a>) -> Vec<&'a SwitchStatement<'a>> {
+    let mut found = Vec::new();
+    for statement in &function.body.as_deref().map(|b| &b.statements[..]).unwrap_or(&[]) {
+        handler_switches(statement, &mut found);
     }
     found
 }
 
-fn handler_switch<'a>(statement: &'a Statement<'a>) -> Option<&'a SwitchStatement<'a>> {
+fn handler_switches<'a>(statement: &'a Statement<'a>, found: &mut Vec<&'a SwitchStatement<'a>>) {
     match statement {
         Statement::SwitchStatement(switch) => {
             let calls = switch.cases.iter().any(|case| {
@@ -1287,34 +1297,29 @@ fn handler_switch<'a>(statement: &'a Statement<'a>) -> Option<&'a SwitchStatemen
                     .iter()
                     .any(|statement| matches!(statement, Statement::ReturnStatement(_)))
             });
-            (calls && jumps && !returns).then_some(switch)
+            if calls && jumps && !returns {
+                found.push(switch);
+            }
         }
         Statement::BlockStatement(block) => {
-            let mut found = None;
             for statement in &block.body {
-                if let Some(switch) = handler_switch(statement) {
-                    found = Some(switch);
-                }
+                handler_switches(statement, found);
             }
-            found
         }
-        Statement::WhileStatement(looping) => handler_switch(&looping.body),
-        Statement::ForStatement(looping) => handler_switch(&looping.body),
+        Statement::WhileStatement(looping) => handler_switches(&looping.body, found),
+        Statement::ForStatement(looping) => handler_switches(&looping.body, found),
         Statement::IfStatement(branch) => {
-            let consequent = handler_switch(&branch.consequent);
-            let alternate = branch.alternate.as_ref().and_then(handler_switch);
-            alternate.or(consequent)
+            handler_switches(&branch.consequent, found);
+            if let Some(alternate) = &branch.alternate {
+                handler_switches(alternate, found);
+            }
         }
         Statement::TryStatement(attempt) => {
-            let mut found = None;
             for statement in &attempt.block.body {
-                if let Some(switch) = handler_switch(statement) {
-                    found = Some(switch);
-                }
+                handler_switches(statement, found);
             }
-            found
         }
-        _ => None,
+        _ => {}
     }
 }
 
@@ -2656,6 +2661,67 @@ mod tests {
             assert_eq!(
                 names,
                 ["handlerA", "handlerB", "handlerC"],
+                "decoder functions must not be selected"
+            );
+        });
+    }
+
+    #[test]
+    fn handler_switches_merge_opcodes_from_multiple_switches() {
+        // The interstitial VM may split handler dispatch across multiple switches,
+        // each covering a subset of opcodes. All matching switches must be merged.
+        let source = r#"
+            function f(O) {
+                class M {}
+                function run(m, pc, key, cells) { dispatch(m); }
+                function dispatch(m) {
+                    for (setup; condition; update) {
+                        switch (x) {
+                            case 0: decodeA(m); break;
+                            case 1: decodeB(m); break;
+                        }
+                        switch (x) {
+                            case 0: handlerA(m); break;
+                            case 1: handlerB(m); break;
+                        }
+                        switch (x) {
+                            case 129: handlerC(m); break;
+                            case 200: handlerD(m); break;
+                        }
+                    }
+                }
+                function decodeA(m) {}
+                function decodeB(m) {}
+                function handlerA(m) {}
+                function handlerB(m) {}
+                function handlerC(m) {}
+                function handlerD(m) {}
+                O.vlJM8 = function(p) { return run(new M(p), 0, 238, []); };
+            }
+        "#;
+        with_handlers_from(source, |map| {
+            assert_eq!(
+                map.len(),
+                4,
+                "all handler switches must be merged: opcodes 0, 1, 129, 200"
+            );
+            assert!(map.contains_key(&0), "opcode 0 from second switch");
+            assert!(map.contains_key(&1), "opcode 1 from second switch");
+            assert!(map.contains_key(&129), "opcode 129 from third switch");
+            assert!(map.contains_key(&200), "opcode 200 from third switch");
+            let mut names: Vec<&str> = map
+                .values()
+                .map(|handler| {
+                    let HandlerFunction::Function(function) = handler.function else {
+                        panic!("switch handlers must be functions");
+                    };
+                    function.id.as_ref().unwrap().name.as_str()
+                })
+                .collect();
+            names.sort_unstable();
+            assert_eq!(
+                names,
+                ["handlerA", "handlerB", "handlerC", "handlerD"],
                 "decoder functions must not be selected"
             );
         });
