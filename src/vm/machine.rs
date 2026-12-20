@@ -266,7 +266,7 @@ mod tests {
                  this.regs = {}; var regs = this.regs; \
                  this.mask = 0; this.pcField = 0; this.keyField = 1; \
                  this.programField = 2; this.cellsField = 3; \
-                 regs.G = this.pcField; regs.I = this.keyField; \
+                 regs.D = this.pcField; regs.F = this.keyField; \
                } } \
                var IY = [(m) => { m.answer = 23; }]; \
                function run(m, pc, key, cells) { \
