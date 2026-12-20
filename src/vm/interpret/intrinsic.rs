@@ -1088,6 +1088,12 @@ mod tests {
             let t2 = CONVERT_PRIMITIVE.replace("    var temporary;\n", "").replace("var method = temporary =", "var temporary =");
             eprintln!("DIAG: dynamic_converts variant2 (no var temporary) = {}", pattern::matches(
                 &pattern::template(&t2), native.script, convert_fn, &pattern::binary_helpers(&native)).is_some());
+            let t3 = CONVERT_PRIMITIVE.replace("$get", "getMethod").replace("$apply", "invoke").replace("$unwrap", "unwrap").replace("$realm", "realm");
+            eprintln!("DIAG: dynamic_converts variant3 (concrete names) = {}", pattern::matches(
+                &pattern::template(&t3), native.script, convert_fn, &pattern::binary_helpers(&native)).is_some());
+            let t4 = CONVERT_PRIMITIVE.replace("    var temporary;\n", "").replace("var method = temporary =", "var temporary =").replace("$get", "getMethod").replace("$apply", "invoke").replace("$unwrap", "unwrap").replace("$realm", "realm");
+            eprintln!("DIAG: dynamic_converts variant4 (var temporary + concrete names) = {}", pattern::matches(
+                &pattern::template(&t4), native.script, convert_fn, &pattern::binary_helpers(&native)).is_some());
             // Check unproxies
             let unproxy_fn = native.declared("unproxy");
             eprintln!("DIAG: unproxies(unproxy) = {}", unproxies(&native, unproxy_fn));
