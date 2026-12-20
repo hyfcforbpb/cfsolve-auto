@@ -263,7 +263,7 @@ mod tests {
             "t",
             "function f(O) { \
                class M { constructor() { \
-                 this.regs = [0, 0, 0]; var regs = this.regs; \
+                 this.R = [0, 0, 0]; var regs = this.R; \
                  this.mask = 0; this.pcField = 0; this.keyField = 1; \
                  this.programField = 2; this.cellsField = 3; this.P = 2; this.C = 3; \
                  regs.D = this.pcField; regs.F = this.keyField; \
