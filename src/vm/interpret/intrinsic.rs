@@ -207,7 +207,8 @@ fn dynamic_converts(session: &Session<'_>, function: &Function<'_>) -> bool {
                     .replace("$unwrap", "unwrap")
                     .replace("$realm", "realm")
                     .replace("var method = temporary =", "var temporary =")
-                    .replace("    var temporary;\n", ""),
+                    .replace("    var temporary;\n", "")
+                    .replace("var method = temporary =", "var temporary ="),
             ),
             session.script,
             function,
