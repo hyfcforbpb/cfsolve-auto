@@ -318,6 +318,8 @@ impl<'ast, 'session> Run<'ast, 'session> {
             copies,
             frames: Vec::new(),
             call_depth: 0,
+            fuel: None,
+            max_call_depth: None,
             setup: None,
             closed: Vec::new(),
             effects: Vec::new(),
