@@ -194,6 +194,11 @@ class TestFailClosedPreserved:
         assert "if: always()" in text
         assert "Remove runner-local raw artifacts" in text
 
+    def test_cleanup_pkill_does_not_match_own_shell(self) -> None:
+        text = _read(NATIVE_DIFF_YML)
+        assert "pkill -f '[c]dp-differential-profile' || true" in text
+        assert "pkill -f '/tmp/cdp-differential-profile'" not in text
+
     def test_offline_tests_gate(self) -> None:
         text = _read(NATIVE_DIFF_YML)
         assert "needs: [offline-tests]" in text

@@ -224,7 +224,7 @@ jobs:
         if: always()
         shell: bash
         run: |
-          pkill -f '/tmp/cdp-differential-profile' || true
+          pkill -f '[c]dp-differential-profile' || true
           rm -f native-replay-result.json differential-verdict.json
           rm -f "$BUYTEA_DIR/orchestrator.raw.js" "$BUYTEA_DIR/orchestrator.decoded.js"
           rm -rf "$DV_DIR/out"
