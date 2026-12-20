@@ -1,6 +1,7 @@
 # Current-source native BuyTea route matrix — corrected
 
-**Date:** 2026-12-20  
+**Date:** 2026-12-20
+
 **Corrected verdict:** **No native protected-route clearance is established by run 50619696272.** Home `/` is an **OPEN_CONTROL**, not the JS Detection target. JS Detection is `/resources/js-protected`. All three protected routes attempted in that run failed at `key_transform`. The earlier JSD-root clearance claim in this report is retracted.
 
 ## Route classification
@@ -64,7 +65,9 @@ This is a maintenance-oracle correction, not a production solver change. No new 
 - A JSD exchange is accepted only on the protected JSD route.
 - An open control cannot produce the CLI success exit.
 
-The initial regression run failed against the old implementation (`7 failed`), including missing route/freshness controls. After the runner correction and repair of the offline fixture, the focused result is **`7 passed`**; the focused file together with the existing native-canary contracts is **`80 passed`**. The workflow runs this test file before any future explicitly authorized matrix execution and labels Home/public as negative controls.
+The initial regression run failed against the old implementation (`7 failed`), including missing route/freshness controls. After the runner correction and repair of the offline fixture, the focused result is **`7 passed`**; the focused file together with the existing native-canary contracts is **`80 passed`**. The complete offline Python suite is **`953 passed, 2 skipped`**. The workflow runs the negative controls before any future explicitly authorized matrix execution and labels Home/public as negative controls.
+
+The correction is committed as **`37261887ed54c447f87191d1948bc558871420c6`**. Offline GitHub CI [run 50624804969](https://github.com/hyfcforbpb/cfsolve-auto/actions/runs/50624804969) passed Python Tests 3.10–3.13, Clippy, Cargo Tests, and CI Gate; no new online matrix was dispatched.
 
 ## Source and promotion scope
 
