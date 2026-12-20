@@ -41,8 +41,24 @@ impl Machine<'_> {
         entries: &[Position],
         strings: &[&str],
     ) -> Result<Listing> {
+        self.disassemble_from_entry(program, self.entry(), entries, strings)
+    }
+
+    /// Disassembles with `entry` as the initialization root, also following the static entry and
+    /// `entries`. The captured position retains its full dispatch key and is decoded normally.
+    pub fn disassemble_from_entry(
+        &self,
+        program: &[u8],
+        entry: Position,
+        entries: &[Position],
+        strings: &[&str],
+    ) -> Result<Listing> {
         let mut walk = Walk::default();
-        walk.listing.functions.push(self.entry());
+        walk.listing.functions.push(entry);
+        walk.enqueue(entry)?;
+        if entry != self.entry() {
+            walk.enqueue(self.entry())?;
+        }
         // API names are tried as given, whatever their characters.
         walk.candidates
             .extend(strings.iter().map(|&text| text.to_owned()));
