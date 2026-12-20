@@ -292,7 +292,7 @@ mod tests {
             .disassemble_from_entry(&[0, 0], captured, &[], &[])
             .unwrap();
         assert_eq!(listing.functions.first(), Some(&captured));
-        assert_eq!(listing.instructions[&1].key, 17);
+        assert_eq!(listing.instructions[&1].key, 17, "{:?}", listing.instructions[&1]);
         assert!(listing.instructions.contains_key(&0));
     }
 }
