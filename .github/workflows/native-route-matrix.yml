@@ -49,9 +49,10 @@ jobs:
       - name: Run one bounded native attempt per authorized route
         run: |
           set +e
-          # Home and public are negative controls, never clearance targets.
-          # JS Detection is /resources/js-protected, not the open home page.
-          for route in home public turnstile interstitial js-protected; do
+          # Home and public remain OPEN_CONTROL in the runner and are not
+          # contacted by this protected-route matrix. JS Detection is
+          # /resources/js-protected, not the open home page.
+          for route in turnstile interstitial js-protected; do
             timeout --signal=TERM --kill-after=10s 150s \
               uv run python -m tools.profile_lab.native_route_matrix \
               --execute --route "$route" --profile edge-158-windows --timeout 120 \
