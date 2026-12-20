@@ -363,7 +363,6 @@ fn unary_statement_codes(statement: &Statement<'_>, native: &mut Vec<u8>) -> Opt
         _ => Some(()),
     }
 }
-}
 
 pub(crate) fn unary_operator(code: f64) -> Option<UnaryOperator> {
     Some(match code {
