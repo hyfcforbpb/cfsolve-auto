@@ -288,18 +288,17 @@ mod tests {
         let definition = Definition::from_script(parsed.script()).unwrap();
         let machine = Machine::try_new(&definition).unwrap();
         let start = machine.entry();
-        let captured = machine
-            .instruction(&[0, 0], start.pc, start.key)
-            .unwrap()
-            .paths
-            .into_iter()
-            .find_map(|path| path.exit.continues_at())
-            .expect("the static entry should have a successor");
+        let captured = Position::new(99, 17);
         let listing = machine
             .disassemble_from_entry(&[0, 0], captured, &[], &[])
             .unwrap();
         assert_eq!(listing.functions.first(), Some(&captured));
-        assert_eq!(listing.instructions[&captured.pc].key, captured.key);
+        let failure = listing
+            .failures
+            .iter()
+            .find(|failure| failure.pc == captured.pc)
+            .expect("the captured entry should be attempted");
+        assert_eq!(failure.key, captured.key);
         assert!(listing.instructions.contains_key(&start.pc));
     }
 }
