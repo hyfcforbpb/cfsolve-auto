@@ -20,7 +20,7 @@ def _raw_state(fields: list[dict]) -> dict:
 
 
 def _field(name: str, type_: str, source: str = "unknown") -> dict:
-    return {"name": name, "type": type_, "source": source}
+    return {"type": type_, "source": source}
 
 
 class TestProjection:
@@ -31,7 +31,6 @@ class TestProjection:
         assert snapshot["schema"] == "payload-snapshot-v1"
         assert snapshot["field_count"] == 24
         assert len(snapshot["fields"]) == 24
-        assert snapshot["fields"][0]["name"] == "f0"
         assert snapshot["fields"][0]["type"] == "string"
         assert snapshot["fields"][1]["type"] == "number"
 
@@ -51,16 +50,23 @@ class TestProjection:
         fields = [_field(f"f{i}", "number") for i in range(5)]
         raw = _raw_state(fields)
         snapshot = pp.project(raw)
-        names = [f["name"] for f in snapshot["fields"]]
-        assert names == ["f0", "f1", "f2", "f3", "f4"]
+        types = [f["type"] for f in snapshot["fields"]]
+        assert types == ["number"] * 5
 
     def test_projects_all_value_types(self) -> None:
-        types = ["string", "number", "boolean", "object", "array", "null", "undefined", "function"]
+        types = ["string", "number", "boolean", "object", "array", "null", "undefined", "function", "unknown"]
         fields = [_field(f"f{i}", t) for i, t in enumerate(types)]
         raw = _raw_state(fields)
         snapshot = pp.project(raw)
         for i, t in enumerate(types):
             assert snapshot["fields"][i]["type"] == t
+
+    def test_projects_unknown_type_explicitly(self) -> None:
+        """The 'unknown' type is explicitly allowed for complex expressions."""
+        fields = [_field("f0", "unknown")]
+        raw = _raw_state(fields)
+        snapshot = pp.project(raw)
+        assert snapshot["fields"][0]["type"] == "unknown"
 
     def test_projects_all_source_tags(self) -> None:
         sources = ["challenge_type", "timestamp", "constant", "vm_call", "opaque", "unknown"]
@@ -96,25 +102,29 @@ class TestValidation:
         with pytest.raises(pp.ProjectionError, match="fields"):
             pp.project({"state": {"sendAnchor": {"payload": {"fields": "not-a-list"}}}})
 
-    def test_field_missing_name_raises(self) -> None:
-        with pytest.raises(pp.ProjectionError, match="name"):
-            pp.project(_raw_state([{"type": "string"}]))
-
     def test_field_missing_type_raises(self) -> None:
         with pytest.raises(pp.ProjectionError, match="type"):
-            pp.project(_raw_state([{"name": "f0"}]))
+            pp.project(_raw_state([{}]))
 
     def test_field_invalid_type_raises(self) -> None:
         with pytest.raises(pp.ProjectionError, match="type"):
-            pp.project(_raw_state([{"name": "f0", "type": "invalid"}]))
+            pp.project(_raw_state([{"type": "invalid"}]))
+
+    def test_field_arbitrary_type_tags_rejected(self) -> None:
+        """Invented type tags must be rejected, not silently accepted."""
+        for bad_type in ("integer", "float", "str", "bool", "dict", "list", "none", "nil", "any"):
+            with pytest.raises(pp.ProjectionError, match="type"):
+                pp.project(_raw_state([{"type": bad_type}]))
 
     def test_field_invalid_source_raises(self) -> None:
         with pytest.raises(pp.ProjectionError, match="source"):
-            pp.project(_raw_state([{"name": "f0", "type": "string", "source": "invalid"}]))
+            pp.project(_raw_state([{"type": "string", "source": "invalid"}]))
 
-    def test_field_non_string_name_raises(self) -> None:
-        with pytest.raises(pp.ProjectionError, match="name"):
-            pp.project(_raw_state([{"name": 123, "type": "string"}]))
+    def test_field_arbitrary_source_tags_rejected(self) -> None:
+        """Invented source tags must be rejected, not silently accepted."""
+        for bad_source in ("cookie", "token", "secret", "session", "auth", "custom"):
+            with pytest.raises(pp.ProjectionError, match="source"):
+                pp.project(_raw_state([{"type": "string", "source": bad_source}]))
 
 
 class TestNoSecrets:
@@ -136,4 +146,4 @@ class TestNoSecrets:
         snapshot = pp.project(raw)
         assert set(snapshot.keys()) == {"schema", "field_count", "fields"}
         for f in snapshot["fields"]:
-            assert set(f.keys()) == {"index", "name", "type", "source"}
+            assert set(f.keys()) == {"index", "type", "source"}

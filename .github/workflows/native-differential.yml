@@ -130,6 +130,12 @@ jobs:
           cargo test --example native_replay --locked && \
             cargo build --release --example native_replay --locked
 
+      - name: Build and unit-test concrete executor example
+        shell: bash
+        run: |
+          cargo test --example concrete_executor --locked && \
+            cargo build --release --example concrete_executor --locked
+
       - name: Launch headed Chromium with CDP under xvfb
         shell: bash
         run: |
@@ -262,6 +268,69 @@ jobs:
           echo "native_replay exit=$replay_status"
           test -f native-replay-result.json
 
+      - name: Run concrete executor with hard timeout
+        shell: bash
+        run: |
+          set +e
+          # OS-level hard kill at 120 seconds. The executor's internal time
+          # budget is cooperative; this timeout is the hard backstop.
+          timeout 120s cargo run --release --example concrete_executor --locked -- \
+            "$BUYTEA_DIR/orchestrator.decoded.js" \
+            "$DV_DIR/out/opcode43-snapshot.json" \
+            --time 60 \
+            64 \
+            > concrete-executor-result.json
+          executor_status=$?
+          set -e
+          echo "concrete_executor exit=$executor_status"
+          # timeout(1) exits 124 on hard kill; anything else is the executor's own status.
+          if [ "$executor_status" -eq 124 ]; then
+            echo "concrete_executor was hard-killed by timeout" >&2
+            exit 1
+          fi
+          test -f concrete-executor-result.json
+          # Assert the executor actually ran and produced bounded JSON output.
+          uv run python - <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          result_path = Path("concrete-executor-result.json")
+          if not result_path.exists():
+              print("concrete_executor did not produce output", file=sys.stderr)
+              sys.exit(1)
+
+          result = json.loads(result_path.read_text(encoding="utf-8"))
+
+          # Assert bounded JSON structure
+          assert "source_sha256" in result, "missing source_sha256"
+          assert "program_bytes" in result, "missing program_bytes"
+          assert "executed_instructions" in result, "missing executed_instructions"
+          assert "steps" in result, "missing steps"
+          assert isinstance(result["steps"], list), "steps must be a list"
+
+          # Assert numeric fields are numeric
+          assert isinstance(result["program_bytes"], int), "program_bytes must be int"
+          assert isinstance(result["executed_instructions"], int), "executed_instructions must be int"
+
+          # Assert steps have bounded reason kinds (no raw strings)
+          for step in result["steps"]:
+              if step.get("unfollowed_reason_kind") is not None:
+                  assert step["unfollowed_reason_kind"] in ("member_get", "member_set", "call", "decoder", "other"), \
+                      f"invalid reason_kind: {step['unfollowed_reason_kind']}"
+
+          # Assert first_unsupported uses bounded category if present
+          if result.get("first_unsupported") is not None:
+              assert result["first_unsupported"]["reason_kind"] in ("member_get", "member_set", "call", "decoder", "other"), \
+                  f"invalid first_unsupported reason_kind: {result['first_unsupported']['reason_kind']}"
+
+          print(f"concrete_executor executed {result['executed_instructions']} instructions")
+          if result.get("first_unsupported"):
+              print(f"first unsupported: opcode={result['first_unsupported']['opcode']} kind={result['first_unsupported']['reason_kind']}")
+          if result.get("budget_exceeded"):
+              print(f"budget exceeded: {result['budget_exceeded']['reason']} at step {result['budget_exceeded']['last_step']}")
+          PY
+
       - name: Compute the differential verdict
         shell: bash
         run: |
@@ -292,7 +361,7 @@ jobs:
         shell: bash
         run: |
           pkill -f '[c]dp-differential-profile' || true
-          rm -f native-replay-result.json differential-verdict.json
+          rm -f native-replay-result.json differential-verdict.json concrete-executor-result.json
           rm -f "$BUYTEA_DIR/orchestrator.raw.js" "$BUYTEA_DIR/orchestrator.decoded.js"
           rm -rf "$DV_DIR/out"
           rm -rf /tmp/cdp-differential-profile

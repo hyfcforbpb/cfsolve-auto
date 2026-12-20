@@ -11,19 +11,19 @@ Snapshot shape::
       "schema": "payload-snapshot-v1",
       "field_count": <int>,
       "fields": [
-        {"index": <int>, "name": <str>, "type": <str>, "source": <str>},
+        {"index": <int>, "type": <str>, "source": <str>},
         ...
       ]
     }
 
-- ``name``: the property key as a string (e.g. ``"f0"``, ``"f1"``).
 - ``type``: one of ``"string"``, ``"number"``, ``"boolean"``, ``"object"``,
-  ``"array"``, ``"null"``, ``"undefined"``, ``"function"``.
+  ``"array"``, ``"null"``, ``"undefined"``, ``"function"``, ``"unknown"``.
 - ``source``: a coarse provenance tag — ``"challenge_type"``, ``"timestamp"``,
   ``"constant"``, ``"vm_call"``, ``"opaque"``, ``"unknown"``.
 
 The projector validates the raw capture structure and raises
 ``ProjectionError`` on any malformed input. No raw values are emitted.
+Field names are not emitted; comparison is by index, type, and source only.
 """
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ from typing import Any
 
 VALID_TYPES = frozenset({
     "string", "number", "boolean", "object", "array",
-    "null", "undefined", "function",
+    "null", "undefined", "function", "unknown",
 })
 
 VALID_SOURCES = frozenset({
@@ -58,10 +58,6 @@ def _validate_field(field: Any, index: int) -> dict[str, Any]:
     if not isinstance(field, dict):
         raise ProjectionError(f"{path} must be an object")
 
-    name = _require(field, "name", path)
-    if not isinstance(name, str):
-        raise ProjectionError(f"{path}.name must be a string")
-
     type_ = _require(field, "type", path)
     if not isinstance(type_, str) or type_ not in VALID_TYPES:
         raise ProjectionError(f"{path}.type must be one of {sorted(VALID_TYPES)}")
@@ -70,7 +66,7 @@ def _validate_field(field: Any, index: int) -> dict[str, Any]:
     if not isinstance(source, str) or source not in VALID_SOURCES:
         raise ProjectionError(f"{path}.source must be one of {sorted(VALID_SOURCES)}")
 
-    return {"index": index, "name": name, "type": type_, "source": source}
+    return {"index": index, "type": type_, "source": source}
 
 
 def project(raw: dict[str, Any]) -> dict[str, Any]:
@@ -118,7 +114,7 @@ def main() -> int:
     print(json.dumps({
         "output": str(args.output),
         "field_count": snapshot["field_count"],
-        "field_names": [f["name"] for f in snapshot["fields"]],
+        "field_types": [f["type"] for f in snapshot["fields"]],
     }))
     return 0
 
