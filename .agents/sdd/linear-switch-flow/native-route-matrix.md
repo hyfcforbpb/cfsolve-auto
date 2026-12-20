@@ -1,8 +1,49 @@
 # Current-source native BuyTea route matrix — corrected
 
-**Date:** 2026-12-20
+**Date:** 2026-12-21
 
-**Corrected verdict:** **No native protected-route clearance is established by run 50619696272.** Home `/` is an **OPEN_CONTROL**, not the JS Detection target. JS Detection is `/resources/js-protected`. All three protected routes attempted in that run failed at `key_transform`. The earlier JSD-root clearance claim in this report is retracted.
+## Latest protected-only matrix: b77e66f source
+
+**Latest verdict:** **No protected route cleared in run 50652496640.** All three protected routes failed before current challenge or clearance evidence was observed. There is no easiest cleared protected route. Home and public were not contacted and remain ineligible for clearance.
+
+- Required full CI: [50651706671](https://github.com/hyfcforbpb/cfsolve-auto/actions/runs/50651706671), exact source **`b77e66ff02e76108df50f1c1f69468bf496df073`**, passed Python 3.10–3.13, Clippy, Cargo Tests, and CI Gate before dispatch.
+- Online run: [50652496640](https://github.com/hyfcforbpb/cfsolve-auto/actions/runs/50652496640), native job `156297079059`, started `2026-12-20T16:47:59Z`, completed `2026-12-20T16:54:11Z`.
+- Exact online source: **`848da7377cf76e2472d20a9e4e92786acaddb171`**. Its only delta from `b77e66f` is `.github/workflows/native-route-matrix.yml`, removing Home/public from the execution loop. Production source is unchanged.
+- Native `edge-158-windows` release wheel; no browser driver, hybrid replay, or external solver. Offline canary contracts and all seven route-classification controls passed before the attempts.
+- Only `turnstile`, `interstitial`, and `js-protected` ran, serially, once each, with a 120-second solve/GET bound and no retries. Home/public remained `OPEN_CONTROL` and were not run.
+
+| Protected route | Actual result / stage | Fixed evidence fields | Elapsed |
+|---|---|---|---:|
+| `/resources/turnstile` | **FAILED / key_transform**, `UnsupportedError` | `attempts=1`, `fresh_challenge_observed=false`, `fresh_clearance_observed=false`, `cf_clearance=false`, `token_only=false`, `protected_clearance=false`, `clearance_claim_valid=false` | 1,246 ms |
+| `/resources/interstitial` | **FAILED / constructor_pc**, `UnsupportedError` | Same false clearance/evidence fields; no token or `get_cleared` | 1,098 ms |
+| `/resources/js-protected` | **FAILED / key_transform**, `UnsupportedError` | Same false clearance/evidence fields; no token or `get_cleared` | 1,044 ms |
+
+**Protected total: 0 cleared / 3 failed.** No route reached `get_cleared`. The green workflow status denotes completed diagnostics/artifact upload, not clearance. Shorter failing elapsed times do not make a route easier to clear.
+
+### Fixed-field diagnosis and minimal code boundaries
+
+This analysis uses only the three downloaded JSON artifacts and the matching local source. No additional online request was made. The artifacts contain **no `install_shapes` object**, no `target_rejection`, no raw native error, no PC/key values, and no initializer expression. Therefore narrower causes cannot be claimed from this run.
+
+| Route | What the fixed fields prove | What they do not establish | Next minimal code boundary |
+|---|---|---|---|
+| Turnstile and JS-protected | `error_stage` maps a message containing `key transform` to `key_transform`; category is `UnsupportedError`. | Cannot distinguish `TargetRejection::UnknownCallee` / `NotFactory`, missing `factory_sources`, callee-resolution failure, or an earlier `Source::machine` / disassembly failure. `factory_sources` exists in this source; absence of the function is not the failure. No `install_shapes` integers were emitted, so fault/opcode/PC/key counts are **unavailable, not zero**. | `src/challenge/installed.rs:420-423`: `read` calls `source.disassemble(program)`, which reaches `Source::machine` at `src/script.rs:48-58`. Only after that succeeds does `read_listing` call `audit::factory_sources` at `src/challenge/installed.rs:425-427`. Callee resolution is `Reader::prove` at `src/challenge/installed.rs:310-355`; unresolved source becomes `TargetRejection::UnknownCallee` at lines 338-344. The fixed fields do not locate which of these sequential boundaries failed. |
+| Interstitial | `constructor_pc` maps specifically from the text `sets no program counter register`; category is `UnsupportedError`. | No actual PC/key numeric pair or initializer source was recorded. It does not show which helper, field copy, argument, or assignment shape was unrecognized. | `src/vm/session.rs:552-555`: `recover_state` reads `constructed.pc` and fails before reading `constructed.key` at lines 556-559. `constructed.pc` is assigned only by the recognized three-argument PC/key initializer at lines 391-406 or the register-index assignment at lines 494-506. The helper shape is checked by `pc_key_initializer` at lines 201-250. This is a `Source::machine` → `Machine::try_new` → `Session::try_new` constructor-recognition boundary (`src/script.rs:48-58`, `src/vm/machine.rs:72-84`, `src/vm/session.rs:100-143`), not evidence of a factory/callee failure. |
+
+The smallest additional diagnostic boundary, if a future authorized run is separately requested, is fixed non-sensitive classification at these existing branches: distinguish `Source::machine`/disassembly from `Reader::prove` rejection, and record constructor PC recognizer branch plus safe integer shape counts. This run does not justify changing production code or selecting a factory fix.
+
+Downloaded artifact: `native-route-matrix`, artifact ID `17377350381`. Local copies are in `native-route-matrix-b77e66f-artifact/`.
+
+| Evidence file | SHA-256 |
+|---|---|
+| `matrix-turnstile.json` | `f79282bf433710180f3610dae7571a0d934616e7810f10a27978a3a33c2f354f` |
+| `matrix-interstitial.json` | `d35cba203452f0b9b716ff8d77ed77df365443fb70fbedb624a98915672810ca` |
+| `matrix-js-protected.json` | `cb3e4fdc11d1d5c9efd970e2b10270f25c05c5963cc5c419ec785f9f4d961244` |
+
+No Cookie values, tokens, raw response bodies, or native exception messages were printed or uploaded. Stable was not promoted.
+
+## Historical corrected matrix: 2026-12-20
+
+**Historical verdict:** **No native protected-route clearance is established by run 50619696272.** Home `/` is an **OPEN_CONTROL**, not the JS Detection target. JS Detection is `/resources/js-protected`. All three protected routes attempted in that run failed at `key_transform`. The earlier JSD-root clearance claim in this report is retracted.
 
 ## Route classification
 
