@@ -205,7 +205,8 @@ fn dynamic_converts(session: &Session<'_>, function: &Function<'_>) -> bool {
                     .replace("$get", "getMethod")
                     .replace("$apply", "invoke")
                     .replace("$unwrap", "unwrap")
-                    .replace("$realm", "realm"),
+                    .replace("$realm", "realm")
+                    .replace("var method = temporary =", "var temporary ="),
             ),
             session.script,
             function,
@@ -1104,11 +1105,29 @@ mod tests {
             if let Some(ref codes) = codes {
                 let template = operator_template(NEGATE, codes);
                 eprintln!("DIAG: negates_template(rewritten) = {}", negates_template(&native, negate, &template));
+                // Check if the pattern match itself succeeds (without sub-checks)
+                let pat_match = pattern::matches(&pattern::template(&template), native.script, negate, &pattern::binary_helpers(&native));
+                eprintln!("DIAG: pattern::matches(rewritten negate) = {}", pat_match.is_some());
+                if let Some(ref captures) = pat_match {
+                    let has_unproxy = captures.name("$unproxy").is_some();
+                    let has_convert = captures.name("$convert").is_some();
+                    let has_number = captures.name("$number").is_some();
+                    eprintln!("DIAG: captures $unproxy={}, $convert={}, $number={}", has_unproxy, has_convert, has_number);
+                }
                 let template2 = template.replace(
                     "value = \"bigint\" === typeof value ? value : $number(value);",
                     "value = $numeric(value);",
                 );
                 eprintln!("DIAG: negates_template(numeric) = {}", negates_template(&native, negate, &template2));
+                let pat_match2 = pattern::matches(&pattern::template(&template2), native.script, negate, &pattern::binary_helpers(&native));
+                eprintln!("DIAG: pattern::matches(numeric negate) = {}", pat_match2.is_some());
+                if let Some(ref captures) = pat_match2 {
+                    let has_unproxy = captures.name("$unproxy").is_some();
+                    let has_convert = captures.name("$convert").is_some();
+                    let has_number = captures.name("$number").is_some();
+                    let has_numeric = captures.name("$numeric").is_some();
+                    eprintln!("DIAG: captures $unproxy={}, $convert={}, $number={}, $numeric={}", has_unproxy, has_convert, has_number, has_numeric);
+                }
             }
         }
         assert!(
