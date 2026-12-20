@@ -133,6 +133,9 @@ struct ExecutionSummary {
 #[derive(Debug, Serialize)]
 struct FailureSummary {
     stage: &'static str,
+    source_sha256: Option<String>,
+    program_bytes: Option<usize>,
+    machine_error_kind: Option<&'static str>,
     pc: Option<u32>,
     key: Option<u8>,
     cause: Option<&'static str>,
@@ -163,7 +166,9 @@ fn execute() -> std::result::Result<ExecutionSummary, (Stage, FailureSummary)> {
     let program = validate_artifacts(&script, &snapshot).map_err(simple_failure)?;
     let script_text = String::from_utf8(script).map_err(|_| simple_failure(Stage::SourceParse))?;
     let source = Source::try_new(&script_text).map_err(|_| simple_failure(Stage::SourceParse))?;
-    let machine = source.machine().map_err(|_| simple_failure(Stage::Machine))?;
+    let machine = source
+        .machine()
+        .map_err(|error| machine_failure(&snapshot, error))?;
     let entry = machine.entry();
     if entry.key != snapshot.gbb_entry.qab {
         return Err(simple_failure(Stage::EntryKey));
@@ -456,6 +461,35 @@ fn simple_failure(stage: Stage) -> (Stage, FailureSummary) {
         stage,
         FailureSummary {
             stage: stage.label(),
+            source_sha256: None,
+            program_bytes: None,
+            machine_error_kind: None,
+            pc: None,
+            key: None,
+            cause: None,
+            opcode: None,
+        },
+    )
+}
+
+fn machine_failure(snapshot: &Snapshot, error: anyhow::Error) -> (Stage, FailureSummary) {
+    let text = format!("{error:#}");
+    let kind = if text.contains("finding the VM") {
+        "finding_vm"
+    } else if text.contains("session") || text.contains("constructor") {
+        "session"
+    } else if text.contains("dispatch") {
+        "dispatch"
+    } else {
+        "other"
+    };
+    (
+        Stage::Machine,
+        FailureSummary {
+            stage: Stage::Machine.label(),
+            source_sha256: Some(snapshot.artifact.sha256.clone()),
+            program_bytes: Some(snapshot.artifact.program_decoded_bytes),
+            machine_error_kind: Some(kind),
             pc: None,
             key: None,
             cause: None,
@@ -481,6 +515,9 @@ fn failure_summary(pc: u32, key: u8, cause: Cause) -> FailureSummary {
     };
     FailureSummary {
         stage: Stage::Instruction.label(),
+        source_sha256: None,
+        program_bytes: None,
+        machine_error_kind: None,
         pc: Some(pc),
         key: Some(key),
         cause: Some(cause),

@@ -254,6 +254,12 @@ class TestFailClosedPreserved:
         assert 'uv run python - "$DV_DIR/out/chrome-state.json" "$DV_DIR/out/opcode43-snapshot.json"' in text
         assert 'Path("$DV_DIR/' not in text
 
+    def test_executor_failure_summary_is_bounded(self) -> None:
+        text = _read(NATIVE_DIFF_YML)
+        assert 'if "stage" in result:' in text
+        assert 'machine_error_kind' in text
+        assert '"finding_vm", "session", "dispatch", "other"' in text
+
 
 class TestHybridProjection:
     def test_corrected_hybrid_capture_feeds_strict_native_projection(self) -> None:

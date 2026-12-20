@@ -314,19 +314,26 @@ jobs:
 
           result = json.loads(result_path.read_text(encoding="utf-8"))
 
-          # Assert bounded JSON structure
-          assert "source_sha256" in result, "missing source_sha256"
-          assert "program_bytes" in result, "missing program_bytes"
-          assert "executed_instructions" in result, "missing executed_instructions"
-          assert "steps" in result, "missing steps"
-          assert isinstance(result["steps"], list), "steps must be a list"
-
-          # Assert numeric fields are numeric
-          assert isinstance(result["program_bytes"], int), "program_bytes must be int"
-          assert isinstance(result["executed_instructions"], int), "executed_instructions must be int"
+          # A bounded failure summary is valid evidence; do not turn it into a
+          # second schema error before the differential verdict is computed.
+          if "stage" in result:
+              assert result["stage"] in ("usage", "read_script", "read_snapshot", "source_hash", "program_decode", "program_length", "program_fingerprint", "source_parse", "machine", "entry_key", "instruction"), "unknown executor failure stage"
+              if result["stage"] == "machine":
+                  assert result.get("machine_error_kind") in ("finding_vm", "session", "dispatch", "other"), "invalid machine error kind"
+                  assert isinstance(result.get("source_sha256"), str), "machine failure needs source identity"
+                  assert isinstance(result.get("program_bytes"), int), "machine failure needs program length"
+              print(f"concrete_executor failed at {result['stage']} ({result.get('machine_error_kind', 'instruction')})")
+          else:
+              assert "source_sha256" in result, "missing source_sha256"
+              assert "program_bytes" in result, "missing program_bytes"
+              assert "executed_instructions" in result, "missing executed_instructions"
+              assert "steps" in result, "missing steps"
+              assert isinstance(result["steps"], list), "steps must be a list"
+              assert isinstance(result["program_bytes"], int), "program_bytes must be int"
+              assert isinstance(result["executed_instructions"], int), "executed_instructions must be int"
 
           # Assert steps have bounded reason kinds (no raw strings)
-          for step in result["steps"]:
+          for step in result.get("steps", []):
               if step.get("unfollowed_reason_kind") is not None:
                   assert step["unfollowed_reason_kind"] in ("member_get", "member_set", "call", "decoder", "other"), \
                       f"invalid reason_kind: {step['unfollowed_reason_kind']}"
@@ -336,7 +343,8 @@ jobs:
               assert result["first_unsupported"]["reason_kind"] in ("member_get", "member_set", "call", "decoder", "other"), \
                   f"invalid first_unsupported reason_kind: {result['first_unsupported']['reason_kind']}"
 
-          print(f"concrete_executor executed {result['executed_instructions']} instructions")
+          if "executed_instructions" in result:
+              print(f"concrete_executor executed {result['executed_instructions']} instructions")
           if result.get("first_unsupported"):
               print(f"first unsupported: opcode={result['first_unsupported']['opcode']} kind={result['first_unsupported']['reason_kind']}")
           if result.get("budget_exceeded"):

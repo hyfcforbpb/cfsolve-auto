@@ -242,6 +242,7 @@ struct FallbackSummary {
 #[derive(Clone, Debug, Serialize)]
 struct FailureSummary {
     stage: &'static str,
+    machine_error_kind: Option<&'static str>,
     pc: Option<u32>,
     key: Option<u8>,
     cause: Option<&'static str>,
@@ -285,7 +286,7 @@ fn replay() -> std::result::Result<ReplaySummary, (Stage, FailureSummary)> {
         .transpose()?;
     let script_text = String::from_utf8(script).map_err(|_| simple_failure(Stage::SourceParse))?;
     let source = Source::try_new(&script_text).map_err(|_| simple_failure(Stage::SourceParse))?;
-    let machine = source.machine().map_err(|_| simple_failure(Stage::Machine))?;
+    let machine = source.machine().map_err(machine_failure)?;
     let entry = machine.entry();
     if entry.key != snapshot.gbb_entry.qab {
         return Err(simple_failure(Stage::EntryKey));
@@ -768,6 +769,31 @@ fn simple_failure(stage: Stage) -> (Stage, FailureSummary) {
         stage,
         FailureSummary {
             stage: stage.label(),
+            machine_error_kind: None,
+            pc: None,
+            key: None,
+            cause: None,
+            opcode: None,
+        },
+    )
+}
+
+fn machine_failure(error: anyhow::Error) -> (Stage, FailureSummary) {
+    let text = format!("{error:#}");
+    let kind = if text.contains("finding the VM") {
+        "finding_vm"
+    } else if text.contains("session") || text.contains("constructor") {
+        "session"
+    } else if text.contains("dispatch") {
+        "dispatch"
+    } else {
+        "other"
+    };
+    (
+        Stage::Machine,
+        FailureSummary {
+            stage: Stage::Machine.label(),
+            machine_error_kind: Some(kind),
             pc: None,
             key: None,
             cause: None,
@@ -793,6 +819,7 @@ fn failure_summary(pc: u32, key: u8, cause: Cause) -> FailureSummary {
     };
     FailureSummary {
         stage: Stage::Instruction.label(),
+        machine_error_kind: None,
         pc: Some(pc),
         key: Some(key),
         cause: Some(cause),
@@ -1242,5 +1269,14 @@ mod tests {
                     reason: "synthetic queue exhausted".into(),
                 })
         }
+    }
+
+    #[test]
+    fn machine_failure_is_categorized_without_raw_error() {
+        let (stage, failure) = machine_failure(anyhow::anyhow!("finding the VM: PRIVATE_MEMBER"));
+        assert_eq!(stage, Stage::Machine);
+        assert_eq!(failure.machine_error_kind, Some("finding_vm"));
+        let json = serde_json::to_string(&failure).unwrap();
+        assert!(!json.contains("PRIVATE_MEMBER"));
     }
 }
