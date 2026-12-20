@@ -350,10 +350,8 @@ fn unary_statement_codes(statement: &Statement<'_>, native: &mut Vec<u8>) -> Opt
                     native.push(convert::byte(code)?);
                 }
             }
-            // Only recurse into consequent if it's a block statement to avoid infinite recursion
-            if matches!(conditional.consequent, Statement::BlockStatement(_)) {
-                unary_statement_codes(&conditional.consequent, native)?;
-            }
+            // Recurse into consequent and alternate to find nested operator comparisons
+            unary_statement_codes(&conditional.consequent, native)?;
             if let Some(alternate) = &conditional.alternate {
                 unary_statement_codes(alternate, native)?;
             }
