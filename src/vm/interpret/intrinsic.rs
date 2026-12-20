@@ -4,19 +4,83 @@
 
 use std::ptr;
 
-use oxc::ast::ast::{Function, NumericLiteral, ObjectProperty};
+use oxc::ast::ast::{
+    BinaryOperator, Expression, Function, NumericLiteral, ObjectProperty, Statement,
+};
 use oxc::ast_visit::{Visit, walk};
 use oxc::semantic::ScopeFlags;
+use oxc::span::{GetSpan, Span};
+use oxc::syntax::operator::UnaryOperator;
 
 use super::access::Key;
 use super::copies::Copies;
 use super::mix32::Mix32;
+use super::pattern;
 use super::register_helpers::{self, Helper};
 use super::run::Run;
+use super::semantics;
 use crate::js;
 use crate::vm::session::Session;
 use crate::vm::value::{Callable, Value};
-use crate::vm::{HashMap, extract};
+use crate::vm::{HashMap, convert, extract};
+
+const UNPROXY_PRIMITIVE: &str = "
+function unproxy(value) {
+    if (typeof value !== \"object\" || null === value) return value;
+    var proxy;
+    proxy = $handler;
+    if (proxy !== undefined && proxy[13](value) === true) {
+        return proxy[16](value);
+    } else {
+        return value;
+    }
+}";
+
+const CONVERT_PRIMITIVE: &str = "
+function convert(value, hint) {
+    var temporary;
+    if (value === null || value === undefined || typeof value !== \"object\" && typeof value !== \"function\" && \"undefined\" !== typeof value) return value;
+    var method = temporary = $get(value, $realm.Symbol.toPrimitive);
+    if (temporary !== undefined && temporary !== null) {
+        if (!(typeof temporary === \"function\")) throw new TypeError();
+        value = $apply($unwrap(temporary), value, [hint]);
+        if (value === null || value === undefined || typeof value !== \"object\" && typeof value !== \"function\" && \"undefined\" !== typeof value) return value;
+        throw new TypeError();
+    }
+    temporary = hint === \"string\" ? \"toString\" : \"valueOf\";
+    hint = \"string\" === hint ? \"valueOf\" : \"toString\";
+    for (let index = 0; index < 2; index++) {
+        var converted;
+        converted = $get(value, 0 === index ? temporary : hint);
+        if (typeof converted === \"function\" && (converted = $apply($unwrap(converted), value, []), converted === null || converted === undefined || typeof converted !== \"object\" && typeof converted !== \"function\" && \"undefined\" !== typeof converted)) return converted;
+    }
+    throw new TypeError();
+}";
+
+const NUMERIC_PRIMITIVE: &str = "
+function numeric(value) {
+    if (\"bigint\" === typeof value) {
+        return value;
+    } else {
+        return $number(value);
+    }
+}";
+
+const NEGATE: &str = "
+function negate(operator, value) {
+    value = $unproxy(value);
+    if (operator === 176) return typeof value;
+    if (operator === 8) return !value;
+    value = $convert(value, \"number\");
+    if (operator === 238) {
+        if (\"bigint\" === typeof value) throw new TypeError();
+        return $number(value);
+    }
+    value = \"bigint\" === typeof value ? value : $number(value);
+    if (operator === 32) return -value;
+    if (operator === 183) return ~value;
+    throw new TypeError();
+}";
 
 /// A native function equivalent to a script function.
 #[derive(Clone, Copy)]
@@ -24,6 +88,10 @@ pub(crate) enum Intrinsic {
     /// Bookkeeping on the interpreter's unmasked register file.
     Register(Helper),
     Mix32(Mix32),
+    /// The realm's unary-operator helper on symbolic and primitive inputs.
+    Negate,
+    /// Native operator codes and their canonical unary operators, recovered during recognition.
+    NegateDynamic([(u8, UnaryOperator); 5]),
     /// `compress(cv, block, counter, length, flags)`: overwrites the 8 words of `cv` with the
     /// BLAKE3 compression of the 16-word `block`.
     Blake3Compress,
@@ -50,6 +118,10 @@ pub(crate) fn intrinsics(session: &Session<'_>) -> Intrinsics {
             Intrinsic::Register(helper)
         } else if let Some(mixer) = Mix32::recognize(script, function) {
             Intrinsic::Mix32(mixer)
+        } else if negates(session, function) {
+            Intrinsic::Negate
+        } else if let Some(negate) = dynamic_negates(session, function) {
+            Intrinsic::NegateDynamic(negate)
         } else if extract::parameter_count(&function.params) == 5
             // `~IV[0]` is written as the negation of `IV[0] + 1`.
             && (mentions(function, f64::from(IV[0]))
@@ -63,6 +135,400 @@ pub(crate) fn intrinsics(session: &Session<'_>) -> Intrinsics {
         intrinsics.insert(address(function), intrinsic);
     }
     intrinsics
+}
+
+fn bound_function<'ast>(
+    session: &Session<'ast>,
+    binding: crate::js::ast::Binding<'ast>,
+) -> Option<&'ast Function<'ast>> {
+    if let Some(value) = session.bindings.get(&binding) {
+        pattern::script_function(value)
+    } else {
+        session.function(binding)
+    }
+}
+
+fn standard_function(
+    session: &Session<'_>,
+    binding: crate::js::ast::Binding<'_>,
+    expected: &str,
+) -> bool {
+    matches!(session.bindings.get(&binding), Some(Value::Function(callable))
+        if matches!(&**callable, Callable::Standard(path) if path == expected))
+}
+
+fn unproxies(session: &Session<'_>, function: &Function<'_>) -> bool {
+    pattern::matches(
+        &pattern::template(UNPROXY_PRIMITIVE),
+        session.script,
+        function,
+        &pattern::binary_helpers(session),
+    )
+    .is_some()
+}
+
+fn converts(session: &Session<'_>, function: &Function<'_>) -> bool {
+    pattern::matches(
+        &pattern::template(CONVERT_PRIMITIVE),
+        session.script,
+        function,
+        &pattern::binary_helpers(session),
+    )
+    .is_some()
+}
+
+fn dynamic_converts(session: &Session<'_>, function: &Function<'_>) -> bool {
+    converts(session, function)
+        || pattern::matches(
+            &pattern::template(
+                &CONVERT_PRIMITIVE.replace("var method = temporary =", "temporary ="),
+            ),
+            session.script,
+            function,
+            &pattern::binary_helpers(session),
+        )
+        .is_some()
+        || pattern::matches(
+            &pattern::template(
+                &CONVERT_PRIMITIVE
+                    .replace("    var temporary;\n", "")
+                    .replace("var method = temporary =", "var temporary ="),
+            ),
+            session.script,
+            function,
+            &pattern::binary_helpers(session),
+        )
+        .is_some()
+}
+
+fn numeric_conversion(session: &Session<'_>, function: &Function<'_>) -> bool {
+    let Some(captures) = pattern::matches(
+        &pattern::template(NUMERIC_PRIMITIVE),
+        session.script,
+        function,
+        &pattern::binary_helpers(session),
+    ) else {
+        return false;
+    };
+    captures
+        .name("$number")
+        .is_some_and(|number| standard_function(session, number, "Number"))
+}
+
+fn negates<'ast>(session: &Session<'ast>, function: &'ast Function<'ast>) -> bool {
+    negates_template(session, function, NEGATE)
+}
+
+fn negates_template<'ast>(
+    session: &Session<'ast>,
+    function: &'ast Function<'ast>,
+    template: &str,
+) -> bool {
+    let script = session.script;
+    let helpers = pattern::binary_helpers(session);
+    let Some(captures) = pattern::matches(&pattern::template(template), script, function, &helpers)
+    else {
+        return false;
+    };
+    let Some(unproxy) = captures
+        .name("$unproxy")
+        .and_then(|binding| bound_function(session, binding))
+    else {
+        return false;
+    };
+    let Some(convert) = captures
+        .name("$convert")
+        .and_then(|binding| bound_function(session, binding))
+    else {
+        return false;
+    };
+    unproxies(session, unproxy)
+        && dynamic_converts(session, convert)
+        && captures
+            .name("$number")
+            .is_some_and(|number| standard_function(session, number, "Number"))
+}
+
+fn dynamic_negates<'ast>(
+    session: &Session<'ast>,
+    function: &'ast Function<'ast>,
+) -> Option<[(u8, UnaryOperator); 5]> {
+    let codes = unary_operator_codes(function)?;
+    let operators = codes
+        .iter()
+        .map(|(canonical, native)| Some((*native, unary_operator(f64::from(*canonical))?)))
+        .collect::<Option<Vec<_>>>()?
+        .try_into()
+        .ok()?;
+    let template = operator_template(NEGATE, &codes);
+    if negates_template(session, function, &template) {
+        return Some(operators);
+    }
+    let template = template.replace(
+        "value = \"bigint\" === typeof value ? value : $number(value);",
+        "value = $numeric(value);",
+    );
+    let captures = pattern::matches(
+        &pattern::template(&template),
+        session.script,
+        function,
+        &pattern::binary_helpers(session),
+    )?;
+    let helper = |name| {
+        captures
+            .name(name)
+            .and_then(|binding| bound_function(session, binding))
+    };
+    let (Some(unproxy), Some(convert), Some(numeric)) =
+        (helper("$unproxy"), helper("$convert"), helper("$numeric"))
+    else {
+        return None;
+    };
+    (unproxies(session, unproxy)
+        && dynamic_converts(session, convert)
+        && captures
+            .name("$number")
+            .is_some_and(|number| standard_function(session, number, "Number"))
+        && numeric_conversion(session, numeric))
+    .then_some(operators)
+}
+
+fn unary_operator_codes(function: &Function<'_>) -> Option<Vec<(u8, u8)>> {
+    let body = function.body.as_deref()?;
+    let mut native = Vec::new();
+    for statement in &body.statements {
+        unary_statement_codes(statement, &mut native)?;
+    }
+    let canonical = [176, 8, 238, 32, 183];
+    if native.len() != canonical.len() {
+        return None;
+    }
+    Some(canonical.into_iter().zip(native).collect())
+}
+
+fn unary_statement_codes(statement: &Statement<'_>, native: &mut Vec<u8>) -> Option<()> {
+    if let Statement::BlockStatement(block) = statement {
+        for statement in &block.body {
+            unary_statement_codes(statement, native)?;
+        }
+        return Some(());
+    }
+    if let Statement::SwitchStatement(switch) = statement {
+        if matches!(
+            switch.discriminant.without_parentheses(),
+            Expression::Identifier(identifier) if identifier.name == "operator"
+        ) {
+            for case in &switch.cases {
+                let Some(test) = &case.test else {
+                    continue;
+                };
+                let Expression::NumericLiteral(number) = test.without_parentheses() else {
+                    return None;
+                };
+                native.push(convert::byte(number.value)?);
+            }
+        }
+        return Some(());
+    }
+    let Statement::IfStatement(conditional) = statement else {
+        return Some(());
+    };
+    if let Expression::BinaryExpression(test) = conditional.test.without_parentheses()
+        && matches!(
+            test.operator,
+            BinaryOperator::Equality | BinaryOperator::StrictEquality
+        )
+    {
+        let code = match (
+            test.left.without_parentheses(),
+            test.right.without_parentheses(),
+        ) {
+            (Expression::NumericLiteral(number), _) => Some(number.value),
+            (_, Expression::NumericLiteral(number)) => Some(number.value),
+            _ => None,
+        };
+        if let Some(code) = code {
+            native.push(convert::byte(code)?);
+        }
+    }
+    if let Some(alternate) = &conditional.alternate {
+        unary_statement_codes(alternate, native)?;
+    }
+    Some(())
+}
+
+pub(crate) fn unary_operator(code: f64) -> Option<UnaryOperator> {
+    Some(match code {
+        176.0 => UnaryOperator::Typeof,
+        8.0 => UnaryOperator::LogicalNot,
+        238.0 => UnaryOperator::UnaryPlus,
+        32.0 => UnaryOperator::UnaryNegation,
+        183.0 => UnaryOperator::BitwiseNot,
+        _ => return None,
+    })
+}
+
+fn operator_template(template: &str, codes: &[(u8, u8)]) -> String {
+    reorder_switch_cases(&replace_operator_codes(template, codes), codes)
+}
+
+/// Rewrites only numeric literals identified by the parsed operator comparisons and switch
+/// cases. Whitespace and `==`/`===` therefore have no effect on the rewrite.
+fn replace_operator_codes(template: &str, codes: &[(u8, u8)]) -> String {
+    struct Replacements<'a> {
+        codes: &'a [(u8, u8)],
+        spans: Vec<(Span, String)>,
+    }
+
+    impl Replacements<'_> {
+        fn number(&mut self, number: &NumericLiteral<'_>) {
+            if let Some((_, native)) = self
+                .codes
+                .iter()
+                .find(|(canonical, _)| f64::from(*canonical) == number.value)
+            {
+                self.spans.push((number.span(), native.to_string()));
+            }
+        }
+    }
+
+    impl<'ast> Visit<'ast> for Replacements<'_> {
+        fn visit_binary_expression(&mut self, binary: &oxc::ast::ast::BinaryExpression<'ast>) {
+            if matches!(
+                binary.operator,
+                BinaryOperator::Equality | BinaryOperator::StrictEquality
+            ) {
+                match (
+                    binary.left.without_parentheses(),
+                    binary.right.without_parentheses(),
+                ) {
+                    (Expression::Identifier(identifier), Expression::NumericLiteral(number))
+                    | (Expression::NumericLiteral(number), Expression::Identifier(identifier))
+                        if identifier.name == "operator" =>
+                    {
+                        self.number(number);
+                    }
+                    _ => {}
+                }
+            }
+            walk::walk_binary_expression(self, binary);
+        }
+
+        fn visit_switch_statement(&mut self, switch: &oxc::ast::ast::SwitchStatement<'ast>) {
+            if matches!(
+                switch.discriminant.without_parentheses(),
+                Expression::Identifier(identifier) if identifier.name == "operator"
+            ) {
+                for case in &switch.cases {
+                    if let Some(test) = &case.test
+                        && let Expression::NumericLiteral(number) = test.without_parentheses()
+                    {
+                        self.number(number);
+                    }
+                }
+            }
+            walk::walk_switch_statement(self, switch);
+        }
+    }
+
+    let parsed = pattern::template(template);
+    let mut replacements = Replacements {
+        codes,
+        spans: Vec::new(),
+    };
+    replacements.visit_program(&parsed.script().program);
+    replace_spans(template, replacements.spans)
+}
+
+/// Reorders parsed switch cases by their native codes, retaining default and other cases last.
+fn reorder_switch_cases(template: &str, codes: &[(u8, u8)]) -> String {
+    struct Switches<'a> {
+        codes: &'a [(u8, u8)],
+        spans: Vec<(Span, Vec<(Option<u8>, bool, Span)>)>,
+    }
+
+    impl<'ast> Visit<'ast> for Switches<'_> {
+        fn visit_switch_statement(&mut self, switch: &oxc::ast::ast::SwitchStatement<'ast>) {
+            if !matches!(
+                switch.discriminant.without_parentheses(),
+                Expression::Identifier(identifier) if identifier.name == "operator"
+            ) {
+                walk::walk_switch_statement(self, switch);
+                return;
+            }
+            let cases = switch
+                .cases
+                .iter()
+                .map(|case| {
+                    let code =
+                        case.test
+                            .as_ref()
+                            .and_then(|test| match test.without_parentheses() {
+                                Expression::NumericLiteral(number) => convert::byte(number.value),
+                                _ => None,
+                            });
+                    (code, case.test.is_none(), case.span())
+                })
+                .collect();
+            self.spans.push((switch.span(), cases));
+            // Nested switches are covered by their own replacement only when this switch is
+            // not rewritten; avoiding overlapping spans keeps source edits well-defined.
+        }
+    }
+
+    let parsed = pattern::template(template);
+    let mut switches = Switches {
+        codes,
+        spans: Vec::new(),
+    };
+    switches.visit_program(&parsed.script().program);
+    let mut replacements = Vec::new();
+    for (span, cases) in switches.spans {
+        if cases.is_empty()
+            || !cases.iter().any(|(code, _, _)| {
+                code.is_some_and(|code| codes.iter().any(|(_, native)| *native == code))
+            })
+        {
+            continue;
+        }
+        let first = cases.first().expect("nonempty").2;
+        let last = cases.last().expect("nonempty").2;
+        let mut ordered = Vec::new();
+        let mut used = vec![false; cases.len()];
+        for (_, native) in codes {
+            if let Some(index) = cases.iter().position(|(code, _, _)| *code == Some(*native)) {
+                ordered.push(index);
+                used[index] = true;
+            }
+        }
+        for (index, (_, default, _)) in cases.iter().enumerate() {
+            if !used[index] && !default {
+                ordered.push(index);
+            }
+        }
+        for (index, (_, default, _)) in cases.iter().enumerate() {
+            if !used[index] && *default {
+                ordered.push(index);
+            }
+        }
+        let mut replacement = template[span.start as usize..first.start as usize].to_owned();
+        for index in ordered {
+            let case = cases[index].2;
+            replacement.push_str(&template[case.start as usize..case.end as usize]);
+        }
+        replacement.push_str(&template[last.end as usize..span.end as usize]);
+        replacements.push((span, replacement));
+    }
+    replace_spans(template, replacements)
+}
+
+fn replace_spans(template: &str, mut replacements: Vec<(Span, String)>) -> String {
+    replacements.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
+    let mut text = template.to_owned();
+    for (span, replacement) in replacements {
+        text.replace_range(span.start as usize..span.end as usize, &replacement);
+    }
+    text
 }
 
 impl Intrinsic {
@@ -108,6 +574,36 @@ impl Intrinsic {
             }
             Self::Register(Helper::Pc { returns }) => (run.session.layout.pc, returns),
             Self::Register(Helper::Key { returns }) => (run.session.layout.key, returns),
+            Self::Negate | Self::NegateDynamic(_) => {
+                let [Value::Number(code), value] = arguments else {
+                    return None;
+                };
+                let operator = match self {
+                    Self::Negate => unary_operator(*code)?,
+                    Self::NegateDynamic(operators) => {
+                        let native = convert::byte(*code)?;
+                        let (_, operator) =
+                            operators.into_iter().find(|(found, _)| *found == native)?;
+                        operator
+                    }
+                    _ => unreachable!(),
+                };
+                if !matches!(
+                    value,
+                    Value::Undefined
+                        | Value::Null
+                        | Value::Bool(_)
+                        | Value::Number(_)
+                        | Value::String(_)
+                        | Value::Symbol(_)
+                        | Value::Symbolic(_)
+                ) || (matches!(value, Value::Symbol(_))
+                    && !matches!(operator, UnaryOperator::Typeof | UnaryOperator::LogicalNot))
+                {
+                    return None;
+                }
+                return Some(semantics::unary_value(operator, value.clone()));
+            }
             Self::Blake3Compress => return None,
         };
         let [Value::Registers, value @ Value::Number(number), ..] = arguments else {
@@ -433,5 +929,204 @@ mod tests {
         let mut arguments = TEST_INPUTS[0].arguments();
         arguments[1] = Value::array(vec![Value::Number(0.5); 16]);
         assert!(blake3_compress(&arguments).is_none());
+    }
+
+    /// Dynamic op183 must not interpret the conversion helper's valueOf/toString calls.
+    #[test]
+    fn negate_dynamic_op183_bitwise_not_skips_value_of_and_to_string() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use crate::js::ast::{Binding, ParsedScript};
+        use crate::vm::interpret::run::Run;
+        use crate::vm::output::Term;
+        use crate::vm::session::Session;
+
+        // Native operator codes force NegateDynamic. The convert shape without `var method =`
+        // exercises dynamic_converts rather than the static CONVERT_PRIMITIVE shape.
+        let source = r#"
+            var numberBinding, conversionCalls, realm, proxyHandler;
+            function unproxy(value) {
+                if (typeof value !== "object" || null === value) return value;
+                var proxy;
+                proxy = proxyHandler;
+                if (proxy !== undefined && proxy[13](value) === true) {
+                    return proxy[16](value);
+                } else {
+                    return value;
+                }
+            }
+            function convert(value, hint) {
+                var temporary;
+                if (value === null || value === undefined || typeof value !== "object" && typeof value !== "function" && "undefined" !== typeof value) return value;
+                temporary = getMethod(value, realm.Symbol.toPrimitive);
+                if (temporary !== undefined && temporary !== null) {
+                    if (!(typeof temporary === "function")) throw new TypeError();
+                    value = invoke(unwrap(temporary), value, [hint]);
+                    if (value === null || value === undefined || typeof value !== "object" && typeof value !== "function" && "undefined" !== typeof value) return value;
+                    throw new TypeError();
+                }
+                temporary = hint === "string" ? "toString" : "valueOf";
+                hint = "string" === hint ? "valueOf" : "toString";
+                for (let index = 0; index < 2; index++) {
+                    var converted;
+                    converted = getMethod(value, 0 === index ? temporary : hint);
+                    if (typeof converted === "function" && (converted = invoke(unwrap(converted), value, []), converted === null || converted === undefined || typeof converted !== "object" && typeof converted !== "function" && "undefined" !== typeof converted)) return converted;
+                }
+                throw new TypeError();
+            }
+            function getMethod(value, key) {
+                if (key === "valueOf") return valueOf;
+                if (key === "toString") return toString;
+                return undefined;
+            }
+            function unwrap(value) { return value; }
+            function asNumber(value) { return +value; }
+            function invoke(callable, receiver, arguments) { return callable(); }
+            function valueOf() { conversionCalls += 1; return 0; }
+            function toString() { conversionCalls += 1; return "0"; }
+            function negate(operator, value) {
+                value = unproxy(value);
+                if (operator===192) return typeof value;
+                if (44===operator) return !value;
+                value = convert(value, "number");
+                if (operator===231) {
+                    if ("bigint" === typeof value) throw new TypeError();
+                    return numberBinding(value);
+                }
+                value = "bigint" === typeof value ? value : numberBinding(value);
+                if (operator===93) return -value;
+                if (operator===28) return ~value;
+                throw new TypeError();
+            }
+        "#;
+        let parsed = ParsedScript::parse("t", source).expect("the dynamic helpers parse");
+        let binding = |session: &Session<'_>, name: &str| {
+            Binding::Symbol(
+                session
+                    .script
+                    .scoping
+                    .get_root_binding(name.into())
+                    .expect("the test binding is declared"),
+            )
+        };
+        let prepare = |session: &mut Session<'_>| {
+            session.bindings.insert(
+                binding(session, "numberBinding"),
+                Value::function(Callable::Standard("Number".into())),
+            );
+            session
+                .bindings
+                .insert(binding(session, "conversionCalls"), Value::Number(0.0));
+            let symbol = Value::Object(Rc::new(RefCell::new(vec![(
+                "toPrimitive".into(),
+                Value::Number(0.0),
+            )])));
+            let realm = Value::Object(Rc::new(RefCell::new(vec![("Symbol".into(), symbol)])));
+            session.bindings.insert(binding(session, "realm"), realm);
+            session
+                .bindings
+                .insert(binding(session, "proxyHandler"), Value::Undefined);
+        };
+        let calls = |run: &mut Run<'_, '_>| {
+            let binding = binding(run.session(), "conversionCalls");
+            match run.lookup(binding) {
+                Ok(Value::Number(number)) => number,
+                _ => panic!("conversionCalls is numeric"),
+            }
+        };
+
+        let mut native = Session::empty(parsed.script());
+        prepare(&mut native);
+        native.intrinsics = intrinsics(&native);
+        let negate = native.declared("negate");
+        assert!(
+            matches!(
+                native.intrinsics.get(&address(negate)),
+                Some(Intrinsic::NegateDynamic(operators))
+                    if operators.contains(&(28, UnaryOperator::BitwiseNot))
+            ),
+            "NegateDynamic stores the recovered native BitwiseNot code"
+        );
+        let mut run = Run::method(&native);
+        let value = run
+            .invoke(
+                &Callable::Script {
+                    name: None,
+                    function: negate,
+                    scope: None,
+                },
+                Value::Undefined,
+                vec![Value::Number(28.0), Value::symbolic(Term::Reg(80))],
+            )
+            .unwrap_or_else(|_| panic!("the native dynamic negate accepts a symbolic value"));
+        assert_eq!(
+            value.expr(),
+            Term::Unary(UnaryOperator::BitwiseNot, Box::new(Term::Reg(80)))
+        );
+        assert_eq!(calls(&mut run), 0.0, "valueOf/toString were not invoked");
+        assert!(run.branches.decisions.is_empty());
+
+        // Control: the same helpers interpreted on an object really do invoke valueOf,
+        // proving that the zero counter above is meaningful instrumentation.
+        let mut interpreted = Session::empty(parsed.script());
+        prepare(&mut interpreted);
+        interpreted.bindings.insert(
+            binding(&interpreted, "numberBinding"),
+            Value::function(Callable::Script {
+                name: None,
+                function: interpreted.declared("asNumber"),
+                scope: None,
+            }),
+        );
+        let negate = interpreted.declared("negate");
+        let mut run = Run::method(&interpreted);
+        let value = run
+            .invoke(
+                &Callable::Script {
+                    name: None,
+                    function: negate,
+                    scope: None,
+                },
+                Value::Undefined,
+                vec![
+                    Value::Number(28.0),
+                    Value::Object(Rc::new(RefCell::new(Vec::new()))),
+                ],
+            )
+            .unwrap_or_else(|_| panic!("the interpreted control converts an object"));
+        assert!(matches!(value, Value::Number(number) if number == -1.0));
+        assert!(calls(&mut run) > 0.0, "the control invoked valueOf");
+    }
+
+    #[test]
+    fn operator_template_rewrites_ast_comparisons_and_switch_cases() {
+        let template = r#"
+            function negate(operator, value) {
+                var untouched = 176;
+                if (operator==176) return typeof value;
+                if (8===operator) return !value;
+                switch (operator) {
+                    case 183: return ~value;
+                    case 238: return +value;
+                    case 32: return -value;
+                    default: throw new TypeError();
+                }
+            }
+        "#;
+        let rewritten = operator_template(
+            template,
+            &[(176, 192), (8, 44), (238, 231), (32, 93), (183, 28)],
+        );
+        assert!(rewritten.contains("var untouched = 176"));
+        assert!(rewritten.contains("operator==192"));
+        assert!(rewritten.contains("44===operator"));
+        assert!(rewritten.contains("case 231"));
+        assert!(rewritten.contains("case 93"));
+        assert!(rewritten.contains("case 28"));
+        let plus = rewritten.find("case 231").expect("the unary-plus case");
+        let negation = rewritten.find("case 93").expect("the negation case");
+        let not = rewritten.find("case 28").expect("the bitwise-not case");
+        assert!(plus < negation && negation < not);
     }
 }
