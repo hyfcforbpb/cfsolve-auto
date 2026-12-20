@@ -351,6 +351,7 @@ fn unary_statement_codes(statement: &Statement<'_>, native: &mut Vec<u8>) -> Opt
             native.push(convert::byte(code)?);
         }
     }
+    unary_statement_codes(&conditional.consequent, native)?;
     if let Some(alternate) = &conditional.alternate {
         unary_statement_codes(alternate, native)?;
     }
@@ -436,15 +437,15 @@ fn replace_operator_codes(template: &str, codes: &[(u8, u8)]) -> String {
         codes,
         spans: Vec::new(),
     };
-    replacements.visit_program(&parsed.script().program);
+    replacements.visit_program(parsed.script().program);
     replace_spans(template, replacements.spans)
 }
 
 /// Reorders parsed switch cases by their native codes, retaining default and other cases last.
 fn reorder_switch_cases(template: &str, codes: &[(u8, u8)]) -> String {
-    struct Switches<'a> {
-        codes: &'a [(u8, u8)],
-        spans: Vec<(Span, Vec<(Option<u8>, bool, Span)>)>,
+    type SwitchCases = Vec<(Option<u8>, bool, Span)>;
+    struct Switches {
+        spans: Vec<(Span, SwitchCases)>,
     }
 
     impl<'ast> Visit<'ast> for Switches<'_> {
@@ -478,10 +479,9 @@ fn reorder_switch_cases(template: &str, codes: &[(u8, u8)]) -> String {
 
     let parsed = pattern::template(template);
     let mut switches = Switches {
-        codes,
         spans: Vec::new(),
     };
-    switches.visit_program(&parsed.script().program);
+    switches.visit_program(parsed.script().program);
     let mut replacements = Vec::new();
     for (span, cases) in switches.spans {
         if cases.is_empty()
