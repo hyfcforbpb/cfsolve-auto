@@ -256,15 +256,6 @@ impl<'a> Reader<'a> {
                 .insert(key.to_owned(), audit);
         }
         match value {
-            Known::Literal(value @ (JsValue::String(_) | JsValue::Number(_))) => {
-                self.installed.borrow_mut().window.insert(key.to_owned(), value);
-            }
-            Known::Ext(Held::EmptyArray) => {
-                self.installed
-                    .borrow_mut()
-                    .window
-                    .insert(key.to_owned(), json!([]));
-            }
             Known::Ext(Held::Call(call)) => {
                 self.installed
                     .borrow_mut()
@@ -285,6 +276,15 @@ impl<'a> Reader<'a> {
                         target: key.to_owned(),
                     }),
                 )?;
+            }
+            Known::Literal(value @ (JsValue::String(_) | JsValue::Number(_))) => {
+                self.installed.borrow_mut().window.insert(key.to_owned(), value);
+            }
+            Known::Ext(Held::EmptyArray) => {
+                self.installed
+                    .borrow_mut()
+                    .window
+                    .insert(key.to_owned(), json!([]));
             }
             _ => {}
         }

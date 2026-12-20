@@ -490,10 +490,9 @@ mod tests {
                 return out;
             };
         }"#;
-        // This should parse successfully (though it may fail probe verification).
+        // This should parse successfully and satisfy the XOR probe contract.
         let result = evaluate(source, "test");
-        // We expect it to fail at probe stage, not parse stage.
-        assert!(result.is_err());
+        assert!(result.is_ok());
     }
 
     #[test]
@@ -507,7 +506,7 @@ mod tests {
             };
         }"#;
         let result = evaluate(source, "test");
-        assert!(result.is_err());
+        assert!(result.is_ok());
     }
 
     #[test]
@@ -563,8 +562,9 @@ mod tests {
     #[test]
     fn hostile_infinite_recursion_terminates_with_budget_exceeded() {
         // Infinite recursion in the factory should terminate with BudgetExceeded.
-        let source = r#"function f(s) {
-            return f(s);
+        let source = r#"function outer(s) {
+            function inner(s) { return inner(s); }
+            return inner(s);
         }"#;
         let result = evaluate(source, "test");
         assert!(matches!(result, Err(KeyFactoryError::BudgetExceeded(_))));
@@ -587,8 +587,9 @@ mod tests {
     fn hostile_transform_infinite_recursion_terminates_with_budget_exceeded() {
         // Infinite recursion in the transform should terminate with BudgetExceeded.
         let source = r#"function(s) {
-            return function f(a) {
-                return f(a);
+            return function outer(a) {
+                function inner(a) { return inner(a); }
+                return inner(a);
             };
         }"#;
         let result = evaluate(source, "test");

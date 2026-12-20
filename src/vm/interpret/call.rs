@@ -116,8 +116,8 @@ impl<'ast> Run<'ast, '_> {
         this: Value<'ast>,
         arguments: Vec<Value<'ast>>,
     ) -> Evaluation<'ast, Value<'ast>> {
-        if self.call_depth >= MAXIMUM_CALL_DEPTH {
-            return Err(Stop::unsupported("maximum script call depth"));
+        if self.call_depth >= self.max_call_depth.unwrap_or(MAXIMUM_CALL_DEPTH) {
+            return Err(Stop::unsupported("maximum call depth exceeded"));
         }
         if self.trace.enabled() {
             let (target, keyhash) = match callable {

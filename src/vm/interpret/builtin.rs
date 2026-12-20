@@ -71,9 +71,11 @@ builtins! {
     MapSet => "Map.prototype.set",
     MapHas => "Map.prototype.has",
     MapDelete => "Map.prototype.delete",
-    /// Typed arrays are modeled as empty objects because the script only uses them to cache values
+    /// Int32Array is modeled as an empty object because the script only uses it to cache values
     /// it can recompute.
     Int32Array => "Int32Array",
+    /// Uint8Array backs concrete key-transform probe outputs.
+    Uint8Array => "Uint8Array",
 }
 
 impl<'ast> Run<'ast, '_> {
@@ -310,6 +312,26 @@ impl<'ast> Run<'ast, '_> {
                 Ok(Value::array(mapped))
             }
             Builtin::Symbol => Ok(Value::Symbol(Rc::new(()))),
+            Builtin::Uint8Array => match arguments.as_slice() {
+                [] => Ok(Value::array(Vec::new())),
+                [Value::Number(length)]
+                    if length.is_finite()
+                        && *length >= 0.0
+                        && length.fract() == 0.0
+                        && *length <= 1_000_000.0 =>
+                {
+                    Ok(Value::array(vec![Value::Number(0.0); *length as usize]))
+                }
+                [Value::Number(length)] if *length > 1_000_000.0 => {
+                    Err(Stop::unsupported("execution fuel exhausted"))
+                }
+                [Value::Array(elements)] => Ok(Value::array(elements.borrow().clone())),
+                _ => Ok(self.temp(Term::Call {
+                    callee: Box::new(Term::Global("Uint8Array".into())),
+                    this: None,
+                    arguments: arguments.iter().map(Value::expr).collect(),
+                })),
+            },
             Builtin::Int32Array => Ok(Value::Object(Rc::default())),
             Builtin::Set => match argument(0) {
                 Value::Undefined | Value::Null => Ok(Value::Set(Rc::default())),
