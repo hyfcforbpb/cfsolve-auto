@@ -534,3 +534,18 @@ def test_payload_summary_contains_no_raw_values() -> None:
     # But no raw cookie/token values.
     assert "session=" not in encoded
     assert "abc123" not in encoded
+
+
+def test_payload_snapshot_rejects_invented_type_tag() -> None:
+    snapshot = dict(SNAPSHOT, payload=_payload_snapshot(_24_fields()))
+    snapshot["payload"]["fields"][0]["type"] = "invented"
+    summary = dv.verdict(_native_with_payload(_24_fields()), snapshot)
+    assert summary["verdict"] == "SNAPSHOT_INVALID"
+
+
+def test_payload_native_rejects_invented_source_tag() -> None:
+    snapshot = dict(SNAPSHOT, payload=_payload_snapshot(_24_fields()))
+    native = _native_with_payload(_24_fields())
+    native["payload"]["fields"][0]["source"] = "invented"
+    summary = dv.verdict(native, snapshot)
+    assert summary["verdict"] == "NATIVE_INVALID"

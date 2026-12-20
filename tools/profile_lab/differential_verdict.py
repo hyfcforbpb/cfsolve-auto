@@ -44,6 +44,7 @@ import argparse
 import json
 from pathlib import Path
 from typing import Any
+from tools.profile_lab.payload_projector import VALID_SOURCES, VALID_TYPES
 
 # Stages that indicate an artifact-integrity problem rather than a VM boundary.
 INTEGRITY_STAGES = frozenset({
@@ -99,10 +100,12 @@ def _payload_snapshot_problem(payload: Any) -> str | None:
             return f"payload.fields[{i}] must be an object"
         if not _is_int(f.get("index")) or f["index"] != i:
             return f"payload.fields[{i}].index must be {i}"
-        if not isinstance(f.get("name"), str):
-            return f"payload.fields[{i}].name must be a string"
+        if f.get("type") not in VALID_TYPES:
+            return f"payload.fields[{i}].type is not allowed"
         if not isinstance(f.get("type"), str):
             return f"payload.fields[{i}].type must be a string"
+        if f.get("source") not in VALID_SOURCES:
+            return f"payload.fields[{i}].source is not allowed"
         if not isinstance(f.get("source"), str):
             return f"payload.fields[{i}].source must be a string"
     return None
@@ -124,10 +127,12 @@ def _payload_native_problem(payload: Any) -> str | None:
             return f"native payload.fields[{i}] must be an object"
         if not _is_int(f.get("index")) or f["index"] != i:
             return f"native payload.fields[{i}].index must be {i}"
-        if not isinstance(f.get("name"), str):
-            return f"native payload.fields[{i}].name must be a string"
+        if f.get("type") not in VALID_TYPES:
+            return f"native payload.fields[{i}].type is not allowed"
         if not isinstance(f.get("type"), str):
             return f"native payload.fields[{i}].type must be a string"
+        if f.get("source") not in VALID_SOURCES:
+            return f"native payload.fields[{i}].source is not allowed"
         if not isinstance(f.get("source"), str):
             return f"native payload.fields[{i}].source must be a string"
     return None
@@ -330,15 +335,6 @@ def _compare_payloads(chrome: dict[str, Any], native: dict[str, Any]) -> dict[st
     for i in range(chrome_count):
         cf = chrome_fields[i]
         nf = native_fields[i]
-        if cf["name"] != nf["name"]:
-            result.update({
-                "verdict": f"PAYLOAD_DIVERGENCE:{i}",
-                "payload_divergence_field": i,
-                "payload_divergence_reason": "name",
-                "payload_chrome_name": cf["name"],
-                "payload_native_name": nf["name"],
-            })
-            return result
         if cf["type"] != nf["type"]:
             result.update({
                 "verdict": f"PAYLOAD_DIVERGENCE:{i}",
@@ -360,7 +356,7 @@ def _compare_payloads(chrome: dict[str, Any], native: dict[str, Any]) -> dict[st
 
     result["verdict"] = "PAYLOAD_MATCH"
     result["payload_field_count"] = chrome_count
-    result["payload_field_names"] = [f["name"] for f in chrome_fields]
+    result["payload_field_types"] = [f["type"] for f in chrome_fields]
     return result
 
 
