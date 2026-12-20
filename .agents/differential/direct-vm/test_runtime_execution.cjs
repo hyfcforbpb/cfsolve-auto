@@ -709,3 +709,69 @@ test('nested dispatcher lineage: selects outer VM caller with qab/program bytes'
   assert.equal(result.piEntry.tableBytes.base64, 'cyEeFbziDVo=', 'program bytes from runVM args');
   assert.equal(result.piEntry.tableLen, 8);
 });
+
+test('rejects qab > 255 (out of u8 range)', () => {
+  // Regression test: qab=38791 exceeds u8 range (0..255). The identifier must
+  // reject this candidate and fail oracle_not_reached, not produce an invalid
+  // snapshot that native replay cannot consume.
+  const validProgram = {
+    type: '[object Uint8Array]',
+    length: 8,
+    byteLength: 8,
+    base64: 'cyEeFbziDVo=',
+  };
+  const trace = {
+    events: [
+      { t: 'entry', name: 'startVM', site: 1000, args: ['object', 'object'] },
+      { t: 'caller', name: 'runVM', site: 500, args: [1, 'object', validProgram, 38791, 'object'] },
+      { t: 'call', table: 'zI', opcode: 0, argc: 1, site: 600, tableBytes: { type: 'Array', length: 3, base64: 'AA==' }, elementKind: 'functions', caller: 'runVM', machine: { da: validProgram } },
+    ],
+  };
+  assert.throws(() => identifyDispatch(trace, { zI: 'functions' }), (error) => {
+    assert.equal(error.code, 'oracle_not_reached');
+    assert.ok(error.message.includes('no valid dispatch call'));
+    return true;
+  });
+});
+
+test('accepts qab at u8 boundary (0 and 255)', () => {
+  // qab=0 and qab=255 are valid u8 values and must be accepted.
+  const validProgram = {
+    type: '[object Uint8Array]',
+    length: 8,
+    byteLength: 8,
+    base64: 'cyEeFbziDVo=',
+  };
+  for (const qab of [0, 255]) {
+    const trace = {
+      events: [
+        { t: 'entry', name: 'startVM', site: 1000, args: ['object', 'object'] },
+        { t: 'caller', name: 'runVM', site: 500, args: [1, 'object', validProgram, qab, 'object'] },
+        { t: 'call', table: 'zI', opcode: 0, argc: 1, site: 600, tableBytes: { type: 'Array', length: 3, base64: 'AA==' }, elementKind: 'functions', caller: 'runVM', machine: { da: validProgram } },
+      ],
+    };
+    const result = identifyDispatch(trace, { zI: 'functions' });
+    assert.equal(result.gbb[0].qab, qab, `qab=${qab} must be accepted`);
+  }
+});
+
+test('prefers named qab param over shape fallback', () => {
+  // When the caller event has paramNames with 'qab', use that arg's value
+  // instead of the shape fallback (args[3]).
+  const validProgram = {
+    type: '[object Uint8Array]',
+    length: 8,
+    byteLength: 8,
+    base64: 'cyEeFbziDVo=',
+  };
+  const trace = {
+    events: [
+      { t: 'entry', name: 'startVM', site: 1000, args: ['object', 'object'] },
+      // args[3]=999 (out of range), but named qab at args[1]=73 (in range)
+      { t: 'caller', name: 'runVM', site: 500, args: [1, 73, validProgram, 999, 'object'], paramNames: ['pc', 'qab', 'prog', 'keyReg', 'extra'] },
+      { t: 'call', table: 'zI', opcode: 0, argc: 1, site: 600, tableBytes: { type: 'Array', length: 3, base64: 'AA==' }, elementKind: 'functions', caller: 'runVM', machine: { da: validProgram } },
+    ],
+  };
+  const result = identifyDispatch(trace, { zI: 'functions' });
+  assert.equal(result.gbb[0].qab, 73, 'named qab param takes precedence over shape fallback');
+});

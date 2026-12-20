@@ -191,7 +191,7 @@ def main():
             isinstance(base64, str) and len(base64) > 0
             and type(table_len) is int and table_len > 0
             and type(opcode) is int
-            and type(qab) is int
+            and type(qab) is int and 0 <= qab <= 255
         )
 
     # RUNTIME FALLBACK: when static mode yields no state OR an incomplete state,

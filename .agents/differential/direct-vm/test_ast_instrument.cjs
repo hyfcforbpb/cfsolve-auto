@@ -389,6 +389,21 @@ test('cdp_state.py stdout summary is sanitized (no VM state snapshots)', () => {
   assert.ok(src.includes('chrome-state.json'), 'raw state written to local file');
 });
 
+test('cdp_state.py has no console forwarding (privacy: no Runtime.consoleAPICalled)', () => {
+  const src = read(path.join(HERE, 'cdp_state.py'));
+  // Must NOT contain Runtime.consoleAPICalled forwarding (would leak browser console
+  // output which may contain secret-bearing VM state or challenge data).
+  assert.ok(!src.includes('Runtime.consoleAPICalled'), 'no Runtime.consoleAPICalled forwarding');
+  assert.ok(!src.includes('console_logs'), 'no console_logs collection');
+  assert.ok(!src.includes('handle_event_with_console'), 'no console event handler override');
+  // Must NOT print console arg values/descriptions
+  assert.ok(!src.includes('arg.get("value"'), 'no console arg value printing');
+  assert.ok(!src.includes('arg.get("description"'), 'no console arg description printing');
+  // Numeric probe diagnostics are allowed (probe_event_count, probe_call_count, etc.)
+  assert.ok(src.includes('probe_event_count'), 'numeric probe diagnostics allowed');
+  assert.ok(src.includes('probe_call_count'), 'numeric probe call count allowed');
+});
+
 // ---------------------------------------------------------------------------
 // 12. Clean-checkout behavior: raw-dependent tests skip, synthetic always run
 // ---------------------------------------------------------------------------

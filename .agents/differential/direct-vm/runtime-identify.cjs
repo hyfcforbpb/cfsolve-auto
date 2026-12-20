@@ -176,13 +176,29 @@ function identifyDispatch(trace, tableElements = {}) {
       return null;
     }
 
-    // Helper: extract qab from caller args
+    // Helper: extract qab from caller args, with 0..255 range validation.
+    // Prefer named qab/key/dispatchKey params when available, otherwise shape fallback
+    // args[3] (4+ args) or args[1] (3 args) ONLY if in range.
     function extractQab(callerEvent) {
       if (!callerEvent || !callerEvent.args) return null;
-      if (callerEvent.args.length > 3 && typeof callerEvent.args[3] === 'number') {
-        return callerEvent.args[3];
-      } else if (callerEvent.args.length === 3 && typeof callerEvent.args[1] === 'number') {
-        return callerEvent.args[1];
+      const args = callerEvent.args;
+      // Named-param preference: if the caller event has a paramNames array, look for
+      // qab/key/dispatchKey by name and use that arg's value when in range.
+      const paramNames = callerEvent.paramNames || callerEvent.params || null;
+      if (paramNames && Array.isArray(paramNames)) {
+        for (let i = 0; i < paramNames.length && i < args.length; i++) {
+          const name = paramNames[i];
+          if (name === 'qab' || name === 'key' || name === 'dispatchKey' || name === 'keyReg') {
+            const v = args[i];
+            if (typeof v === 'number' && v >= 0 && v <= 255) return v;
+          }
+        }
+      }
+      // Shape fallback: args[3] for 4+ arg callers, args[1] for 3-arg callers.
+      if (args.length > 3 && typeof args[3] === 'number' && args[3] >= 0 && args[3] <= 255) {
+        return args[3];
+      } else if (args.length === 3 && typeof args[1] === 'number' && args[1] >= 0 && args[1] <= 255) {
+        return args[1];
       }
       return null;
     }
