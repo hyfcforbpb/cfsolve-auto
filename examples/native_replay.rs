@@ -192,6 +192,8 @@ struct ReplaySummary {
     decoded_instructions: usize,
     instructions: Vec<InstructionSummary>,
     prefix: Option<PrefixOutcome>,
+    // Serialized maintenance evidence consumed by the differential payload oracle.
+    #[allow(dead_code)]
     payload: Option<PayloadSummary>,
 }
 
