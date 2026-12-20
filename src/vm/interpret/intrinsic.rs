@@ -1009,11 +1009,7 @@ mod tests {
                 }
                 throw new TypeError();
             }
-            function getMethod(value, key) {
-                if (key === "valueOf") return valueOf;
-                if (key === "toString") return toString;
-                return undefined;
-            }
+            function getMethod(object, key) { return object[key]; }
             function unwrap(value) { return value; }
             function asNumber(value) { return +value; }
             function invoke(callable, receiver, arguments) { return callable(); }
