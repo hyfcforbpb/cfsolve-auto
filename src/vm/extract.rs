@@ -1266,7 +1266,10 @@ fn first_switch_in<'a>(function: &'a Function<'a>) -> Option<&'a SwitchStatement
 /// Multiple handler dispatch switches may exist, each covering a subset of opcodes.
 fn handler_switches_in<'a>(function: &'a Function<'a>) -> Vec<&'a SwitchStatement<'a>> {
     let mut found = Vec::new();
-    for statement in &function.body.as_deref().map(|b| &b.statements[..]).unwrap_or(&[]) {
+    let Some(body) = function.body.as_deref() else {
+        return found;
+    };
+    for statement in &body.statements {
         handler_switches(statement, &mut found);
     }
     found
