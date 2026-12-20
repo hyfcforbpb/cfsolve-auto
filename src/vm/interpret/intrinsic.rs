@@ -448,7 +448,7 @@ fn reorder_switch_cases(template: &str, codes: &[(u8, u8)]) -> String {
         spans: Vec<(Span, SwitchCases)>,
     }
 
-    impl<'ast> Visit<'ast> for Switches<'_> {
+    impl<'ast> Visit<'ast> for Switches {
         fn visit_switch_statement(&mut self, switch: &oxc::ast::ast::SwitchStatement<'ast>) {
             if !matches!(
                 switch.discriminant.without_parentheses(),
