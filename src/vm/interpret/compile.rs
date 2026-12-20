@@ -160,6 +160,9 @@ pub(super) fn statement<'ast>(statement: &Statement<'ast>) -> Code<'ast> {
                 }
                 let mut first = body_first;
                 for _ in 0..MAXIMUM_ITERATIONS {
+                    if !run.consume_fuel() {
+                        return Err(Stop::unsupported("execution fuel exhausted"));
+                    }
                     if !first && let Some(test) = &test {
                         let repeats = test(run, locals)?.truthy();
                         if !repeats.ok_or_else(|| Stop::unsupported("a loop over registers"))? {

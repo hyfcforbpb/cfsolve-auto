@@ -594,4 +594,34 @@ mod tests {
         let result = evaluate(source, "test");
         assert!(matches!(result, Err(KeyFactoryError::BudgetExceeded(_))));
     }
+
+    #[test]
+    fn depth_regression_no_double_counting() {
+        // A factory with nested calls should not hit the depth limit prematurely.
+        // With double counting, even shallow nesting would exceed MAX_CALL_DEPTH.
+        // MAX_CALL_DEPTH is 16, so a chain of 8 nested calls should work if there's no double counting.
+        let source = r#"function(s) {
+            function level1(x) { return level2(x); }
+            function level2(x) { return level3(x); }
+            function level3(x) { return level4(x); }
+            function level4(x) { return level5(x); }
+            function level5(x) { return level6(x); }
+            function level6(x) { return level7(x); }
+            function level7(x) { return level8(x); }
+            function level8(x) { return x; }
+            return function(a) {
+                var out = [];
+                for (var i = 0; i < a.length; i++) {
+                    out.push(level1(a[i]) ^ 0x5a);
+                }
+                return out;
+            };
+        }"#;
+        let result = evaluate(source, "test");
+        // This should succeed (or fail with ProbeMismatch if the interpreter doesn't support
+        // the operations), but NOT with BudgetExceeded due to double counting.
+        if let Err(KeyFactoryError::BudgetExceeded(reason)) = &result {
+            panic!("unexpected budget exceeded (possible double counting): {reason}");
+        }
+    }
 }

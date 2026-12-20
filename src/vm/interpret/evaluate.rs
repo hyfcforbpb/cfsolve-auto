@@ -42,12 +42,10 @@ impl<'ast> Run<'ast, '_> {
         if self.call_depth_exceeded() {
             return Err(Stop::unsupported("maximum call depth exceeded"));
         }
-        self.call_depth += 1;
         let mut locals = self.enter_plan(plan, closed, this, arguments);
         let result = compile::run_all(&plan.code, self, &mut locals).map(returned);
         self.frames.pop();
         self.release_locals(locals);
-        self.call_depth -= 1;
         result
     }
 
