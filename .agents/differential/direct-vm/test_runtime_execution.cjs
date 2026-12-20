@@ -330,3 +330,63 @@ test('anonymous dispatch execution produces caller events and recovery works', (
   assert.equal(result.piEntry.tableBytes.base64, 'ESIzRA==');
   assert.equal(result.piEntry.tableLen, 4);
 });
+
+test('expression-bodied arrow with both entry and caller hooks evaluates once', () => {
+  // An expression-bodied arrow that has BOTH new Class (entry) and length guard
+  // (caller) must combine both hooks into ONE replacement, not two overlapping
+  // replacements. The expression must evaluate exactly once.
+  const source = [
+    'var handlers = new Array();',
+    'var program = new Uint8Array([17, 34, 51, 68]);',
+    'var executionLog = [];',
+    'var evalCount = 0;',
+    'function Machine(key) { this.key = key; this.da = program; }',
+    'handlers.push(function (machine) { executionLog.push("h:" + machine.key); });',
+    'handlers.push(function (machine) { executionLog.push("unused"); });',
+    // Expression-bodied arrow with BOTH new Class and length guard
+    'var runVM = (pc, machine, bytes, qab, extra) => {',
+    '  evalCount++;',
+    '  if (bytes.length === 0) return "empty";',
+    '  (pc, handlers[0])(machine);',
+    '  return qab;',
+    '};',
+    'var startVM = (input, options) => runVM(1, new Machine(input.key), program, 73, options);',
+    'window.executionResult = startVM({ key: "real-vm" }, {});',
+    'window.evalCount = evalCount;',
+  ].join('\n');
+  const { sandbox, trace } = execute(source);
+  // The expression body must evaluate exactly once (not twice from overlapping replacements)
+  assert.equal(sandbox.window.evalCount, 1, 'expression body evaluates exactly once');
+  const result = identifyDispatch(trace);
+  assert.equal(result.table, 'handlers');
+  assert.equal(result.gbb[0].qab, 73);
+});
+
+test('default qab parameter uses parameter name in formal-parameter array', () => {
+  // AssignmentPattern (default params like qab=73) must extract the parameter
+  // name, not use 'undefined'. This ensures qab is recorded correctly.
+  const source = [
+    'var handlers = new Array();',
+    'var program = new Uint8Array([17, 34, 51, 68]);',
+    'var executionLog = [];',
+    'function Machine(key) { this.key = key; this.da = program; }',
+    'handlers.push(function (machine) { executionLog.push("h:" + machine.key); });',
+    'handlers.push(function (machine) { executionLog.push("unused"); });',
+    // Function with default qab parameter
+    'function runVM(pc, machine, bytes, qab = 73, extra) {',
+    '  if (bytes.length === 0) return "empty";',
+    '  (pc, handlers[0])(machine);',
+    '  return qab;',
+    '}',
+    'function startVM(input, options) {',
+    '  var machine = new Machine(input.key);',
+    '  return runVM(1, machine, program, undefined, options);',
+    '}',
+    'window.executionResult = startVM({ key: "real-vm" }, {});',
+  ].join('\n');
+  const { trace } = execute(source);
+  const result = identifyDispatch(trace);
+  assert.equal(result.table, 'handlers');
+  // qab should be 73 (the default value), not undefined
+  assert.equal(result.gbb[0].qab, 73, 'default qab parameter value is recorded');
+});

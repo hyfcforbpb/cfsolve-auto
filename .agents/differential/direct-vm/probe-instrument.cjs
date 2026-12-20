@@ -273,45 +273,63 @@ function candidateHooks(source, ast) {
         else if (v && v.type) scan(v);
       }
     })(fn.body);
-    if (hasNew) {
-      const fnName = fnNameFor(fn);
-      // Build formal-parameter array for recordEntry/recordCaller. ArrowFunctionExpression
-      // has no own `arguments`, so we pass [input, options] (Identifier params; use
-      // undefined for non-Identifier positions) instead of `arguments`.
-      const params = fn.params || [];
-      const paramArray = params.map((p) => (p.type === 'Identifier' ? p.name : 'undefined')).join(',');
-      // ArrowFunctionExpression may have an expression body (not BlockStatement).
-      // For expression bodies, replace the whole body with a sequence expression
-      // that records the entry and returns the original expression result.
-      if (fn.body.type === 'BlockStatement') {
-        hooks.push({
-          offset: fn.body.start + 1,
-          text: `try{window.__vmProbe.recordEntry(${JSON.stringify(fnName)},${fn.start},[${paramArray}]);}catch(e){}`,
-        });
-      } else {
-        // Expression body: replace with (recordEntry(...), originalExpression)
+
+    // Build formal-parameter array for recordEntry/recordCaller. ArrowFunctionExpression
+    // has no own `arguments`, so we pass [input, options] (Identifier params; use
+    // undefined for non-Identifier positions) instead of `arguments`.
+    // For AssignmentPattern (default params like qab=73), extract the parameter name.
+    const params = fn.params || [];
+    const paramArray = params.map((p) => {
+      if (p.type === 'Identifier') return p.name;
+      if (p.type === 'AssignmentPattern' && p.left.type === 'Identifier') return p.left.name;
+      return 'undefined';
+    }).join(',');
+
+    const fnName = fnNameFor(fn);
+    const isExpressionBody = fn.body.type !== 'BlockStatement';
+
+    // Collect all hooks for this function
+    const entryHook = hasNew ? {
+      name: fnName,
+      site: fn.start,
+      paramArray,
+    } : null;
+    const callerHook = hasLengthGuard ? {
+      name: fnName,
+      site: fn.start,
+      paramArray,
+    } : null;
+
+    if (isExpressionBody) {
+      // Expression body: combine entry and caller hooks into ONE replacement
+      // to avoid overlapping replacements and duplicate expression evaluation.
+      const originalExpr = source.slice(fn.body.start, fn.body.end);
+      const recordCalls = [];
+      if (entryHook) {
+        recordCalls.push(`window.__vmProbe.recordEntry(${JSON.stringify(entryHook.name)},${entryHook.site},[${entryHook.paramArray}])`);
+      }
+      if (callerHook) {
+        recordCalls.push(`window.__vmProbe.recordCaller(${JSON.stringify(callerHook.name)},${callerHook.site},[${callerHook.paramArray}])`);
+      }
+      if (recordCalls.length > 0) {
         hooks.push({
           start: fn.body.start,
           end: fn.body.end,
-          text: `(window.__vmProbe.recordEntry(${JSON.stringify(fnName)},${fn.start},[${paramArray}]),${source.slice(fn.body.start, fn.body.end)})`,
+          text: `(${recordCalls.join(',')},${originalExpr})`,
         });
       }
-    }
-    if (hasLengthGuard) {
-      const fnName = fnNameFor(fn);
-      const params = fn.params || [];
-      const paramArray = params.map((p) => (p.type === 'Identifier' ? p.name : 'undefined')).join(',');
-      if (fn.body.type === 'BlockStatement') {
+    } else {
+      // BlockStatement body: inject at body start
+      if (entryHook) {
         hooks.push({
           offset: fn.body.start + 1,
-          text: `try{window.__vmProbe.recordCaller(${JSON.stringify(fnName)},${fn.start},[${paramArray}]);}catch(e){}`,
+          text: `try{window.__vmProbe.recordEntry(${JSON.stringify(entryHook.name)},${entryHook.site},[${entryHook.paramArray}]);}catch(e){}`,
         });
-      } else {
-        // Expression body: replace with (recordCaller(...), originalExpression)
+      }
+      if (callerHook) {
         hooks.push({
-          start: fn.body.start,
-          end: fn.body.end,
-          text: `(window.__vmProbe.recordCaller(${JSON.stringify(fnName)},${fn.start},[${paramArray}]),${source.slice(fn.body.start, fn.body.end)})`,
+          offset: fn.body.start + 1,
+          text: `try{window.__vmProbe.recordCaller(${JSON.stringify(callerHook.name)},${callerHook.site},[${callerHook.paramArray}]);}catch(e){}`,
         });
       }
     }
