@@ -16,12 +16,13 @@ use oxc::ast::ast::{
 };
 use oxc::ast_visit::{Visit, walk};
 use oxc::semantic::{ScopeFlags, SymbolId};
-use oxc::span::GetSpan;
+use oxc::span::{GetSpan, Span};
 use oxc::syntax::operator::AssignmentOperator;
 use oxc::syntax::operator::BinaryOperator;
 use oxc::syntax::operator::UnaryOperator;
 
 use super::output::Position;
+use super::registers::Members;
 use super::session::{Handler, HandlerFunction};
 use super::value::Value;
 use super::{HashMap, convert};
@@ -37,17 +38,28 @@ pub(super) struct Found<'a> {
     pub run: &'a Function<'a>,
     /// Where the runner starts a program.
     pub entry: Position,
+    /// Actual arguments of the factory enclosing the VM body.
+    pub arguments: Vec<(Binding<'a>, &'a Expression<'a>)>,
 }
 
 /// Finds the VM from its one program runner: the class the runner constructs, the run function
 /// it calls, and the function body declaring both.
 pub(super) fn find<'a>(script: Script<'a>) -> Result<Found<'a>> {
-    let mut runner = candidates::exactly_one(runners(script), "program runner")?;
-    if let Some(symbol) = script.symbol(runner.run)
+    let runner = candidates::exactly_one(runners(script), "program runner")?;
+    let (mut run_reference, class_reference, pc, key) = match runner.kind {
+        RunnerKind::Realm(found) => return Ok(found),
+        RunnerKind::Legacy {
+            run,
+            class,
+            pc,
+            key,
+        } => (run, class, pc, key),
+    };
+    if let Some(symbol) = script.symbol(run_reference)
         && let Some(function) = declared_function(script, symbol)
     {
         if let Some(delegated) = delegated_run(script, function) {
-            runner.run = delegated;
+            run_reference = delegated;
         } else if is_delegation_attempt(function) {
             bail!("the delegated run does not forward parameters in exact order");
         }
@@ -60,23 +72,25 @@ pub(super) fn find<'a>(script: Script<'a>) -> Result<Found<'a>> {
         let node = script.scoping.symbol_declaration(symbol);
         anyhow::Ok((script.nodes.kind(node), script.nodes.parent_kind(node)))
     };
-    let (AstKind::Class(class), AstKind::FunctionBody(body)) = declaration(runner.class)? else {
+    let (AstKind::Class(class), AstKind::FunctionBody(body)) = declaration(class_reference)? else {
         bail!("the runner constructs no class declared directly in a function");
     };
-    let (AstKind::Function(run), AstKind::FunctionBody(beside)) = declaration(runner.run)? else {
+    let (AstKind::Function(run), AstKind::FunctionBody(beside)) = declaration(run_reference)?
+    else {
         bail!("the runner calls no function declared directly in a function");
     };
     ensure!(
         ptr::eq(body, beside),
         "the run function is not declared beside the VM class"
     );
-    let pc = convert::position(runner.pc).context("the runner starts at no program position")?;
-    let key = convert::byte(runner.key).context("the runner starts with no dispatch key")?;
+    let pc = convert::position(pc).context("the runner starts at no program position")?;
+    let key = convert::byte(key).context("the runner starts with no dispatch key")?;
     Ok(Found {
         body,
         class,
         run,
         entry: Position::new(pc, key),
+        arguments: Vec::new(),
     })
 }
 
@@ -188,6 +202,7 @@ enum Source {
 
 /// Register layout and state setup recovered from the run function.
 pub(super) struct RunFunction<'ast> {
+    pub members: Members,
     /// Field containing the register file. Fields on that file identify the program counter and
     /// dispatch key registers.
     pub registers: String,
@@ -204,6 +219,7 @@ pub(super) struct RunFunction<'ast> {
 pub(crate) struct Accessors<'ast> {
     pub read: &'ast Function<'ast>,
     pub write: &'ast Function<'ast>,
+    pub members: Members,
 }
 
 /// Dispatch function declared beside the class and called by the run function with the machine.
@@ -212,6 +228,9 @@ pub(crate) struct DispatchLoop<'ast> {
     pub function: &'ast Function<'ast>,
     /// Argument values passed by the run function, in parameter order.
     pub arguments: Vec<Argument>,
+    /// Register layout: realm uses indexed handlers (skipping deferred elisions), legacy uses
+    /// array-dispatch handlers (rejecting elisions).
+    pub members: Members,
 }
 
 /// Argument passed from the run function to a dispatch loop.
@@ -333,9 +352,10 @@ pub(super) fn run_function<'a>(
             .copied()
             .with_context(|| format!("the register {what} is not declared beside the VM class"))
     };
-    let accessors = Accessors {
+    let mut accessors = Accessors {
         read: declared(*read, "reader")?,
         write: declared(write, "writer")?,
+        members: Members::default(),
     };
     let mut calls = DispatchCall {
         script,
@@ -350,9 +370,13 @@ pub(super) fn run_function<'a>(
     };
     calls.visit_function_body(body);
     let shapes = calls.shapes.summary();
-    let (function, call) = calls.fast_array.or(calls.switch_found).or(calls.found).with_context(|| {
-        format!("the run function calls no dispatch loop with the machine; {shapes}")
-    })?;
+    let (function, call) = calls
+        .fast_array
+        .or(calls.switch_found)
+        .or(calls.found)
+        .with_context(|| {
+            format!("the run function calls no dispatch loop with the machine; {shapes}")
+        })?;
     let arguments = call
         .arguments
         .iter()
@@ -368,7 +392,14 @@ pub(super) fn run_function<'a>(
             _ => Argument::Other,
         })
         .collect();
+    let members = if indexed_dispatch(script, function).is_some() {
+        Members::realm()
+    } else {
+        Members::default()
+    };
+    accessors.members = members;
     Ok(RunFunction {
+        members,
         registers,
         cells,
         program,
@@ -376,6 +407,7 @@ pub(super) fn run_function<'a>(
         dispatch: DispatchLoop {
             function,
             arguments,
+            members,
         },
     })
 }
@@ -588,7 +620,10 @@ impl<'a> Visit<'a> for DispatchCall<'_, 'a> {
             None
         };
         let switched = target
-            .filter(|function| first_switch_in(function).is_some())
+            .filter(|function| {
+                first_switch_in(function).is_some()
+                    || indexed_dispatch(self.script, function).is_some()
+            })
             .or_else(|| {
                 target.and_then(|wrapper| forwarded_dispatch(self.script, self.functions, wrapper))
             })
@@ -743,6 +778,110 @@ fn wrapper_call<'a>(wrapper: &'a Function<'a>) -> Option<&'a CallExpression<'a>>
     Some(call)
 }
 
+/// An opcode handler call `(0, handlers[opcode])(machine)` and its array and opcode.
+pub(crate) struct IndexedDispatch<'ast> {
+    pub array: &'ast IdentifierReference<'ast>,
+    #[allow(dead_code)]
+    pub opcode: &'ast Expression<'ast>,
+    #[allow(dead_code)]
+    pub call: &'ast CallExpression<'ast>,
+}
+
+/// Finds the handler-array call in a dispatch function.
+pub(crate) fn indexed_dispatch<'a>(
+    script: Script<'a>,
+    function: &'a Function<'a>,
+) -> Option<IndexedDispatch<'a>> {
+    struct Finder<'a> {
+        script: Script<'a>,
+        machine: SymbolId,
+        found: Option<IndexedDispatch<'a>>,
+    }
+    impl<'a> Visit<'a> for Finder<'a> {
+        fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+            if self.found.is_none() {
+                let call = self.script.lend(call, AstKind::as_call_expression);
+                self.found = indexed_call(self.script, call, self.machine);
+            }
+            walk::walk_call_expression(self, call);
+        }
+
+        fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
+
+        fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+    }
+    let mut finder = Finder {
+        script,
+        machine: parameter(&function.params, 0)?.symbol_id(),
+        found: None,
+    };
+    finder.visit_function_body(function.body.as_deref()?);
+    let found = finder.found?;
+    // Only match if the array is assigned via AssignmentExpression, not VariableDeclarator.
+    let symbol = script.symbol(found.array)?;
+    let declaration = script.scoping.symbol_declaration(symbol);
+    // The array must not be declared in the dispatch function itself.
+    if function.span().contains_inclusive(script.nodes.kind(declaration).span()) {
+        return None;
+    }
+    let has_assignment = script.nodes.iter().any(|node| {
+        let AstKind::AssignmentExpression(assignment) = node.kind() else {
+            return false;
+        };
+        let AssignmentTarget::AssignmentTargetIdentifier(target) = &assignment.left else {
+            return false;
+        };
+        if script.symbol(target) != Some(symbol) {
+            return false;
+        }
+        matches!(assignment.right.without_parentheses(), Expression::ArrayExpression(_))
+    });
+    has_assignment.then_some(found)
+}
+
+fn indexed_call<'a>(
+    script: Script<'a>,
+    call: &'a CallExpression<'a>,
+    machine: SymbolId,
+) -> Option<IndexedDispatch<'a>> {
+    let Expression::SequenceExpression(sequence) = call.callee.without_parentheses() else {
+        return None;
+    };
+    let (last, prefix) = sequence.expressions.split_last()?;
+    if prefix.is_empty() || !prefix.iter().all(|expression| {
+        ast::number(expression).is_some()
+            || matches!(expression, Expression::Identifier(name) if script.symbol(name).is_some())
+    }) {
+        return None;
+    }
+    let member = last.without_parentheses().as_member_expression()?;
+    let MemberExpression::ComputedMemberExpression(member) = member else {
+        return None;
+    };
+    let Expression::Identifier(array) = &member.object else {
+        return None;
+    };
+    let Expression::Identifier(index) = &member.expression else {
+        return None;
+    };
+    if script.symbol(array).is_none() || script.symbol(index).is_none() {
+        return None;
+    }
+    let [argument] = &call.arguments[..] else {
+        return None;
+    };
+    if matches!(argument, CallArgument::SpreadElement(_))
+        || !script.refers_to(ast::argument_expression(argument), machine)
+    {
+        return None;
+    }
+    Some(IndexedDispatch {
+        array,
+        opcode: &member.expression,
+        call,
+    })
+}
+
 impl<'a> Locals<'a> {
     /// Resolves `<callee>(<arguments>)` for a callee the script declares, including the values
     /// of the arguments.
@@ -854,8 +993,23 @@ pub(super) fn handlers<'a>(
         }
         return Ok(merged);
     }
+    // Realm dispatch uses indexed handlers, which skip deferred elisions.
+    if dispatch.members.is_realm()
+        && let Some(indexed) = indexed_dispatch(script, dispatch.function)
+    {
+        return indexed_handlers(script, functions, indexed.array);
+    }
     // Fallback: array-dispatch via computed table call `(0, IY[pc])(m)`.
-    handlers_from_array(script, functions, dispatch)
+    let machine = dispatch
+        .machine()
+        .context("the array dispatch loop takes no machine")?;
+    if let Some(_table_call) = array_dispatch_call(script, dispatch.function, machine)? {
+        return handlers_from_array(script, functions, dispatch);
+    }
+    if let Some(indexed) = indexed_dispatch(script, dispatch.function) {
+        return indexed_handlers(script, functions, indexed.array);
+    }
+    bail!("the dispatch loop has no handler switch or array-dispatch call")
 }
 
 /// Extracts handlers from a switch statement.
@@ -932,6 +1086,68 @@ fn handlers_from_switch<'a>(
         }
     }
     ensure!(pending.is_empty(), "dispatch cases call no handler");
+    Ok(handlers)
+}
+
+/// Extracts opcode handlers from the literal array an indexed dispatch calls.
+fn indexed_handlers<'a>(
+    script: Script<'a>,
+    functions: &HashMap<SymbolId, &'a Function<'a>>,
+    array: &'a IdentifierReference<'a>,
+) -> Result<HashMap<u8, Handler<'a>>> {
+    let symbol = script
+        .symbol(array)
+        .with_context(|| format!("the handler array {} is global", array.name))?;
+    let arrays = script.nodes.iter().filter_map(|node| {
+        let AstKind::AssignmentExpression(assignment) = node.kind() else {
+            return None;
+        };
+        let AssignmentTarget::AssignmentTargetIdentifier(target) = &assignment.left else {
+            return None;
+        };
+        if script.symbol(target) != Some(symbol) {
+            return None;
+        }
+        match assignment.right.without_parentheses() {
+            Expression::ArrayExpression(array) => Some(&**array),
+            _ => None,
+        }
+    });
+    let array = candidates::exactly_one(arrays, "handler array")?;
+    let mut handlers = HashMap::default();
+    for (index, element) in array.elements.iter().enumerate() {
+        let opcode = u8::try_from(index).context("the handler array has too many entries")?;
+        let expression = match element {
+            ArrayExpressionElement::Elision(_) => continue,
+            ArrayExpressionElement::SpreadElement(_) => {
+                bail!("handler {opcode} spreads another array")
+            }
+            element => element
+                .as_expression()
+                .with_context(|| format!("handler {opcode} is not a function"))?,
+        };
+        let function = match expression {
+            Expression::FunctionExpression(function) => HandlerFunction::Function(function),
+            Expression::ArrowFunctionExpression(arrow) => HandlerFunction::Arrow(arrow),
+            Expression::Identifier(name) => HandlerFunction::Function(
+                script
+                    .symbol(name)
+                    .and_then(|symbol| functions.get(&symbol))
+                    .copied()
+                    .with_context(|| format!("no handler function {}", name.name))?,
+            ),
+            _ => bail!(
+                "handler {opcode} is not a function at {:?}",
+                expression.span()
+            ),
+        };
+        let handler = Handler {
+            function,
+            arguments: vec![Value::Machine],
+        };
+        let previous = handlers.insert(opcode, handler);
+        ensure!(previous.is_none(), "opcode {opcode} has two handlers");
+    }
     Ok(handlers)
 }
 
@@ -1341,20 +1557,23 @@ fn first_switch<'a>(statement: &'a Statement<'a>) -> Option<&'a SwitchStatement<
     }
 }
 
-/// The program runner, installed by
-/// `<global>.<name> = function(p) { return <run>(new <Class>(p), pc, key, []); }`,
-/// or the equivalent arrow function `(p) => <run>(...)`.
+/// A program runner installed directly or produced by a realm factory.
 struct Runner<'ast> {
     /// The global property the runner is installed under. The name is random.
     name: &'ast str,
-    /// The run function.
-    run: &'ast IdentifierReference<'ast>,
-    /// The VM class.
-    class: &'ast IdentifierReference<'ast>,
-    /// Initial program counter from the source.
-    pc: f64,
-    /// Initial dispatch key from the source.
-    key: f64,
+    kind: RunnerKind<'ast>,
+    span: Span,
+}
+
+enum RunnerKind<'ast> {
+    /// `<global>.<name> = function(p) { return <run>(new <Class>(p), pc, key, []); }`.
+    Legacy {
+        run: &'ast IdentifierReference<'ast>,
+        class: &'ast IdentifierReference<'ast>,
+        pc: f64,
+        key: f64,
+    },
+    Realm(Found<'ast>),
 }
 
 impl<'ast> Runner<'ast> {
@@ -1370,7 +1589,24 @@ impl<'ast> Runner<'ast> {
         if let Some(runner) = Self::direct(assignment, name) {
             return Some(runner);
         }
-        Self::factory(script, assignment, name)
+        let mut definitions = script
+            .functions()
+            .filter(|function| assignment.right.span().contains_inclusive(function.span))
+            .filter_map(|function| realm_definition(script, function));
+        if let Some(found) = definitions.next() {
+            if definitions.next().is_some() {
+                return None;
+            }
+            return Some(Self {
+                name,
+                kind: RunnerKind::Realm(found),
+                span: assignment.span,
+            });
+        }
+        if let Some(runner) = Self::factory(script, assignment, name) {
+            return Some(runner);
+        }
+        None
     }
 
     fn direct(assignment: &'ast AssignmentExpression<'ast>, name: &'ast str) -> Option<Self> {
@@ -1414,10 +1650,13 @@ impl<'ast> Runner<'ast> {
         };
         Some(Self {
             name,
-            run,
-            class,
-            pc: pc.value,
-            key: key.value,
+            kind: RunnerKind::Legacy {
+                run,
+                class,
+                pc: pc.value,
+                key: key.value,
+            },
+            span: assignment.span,
         })
     }
 
@@ -1434,19 +1673,13 @@ impl<'ast> Runner<'ast> {
         };
         let body = function.body.as_deref()?;
         let returns = direct_returns(script, body);
-        // Try each return statement (latest first) to find either a nested function
-        // to unwrap further, or a direct runner expression (function/arrow with
-        // `run(new Class(...), pc, key, [])`).
         for returned in returns.iter().rev() {
             let Some(expression) = returned.argument.as_ref() else {
                 continue;
             };
-            // If the return value is itself a runner (function or arrow containing
-            // `run(new Class(...), pc, key, [])`), extract directly.
             if let Some(runner) = Self::factory_direct(expression, name) {
                 return Some(runner);
             }
-            // Otherwise, try to unwrap as a nested function for further traversal.
             if let Some(inner) = factory_function(expression) {
                 return Self::factory_nested(script, inner, name);
             }
@@ -1454,8 +1687,6 @@ impl<'ast> Runner<'ast> {
         None
     }
 
-    /// Extracts runner info from an expression that is a function or arrow
-    /// containing `run(new Class(...), pc, key, [])` directly.
     fn factory_direct(expression: &'ast Expression<'ast>, name: &'ast str) -> Option<Self> {
         fn returned<'body, 'ast>(
             body: &'body FunctionBody<'ast>,
@@ -1495,21 +1726,21 @@ impl<'ast> Runner<'ast> {
         let Expression::Identifier(class) = &machine.callee else {
             return None;
         };
-        // Factory runners require four constructor arguments.
         if machine.arguments.len() != 4 {
             return None;
         }
         Some(Self {
             name,
-            run,
-            class,
-            pc: pc.value,
-            key: key.value,
+            kind: RunnerKind::Legacy {
+                run,
+                class,
+                pc: pc.value,
+                key: key.value,
+            },
+            span: expression.span(),
         })
     }
 
-    /// Unwraps nested function returns (up to four layers) to find a helper
-    /// function, then uses `FactoryMachine` to extract run/class/pc/key.
     fn factory_nested(
         script: Script<'ast>,
         inner: &'ast Function<'ast>,
@@ -1517,7 +1748,6 @@ impl<'ast> Runner<'ast> {
     ) -> Option<Self> {
         let mut returned = inner;
         let mut helper = None;
-        // The outer factory already accounts for one of the four permitted layers.
         for _ in 0..3 {
             let returned_body = returned.body.as_deref()?;
             let factory_return = direct_returns(script, returned_body)
@@ -1525,7 +1755,6 @@ impl<'ast> Runner<'ast> {
                 .rev()
                 .find_map(|returned| returned.argument.as_ref());
             let expression = factory_return?;
-            // Check if this level is itself a direct runner.
             if let Some(runner) = Self::factory_direct(expression, name) {
                 return Some(runner);
             }
@@ -1554,11 +1783,255 @@ impl<'ast> Runner<'ast> {
         };
         Some(Self {
             name,
-            run,
-            class,
-            pc,
-            key,
+            kind: RunnerKind::Legacy {
+                run,
+                class,
+                pc,
+                key,
+            },
+            span: inner.span,
         })
+    }
+}
+
+/// Finds the VM body, class, run function, and entry in a realm factory.
+fn realm_definition<'a>(script: Script<'a>, function: &'a Function<'a>) -> Option<Found<'a>> {
+    let body = function.body.as_deref()?;
+    let functions = functions(&body.statements);
+    let mut definitions = body.statements.iter().filter_map(|statement| {
+        let Statement::ClassDeclaration(class) = statement else {
+            return None;
+        };
+        let class_symbol = class.id.as_ref()?.symbol_id();
+        functions.values().find_map(|start| {
+            let (run, pc, key) = realm_start(script, &functions, class_symbol, start)?;
+            Some((class, start, run, pc, key))
+        })
+    });
+    let (class, start, run, pc, key) = definitions.next()?;
+    if definitions.next().is_some() || !realm_factory(script, body, start)? {
+        return None;
+    }
+    Some(Found {
+        body,
+        class,
+        run,
+        entry: Position::new(convert::position(pc)?, convert::byte(key)?),
+        arguments: realm_arguments(script, function).unwrap_or_default(),
+    })
+}
+
+/// Recovers the arguments the enclosing factory is invoked with.
+fn realm_arguments<'a>(
+    script: Script<'a>,
+    function: &'a Function<'a>,
+) -> Option<Vec<(Binding<'a>, &'a Expression<'a>)>> {
+    let body = function.body.as_deref()?;
+    let outer = script
+        .nodes
+        .ancestor_kinds(body.node_id.get())
+        .find_map(|kind| match kind {
+            AstKind::Function(outer) if !ptr::eq(outer, function) => Some(outer),
+            _ => None,
+        })?;
+    let call = script
+        .nodes
+        .ancestor_kinds(outer.body.as_deref()?.node_id.get())
+        .find_map(|kind| match kind {
+            AstKind::CallExpression(call) => Some(call),
+            _ => None,
+        })?;
+    let parameters = parameters(&outer.params)?;
+    if parameters.len() != call.arguments.len() {
+        return None;
+    }
+    parameters
+        .into_iter()
+        .zip(&call.arguments)
+        .map(|(parameter, argument)| {
+            Some((
+                Binding::Symbol(parameter.symbol_id()),
+                ast::argument_expression(argument),
+            ))
+        })
+        .collect()
+}
+
+/// Finds a function that constructs `class` and calls a four-parameter run function with it.
+fn realm_start<'a>(
+    script: Script<'a>,
+    functions: &HashMap<SymbolId, &'a Function<'a>>,
+    class: SymbolId,
+    function: &'a Function<'a>,
+) -> Option<(&'a Function<'a>, f64, f64)> {
+    let mut found = RealmStart {
+        script,
+        functions,
+        class,
+        machines: Vec::new(),
+        found: None,
+    };
+    found.visit_function(function, ScopeFlags::Function);
+    let (run, pc, key) = found.found?;
+    let run = forwarded_run(script, functions, run).unwrap_or(run);
+    Some((run, pc, key))
+}
+
+/// Follows a realm wrapper that forwards all four run arguments unchanged.
+fn forwarded_run<'a>(
+    script: Script<'a>,
+    functions: &HashMap<SymbolId, &'a Function<'a>>,
+    run: &'a Function<'a>,
+) -> Option<&'a Function<'a>> {
+    struct Forwarded<'functions, 'a> {
+        script: Script<'a>,
+        functions: &'functions HashMap<SymbolId, &'a Function<'a>>,
+        parameters: Vec<SymbolId>,
+        found: Option<&'a Function<'a>>,
+    }
+    impl<'a> Visit<'a> for Forwarded<'_, 'a> {
+        fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+            if self.found.is_none()
+                && let Expression::Identifier(callee) = &call.callee
+                && let Some(symbol) = self.script.symbol(callee)
+                && let Some(&function) = self.functions.get(&symbol)
+                && call.arguments.len() == self.parameters.len()
+                && call
+                    .arguments
+                    .iter()
+                    .zip(&self.parameters)
+                    .all(|(argument, parameter)| {
+                        self.script
+                            .refers_to(ast::argument_expression(argument), *parameter)
+                    })
+            {
+                self.found = Some(function);
+            }
+            walk::walk_call_expression(self, call);
+        }
+    }
+    let parameters = parameters(&run.params)?
+        .into_iter()
+        .map(|parameter| parameter.symbol_id())
+        .collect::<Vec<_>>();
+    let mut forwarded = Forwarded {
+        script,
+        functions,
+        parameters,
+        found: None,
+    };
+    forwarded.visit_function(run, ScopeFlags::Function);
+    forwarded.found.filter(|function| !ptr::eq(*function, run))
+}
+
+struct RealmStart<'functions, 'a> {
+    script: Script<'a>,
+    functions: &'functions HashMap<SymbolId, &'a Function<'a>>,
+    class: SymbolId,
+    machines: Vec<Binding<'a>>,
+    found: Option<(&'a Function<'a>, f64, f64)>,
+}
+
+impl<'a> Visit<'a> for RealmStart<'_, 'a> {
+    fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
+        if let AssignmentTarget::AssignmentTargetIdentifier(name) = &assignment.left
+            && let Expression::NewExpression(machine) = assignment.right.without_parentheses()
+            && machine.arguments.len() == 4
+            && matches!(&machine.callee, Expression::Identifier(class)
+                if self.script.symbol(class) == Some(self.class))
+        {
+            self.machines.push(self.script.binding(name));
+        }
+        walk::walk_assignment_expression(self, assignment);
+    }
+
+    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        if self.found.is_none()
+            && let Expression::Identifier(callee) = &call.callee
+            && let Some(symbol) = self.script.symbol(callee)
+            && let Some(&run) = self.functions.get(&symbol)
+            && let [machine, pc, key, _] = &call.arguments[..]
+            && matches!(ast::argument_expression(machine), Expression::Identifier(machine)
+                if self.machines.contains(&self.script.binding(machine)))
+            && let (Expression::NumericLiteral(pc), Expression::NumericLiteral(key)) =
+                (ast::argument_expression(pc), ast::argument_expression(key))
+        {
+            self.found = Some((run, pc.value, key.value));
+        }
+        walk::walk_call_expression(self, call);
+    }
+}
+
+/// Whether `body` contains the two-parameter closure that invokes the five-parameter starter.
+fn realm_factory<'a>(
+    script: Script<'a>,
+    body: &'a FunctionBody<'a>,
+    start: &'a Function<'a>,
+) -> Option<bool> {
+    let start = start.id.as_ref()?.symbol_id();
+    Some(script.functions().any(|function| {
+        if !body.span.contains_inclusive(function.span) || parameter_count(&function.params) != 2 {
+            return false;
+        }
+        let Some(function_body) = function.body.as_deref() else {
+            return false;
+        };
+        let [Statement::ReturnStatement(returned)] = &function_body.statements[..] else {
+            return false;
+        };
+        let Some(argument) = &returned.argument else {
+            return false;
+        };
+        // Direct form: `start(p, g, r, b, extra)` — callee is the starter identifier.
+        if let Some((callee, arguments)) = ast::direct_call(argument)
+            && script.symbol(callee) == Some(start)
+            && arguments.len() == 5
+        {
+            return parameters(&function.params).is_some_and(|parameters| {
+                parameters
+                    .iter()
+                    .zip(&arguments[..2])
+                    .all(|(parameter, argument)| {
+                        script.refers_to(ast::argument_expression(argument), parameter.symbol_id())
+                    })
+            });
+        }
+        // Forwarded-starter form: `(..., f7[0])(pV, fs, fG, fP, f5, fQ)` — callee is a
+        // computed/sequence expression, arguments[0] is an identifier (the starter's first
+        // argument), and arguments[1]/[2] forward the wrapper's two formal parameters.
+        if let Expression::CallExpression(call) = argument.without_parentheses()
+            && call.arguments.len() == 5
+        {
+            let first_arg = ast::argument_expression(&call.arguments[0]);
+            if matches!(first_arg, Expression::Identifier(_)) {
+                // The callee must not be a plain identifier (that's the direct form).
+                let is_computed =
+                    !matches!(call.callee.without_parentheses(), Expression::Identifier(_));
+                if is_computed {
+                    return parameters(&function.params).is_some_and(|parameters| {
+                        parameters
+                            .iter()
+                            .zip(&call.arguments[1..3])
+                            .all(|(parameter, argument)| {
+                                script.refers_to(
+                                    ast::argument_expression(argument),
+                                    parameter.symbol_id(),
+                                )
+                            })
+                    });
+                }
+            }
+        }
+        false
+    }))
+}
+
+/// Unwraps an expression to find a function expression, following call callee chains.
+fn factory_function<'a>(expression: &'a Expression<'a>) -> Option<&'a Function<'a>> {
+    match expression.without_parentheses() {
+        Expression::FunctionExpression(function) => Some(function),
+        Expression::CallExpression(call) => factory_function(&call.callee),
+        _ => None,
     }
 }
 
@@ -1593,15 +2066,6 @@ impl<'a> Visit<'a> for FactoryMachine<'a> {
             self.classes.push(callee);
         }
         walk::walk_new_expression(self, new);
-    }
-}
-
-/// Unwraps an expression to find a function expression, following call callee chains.
-fn factory_function<'a>(expression: &'a Expression<'a>) -> Option<&'a Function<'a>> {
-    match expression.without_parentheses() {
-        Expression::FunctionExpression(function) => Some(function),
-        Expression::CallExpression(call) => factory_function(&call.callee),
-        _ => None,
     }
 }
 
@@ -1843,15 +2307,33 @@ pub(crate) fn runner_shape_summary(script: Script<'_>) -> String {
     )
 }
 
-/// Every program runner the script installs.
+/// Every program runner the script installs. When an outer helper contains the runner's
+/// assignment, only the innermost assignment installs the callable runner itself.
 fn runners<'a>(script: Script<'a>) -> impl Iterator<Item = Runner<'a>> {
-    script
+    let candidates = script
         .nodes
         .iter()
         .filter_map(move |node| match node.kind() {
             AstKind::AssignmentExpression(assignment) => Runner::installed_by(script, assignment),
             _ => None,
-        })
+        });
+    let mut unique = Vec::new();
+    for runner in candidates {
+        let RunnerKind::Realm(found) = &runner.kind else {
+            unique.push(runner);
+            continue;
+        };
+        if let Some(index) = unique.iter().position(|other| {
+            matches!(&other.kind, RunnerKind::Realm(other) if ptr::eq(found.body, other.body))
+        }) {
+            if runner.span.start > unique[index].span.start {
+                unique[index] = runner;
+            }
+        } else {
+            unique.push(runner);
+        }
+    }
+    unique.into_iter()
 }
 
 /// Returns the installed program runner's name if exactly one exists (see [`Runner`]).
@@ -2512,6 +2994,7 @@ mod tests {
         let dispatch = DispatchLoop {
             function: dispatch,
             arguments: vec![Argument::Machine],
+            members: Members::default(),
         };
         let mut opcodes = handlers(script, &functions, &dispatch)?
             .into_keys()
@@ -2536,6 +3019,7 @@ mod tests {
         let dispatch = DispatchLoop {
             function: dispatch,
             arguments: vec![Argument::Machine],
+            members: Members::default(),
         };
         let handlers = handlers(script, &functions, &dispatch).unwrap();
         inspect(&handlers)
@@ -2954,6 +3438,7 @@ mod tests {
         let dispatch = DispatchLoop {
             function: dispatch,
             arguments: vec![Argument::Machine],
+            members: Members::default(),
         };
         let mut opcodes = handlers(script, &functions, &dispatch)?
             .into_keys()
@@ -2978,6 +3463,7 @@ mod tests {
         let dispatch = DispatchLoop {
             function: dispatch,
             arguments: vec![Argument::Machine],
+            members: Members::default(),
         };
         let handlers = handlers(script, &functions, &dispatch).unwrap();
         inspect(&handlers)
@@ -3565,6 +4051,390 @@ mod tests {
         assert!(
             result.is_err(),
             "initialized table with reassignment must be rejected: {source}"
+        );
+    }
+
+    #[test]
+    fn finds_a_runner_installed_through_a_realm_factory() {
+        let source = r#"
+            var pk;
+            O._helper = (function() {
+            pk = O._realmRunner = (function(realm, bridge, names) {
+                return (function() {
+                    var handlers;
+                    handlers = [noop, , (m) => {}];
+                    function noop(m) {}
+                    class M {}
+                    function cells(m) { return []; }
+                    function run(m, pc, key, cells) { return execute(m, pc, key, cells); }
+                    function execute(m, pc, key, cells) {
+                        var registers, cellIndex, program;
+                        registers = m.i;
+                        cellIndex = m.o;
+                        program = m.da;
+                        write(registers, cellIndex, cells);
+                        program = read(registers, program);
+                        return dispatch(m, registers, [], program);
+                    }
+                    function read(registers, index) {}
+                    function write(registers, index, value) {}
+                    function dispatch(m, registers, stack, program) {
+                        while (stack.length !== 0) {
+                            var opcode;
+                            opcode = 1;
+                            (0, handlers[opcode])(m);
+                        }
+                    }
+                    function start(p, g, r, b, extra) {
+                        var m;
+                        m = new M(p, g, r, b);
+                        m.extra = extra;
+                        try {
+                            let result = b[29](m.S, () => run(m, 0, 218, cells(m)));
+                            return result;
+                        } finally {}
+                    }
+                    return function(r, b) {
+                        return function(p, g) {
+                            return start(p, g, r, b, null);
+                        };
+                    };
+                })()(realm, bridge);
+            })(realm, bridge, names);
+            return {};
+            })();
+        "#;
+        let parsed = ParsedScript::parse("t", source).expect("test script must parse");
+        let script = parsed.script();
+        let found = find(script).expect("expected the factory-installed VM");
+        assert_eq!(found.entry, Position::new(0, 218));
+        assert_eq!(found.run.id.as_ref().unwrap().name, "execute");
+        assert_eq!(found.arguments.len(), 3);
+        assert!(
+            matches!(found.arguments[2].1, Expression::Identifier(name) if name.name == "names")
+        );
+        let declarations = functions(&found.body.statements);
+        let run = run_function(script, &declarations, found.run)
+            .expect("expected the array-dispatch run layout");
+        assert_eq!(run.dispatch.function.id.as_ref().unwrap().name, "dispatch");
+        let handler_map = handlers(script, &declarations, &run.dispatch)
+            .expect("expected handlers from the array");
+        assert_eq!(handler_map.len(), 2);
+        assert!(
+            matches!(handler_map[&0].function, HandlerFunction::Function(function)
+            if function.id.as_ref().unwrap().name == "noop")
+        );
+        assert!(!handler_map.contains_key(&1));
+        assert!(matches!(
+            handler_map[&2].function,
+            HandlerFunction::Arrow(_)
+        ));
+        assert_eq!(runner_name(script).as_deref(), Some("_realmRunner"));
+    }
+
+    #[test]
+    fn a_bare_return_is_not_a_realm_factory() {
+        let parsed = ParsedScript::parse(
+            "t",
+            "function outer() { function start(p, g, r, b, extra) {} return function(r, b) { return; }; }",
+        )
+        .expect("test script must parse");
+        let script = parsed.script();
+        let Statement::FunctionDeclaration(outer) = &script.program.body[0] else {
+            panic!("expected the outer function");
+        };
+        let body = outer
+            .body
+            .as_deref()
+            .expect("the outer function has a body");
+        let Statement::FunctionDeclaration(start) = &body.statements[0] else {
+            panic!("expected the starter");
+        };
+        assert_eq!(realm_factory(script, body, start), Some(false));
+    }
+
+    #[test]
+    fn forwarded_starter_realm_factory_direct() {
+        // Direct test of realm_factory with the forwarded-starter pattern.
+        // The wrapper `function(p, g)` forwards p/g as arguments[1]/[2].
+        // arguments[0] is an identifier (the starter's first argument).
+        let source = r#"
+            function outer() {
+                function start(p, g, r, b, extra) {}
+                var f7 = [start];
+                return function(r, b) {
+                    return function(p, g) {
+                        return (0, f7[0])(r, p, g, b, null);
+                    };
+                };
+            }
+        "#;
+        let parsed = ParsedScript::parse("t", source).expect("test script must parse");
+        let script = parsed.script();
+        let Statement::FunctionDeclaration(outer) = &script.program.body[0] else {
+            panic!("expected the outer function");
+        };
+        let body = outer
+            .body
+            .as_deref()
+            .expect("the outer function has a body");
+        let Statement::FunctionDeclaration(start) = &body.statements[0] else {
+            panic!("expected the starter");
+        };
+        assert_eq!(realm_factory(script, body, start), Some(true));
+    }
+
+    #[test]
+    fn forwarded_starter_realm_factory() {
+        // The wrapper returns `(..., f7[0])(pV, fs, fG, fP, f5, fQ)` where pV is the
+        // starter's first argument and fs/fG forward the wrapper's two formal parameters.
+        let source = r#"
+            var pk;
+            O._helper = (function() {
+            pk = O._realmRunner = (function(realm, bridge, names) {
+                return (function() {
+                    var handlers;
+                    handlers = [noop, , (m) => {}];
+                    function noop(m) {}
+                    class M {}
+                    function cells(m) { return []; }
+                    function run(m, pc, key, cells) { return execute(m, pc, key, cells); }
+                    function execute(m, pc, key, cells) {
+                        var registers, cellIndex, program;
+                        registers = m.i;
+                        cellIndex = m.o;
+                        program = m.da;
+                        write(registers, cellIndex, cells);
+                        program = read(registers, program);
+                        return dispatch(m, registers, [], program);
+                    }
+                    function read(registers, index) {}
+                    function write(registers, index, value) {}
+                    function dispatch(m, registers, stack, program) {
+                        while (stack.length !== 0) {
+                            var opcode;
+                            opcode = 1;
+                            (0, handlers[opcode])(m);
+                        }
+                    }
+                    function start(p, g, r, b, extra) {
+                        var m;
+                        m = new M(p, g, r, b);
+                        m.extra = extra;
+                        try {
+                            let result = b[29](m.S, () => run(m, 0, 218, cells(m)));
+                            return result;
+                        } finally {}
+                    }
+                    var f7 = [start];
+                    return function(r, b) {
+                        return function(p, g) {
+                            return (0, f7[0])(r, p, g, b, null);
+                        };
+                    };
+                })()(realm, bridge);
+            })(realm, bridge, names);
+            return {};
+            })();
+        "#;
+        let parsed = ParsedScript::parse("t", source).expect("test script must parse");
+        let script = parsed.script();
+        let found = find(script).expect("expected the forwarded-starter factory VM");
+        assert_eq!(found.entry, Position::new(0, 218));
+        assert_eq!(found.run.id.as_ref().unwrap().name, "execute");
+        assert_eq!(runner_name(script).as_deref(), Some("_realmRunner"));
+    }
+
+    #[test]
+    fn forwarded_starter_rejects_wrong_forwarding() {
+        // The wrapper forwards arguments in wrong order — should not match.
+        let source = r#"
+            function outer() {
+                function start(p, g, r, b, extra) {}
+                var f7 = [start];
+                return function(r, b) {
+                    return function(p, g) {
+                        return (0, f7[0])(p, r, g, b, null);
+                    };
+                };
+            }
+        "#;
+        let parsed = ParsedScript::parse("t", source).expect("test script must parse");
+        let script = parsed.script();
+        let Statement::FunctionDeclaration(outer) = &script.program.body[0] else {
+            panic!("expected the outer function");
+        };
+        let body = outer
+            .body
+            .as_deref()
+            .expect("the outer function has a body");
+        let Statement::FunctionDeclaration(start) = &body.statements[0] else {
+            panic!("expected the starter");
+        };
+        assert_eq!(realm_factory(script, body, start), Some(false));
+    }
+
+    #[test]
+    fn forwarded_starter_rejects_non_starter_first_arg() {
+        // arguments[0] is not an identifier — should not match.
+        let source = r#"
+            function outer() {
+                function start(p, g, r, b, extra) {}
+                var f7 = [start];
+                return function(r, b) {
+                    return function(p, g) {
+                        return (0, f7[0])(42, p, g, b, null);
+                    };
+                };
+            }
+        "#;
+        let parsed = ParsedScript::parse("t", source).expect("test script must parse");
+        let script = parsed.script();
+        let Statement::FunctionDeclaration(outer) = &script.program.body[0] else {
+            panic!("expected the outer function");
+        };
+        let body = outer
+            .body
+            .as_deref()
+            .expect("the outer function has a body");
+        let Statement::FunctionDeclaration(start) = &body.statements[0] else {
+            panic!("expected the starter");
+        };
+        assert_eq!(realm_factory(script, body, start), Some(false));
+    }
+
+    #[test]
+    fn definition_from_script_on_forwarded_starter_fixture() {
+        // End-to-end: Definition::from_script on a forwarded-starter realm factory.
+        // The fixture uses no elisions so Dispatch::from_loop's resolve_table_array accepts it.
+        let source = r#"
+            var pk;
+            O._helper = (function() {
+            pk = O._realmRunner = (function(realm, bridge, names) {
+                return (function() {
+                    var handlers;
+                    handlers = [noop, (m) => {}];
+                    function noop(m) {}
+                    class M {}
+                    function cells(m) { return []; }
+                    function run(m, pc, key, cells) { return execute(m, pc, key, cells); }
+                    function execute(m, pc, key, cells) {
+                        var registers, cellIndex, program;
+                        registers = m.i;
+                        cellIndex = m.o;
+                        program = m.da;
+                        write(registers, cellIndex, cells);
+                        program = read(registers, program);
+                        return dispatch(m, registers, [], program);
+                    }
+                    function read(registers, index) {}
+                    function write(registers, index, value) {}
+                    function dispatch(m, registers, stack, program) {
+                        while (stack.length !== 0) {
+                            var opcode;
+                            opcode = 1;
+                            (0, handlers[opcode])(m);
+                        }
+                    }
+                    function start(p, g, r, b, extra) {
+                        var m;
+                        m = new M(p, g, r, b);
+                        m.extra = extra;
+                        try {
+                            let result = b[29](m.S, () => run(m, 0, 218, cells(m)));
+                            return result;
+                        } finally {}
+                    }
+                    var f7 = [start];
+                    return function(r, b) {
+                        return function(p, g) {
+                            return (0, f7[0])(r, p, g, b, null);
+                        };
+                    };
+                })()(realm, bridge);
+            })(realm, bridge, names);
+            return {};
+            })();
+        "#;
+        let parsed = ParsedScript::parse("t", source).expect("test script must parse");
+        let definition = crate::vm::Definition::from_script(parsed.script())
+            .expect("forwarded-starter fixture must produce a definition");
+        assert_eq!(definition.run.dispatch.function.id.as_ref().unwrap().name, "dispatch");
+    }
+
+    #[test]
+    fn realm_indexed_handlers_skip_elisions_but_legacy_array_rejects() {
+        // Realm dispatch (indexed handlers) skips deferred elisions.
+        // Legacy dispatch (array handlers) rejects elisions.
+        let realm_source = r#"
+            var pk;
+            O._helper = (function() {
+            pk = O._realmRunner = (function(realm, bridge, names) {
+                return (function() {
+                    var handlers;
+                    handlers = [noop, , (m) => {}];
+                    function noop(m) {}
+                    class M {}
+                    function cells(m) { return []; }
+                    function run(m, pc, key, cells) { return execute(m, pc, key, cells); }
+                    function execute(m, pc, key, cells) {
+                        var registers, cellIndex, program;
+                        registers = m.i;
+                        cellIndex = m.o;
+                        program = m.da;
+                        write(registers, cellIndex, cells);
+                        program = read(registers, program);
+                        return dispatch(m, registers, [], program);
+                    }
+                    function read(registers, index) {}
+                    function write(registers, index, value) {}
+                    function dispatch(m, registers, stack, program) {
+                        while (stack.length !== 0) {
+                            var opcode;
+                            opcode = 1;
+                            (0, handlers[opcode])(m);
+                        }
+                    }
+                    function start(p, g, r, b, extra) {
+                        var m;
+                        m = new M(p, g, r, b);
+                        m.extra = extra;
+                        try {
+                            let result = b[29](m.S, () => run(m, 0, 218, cells(m)));
+                            return result;
+                        } finally {}
+                    }
+                    return function(r, b) {
+                        return function(p, g) {
+                            return start(p, g, r, b, null);
+                        };
+                    };
+                })()(realm, bridge);
+            })(realm, bridge, names);
+            return {};
+            })();
+        "#;
+        let parsed = ParsedScript::parse("t", realm_source).expect("realm script must parse");
+        let script = parsed.script();
+        let found = find(script).expect("expected the realm factory VM");
+        let declarations = functions(&found.body.statements);
+        let run = run_function(script, &declarations, found.run)
+            .expect("expected the realm run layout");
+        assert!(run.members.is_realm(), "realm run must have realm members");
+        let handler_map = handlers(script, &declarations, &run.dispatch)
+            .expect("realm indexed handlers must skip elisions");
+        assert_eq!(handler_map.len(), 2);
+        assert!(!handler_map.contains_key(&1));
+
+        // Legacy array-dispatch rejects elisions.
+        let legacy_source = deferred_array_dispatch_source(
+            "[handlerA, , handlerC]",
+            "for (;;) { (0, IY[pc])(m); }",
+        );
+        let result = extract_array_handlers_from(&legacy_source);
+        assert!(
+            result.is_err(),
+            "legacy array dispatch must reject elisions: {legacy_source}"
         );
     }
 }

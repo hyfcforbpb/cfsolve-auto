@@ -90,15 +90,7 @@ impl<'a> Dispatch<'a> {
                     _ => None,
                 })
         {
-            return Self::from_switch(
-                script,
-                dispatch,
-                function,
-                body,
-                statements,
-                at,
-                switch,
-            );
+            return Self::from_switch(script, dispatch, function, body, statements, at, switch);
         }
 
         // Fallback: array-dispatch via computed table call `(0, IY[pc])(m)`.
@@ -250,6 +242,7 @@ fn is_negative<'a>(test: &Expression<'a>, is_opcode: impl Fn(&Expression<'a>) ->
 mod tests {
     use super::*;
     use crate::js::ast::ParsedScript;
+    use crate::vm::registers::Members;
     use oxc::ast::AstKind;
 
     fn declared_dispatch<'a>(script: Script<'a>) -> &'a Function<'a> {
@@ -282,6 +275,7 @@ mod tests {
             &DispatchLoop {
                 function,
                 arguments: vec![Argument::Machine],
+                members: Members::default(),
             },
         )
         .unwrap();
@@ -308,6 +302,7 @@ mod tests {
             &DispatchLoop {
                 function,
                 arguments: vec![Argument::Machine],
+                members: Members::default(),
             },
         )
         .unwrap();
@@ -331,6 +326,7 @@ mod tests {
             &DispatchLoop {
                 function,
                 arguments: vec![Argument::Machine],
+                members: Members::default(),
             },
         )
         .unwrap();
@@ -352,6 +348,7 @@ mod tests {
             &DispatchLoop {
                 function,
                 arguments: vec![Argument::Machine],
+                members: Members::default(),
             },
         )
         .unwrap();
@@ -375,6 +372,7 @@ mod tests {
             &DispatchLoop {
                 function,
                 arguments: vec![Argument::Machine],
+                members: Members::default(),
             },
         );
         assert!(
@@ -398,6 +396,7 @@ mod tests {
             &DispatchLoop {
                 function,
                 arguments: vec![Argument::Machine],
+                members: Members::default(),
             },
         )
         .unwrap();
@@ -424,6 +423,7 @@ mod tests {
             &DispatchLoop {
                 function,
                 arguments: vec![Argument::Machine],
+                members: Members::default(),
             },
         )
         .unwrap();
@@ -445,6 +445,7 @@ mod tests {
             &DispatchLoop {
                 function,
                 arguments: vec![Argument::Machine],
+                members: Members::default(),
             },
         );
         assert!(result.is_err(), "non-identifier index should fail");
@@ -465,6 +466,7 @@ mod tests {
             &DispatchLoop {
                 function,
                 arguments: vec![Argument::Machine],
+                members: Members::default(),
             },
         )
         .unwrap();
@@ -487,6 +489,7 @@ mod tests {
             &DispatchLoop {
                 function,
                 arguments: vec![Argument::Machine],
+                members: Members::default(),
             },
         );
         assert!(result.is_err(), "dispatch without loop should fail");
@@ -507,6 +510,7 @@ mod tests {
             &DispatchLoop {
                 function,
                 arguments: vec![Argument::Machine],
+                members: Members::default(),
             },
         )
         .unwrap();
@@ -529,6 +533,7 @@ mod tests {
             &DispatchLoop {
                 function,
                 arguments: vec![Argument::Machine],
+                members: Members::default(),
             },
         )
         .expect("a temporary negative index is a decoding concern, not an extraction error");
@@ -553,6 +558,7 @@ mod tests {
                 &DispatchLoop {
                     function,
                     arguments: vec![Argument::Machine],
+                    members: Members::default(),
                 },
             );
             assert!(result.is_err(), "invalid dispatch site must fail: {source}");
@@ -572,6 +578,7 @@ mod tests {
                 &DispatchLoop {
                     function,
                     arguments: vec![Argument::Machine],
+                    members: Members::default(),
                 },
             );
             assert!(result.is_err(), "invalid table must fail: {source}");
@@ -592,6 +599,7 @@ mod tests {
             &DispatchLoop {
                 function,
                 arguments: vec![Argument::Machine],
+                members: Members::default(),
             },
         )
         .expect("reading a local sequence prefix has no side effects");
@@ -614,6 +622,7 @@ mod tests {
             &DispatchLoop {
                 function,
                 arguments: vec![Argument::Machine],
+                members: Members::default(),
             },
         )
         .unwrap();

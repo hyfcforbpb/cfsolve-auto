@@ -316,6 +316,7 @@ mod tests {
     use crate::js::ast::ParsedScript;
     use crate::vm::extract::{self, Argument, DispatchLoop};
     use crate::vm::output::Exit;
+    use crate::vm::registers::Members;
     use crate::vm::session::Layout;
     use oxc::ast::AstKind;
 
@@ -332,6 +333,7 @@ mod tests {
             key: 241,
             program: 242,
             cells: 243,
+            special: 0,
         };
         let program = [];
         let fields = HashMap::default();
@@ -387,6 +389,7 @@ mod tests {
             key: 241,
             program: 242,
             cells: 243,
+            special: 0,
         };
         let program = [];
         let fields = HashMap::default();
@@ -410,7 +413,10 @@ mod tests {
                 let ways = explore(&invocation).expect("the arrow handler has one feasible path");
                 assert!(ways.faults.is_empty(), "{:?}", ways.faults);
                 assert_eq!(ways.taken.len(), 1);
-                assert_eq!(ways.taken[0].fields.get("answer").unwrap().number(), Some(23.0));
+                assert_eq!(
+                    ways.taken[0].fields.get("answer").unwrap().number(),
+                    Some(23.0)
+                );
             }
         }
     }
@@ -422,6 +428,7 @@ mod tests {
                 .find(|function| function.id.as_ref().is_some_and(|id| id.name == "dispatch"))
                 .expect("the dispatch function is declared"),
             arguments: vec![Argument::Machine],
+            members: Members::default(),
         }
     }
 
@@ -458,6 +465,7 @@ mod tests {
             key: 241,
             program: 242,
             cells: 243,
+            special: 0,
         };
         session
     }
@@ -484,8 +492,10 @@ mod tests {
         let fields = HashMap::from_iter([("r".into(), Value::Registers)]);
         let decrypted = Decrypted::default();
         let session = branching_session(script);
-        let ways = explore(&branching_invocation(&session, handler, &fields, &decrypted))
-            .expect("128 equivalent decision combinations stay bounded");
+        let ways = explore(&branching_invocation(
+            &session, handler, &fields, &decrypted,
+        ))
+        .expect("128 equivalent decision combinations stay bounded");
         assert_eq!(ways.taken.len(), 1, "{:?}", ways.faults);
         assert_eq!(ways.taken[0].path.exit, Exit::Next { pc: 41, key: 9 });
     }
@@ -513,7 +523,10 @@ mod tests {
         let decrypted = Decrypted::default();
         let session = branching_session(script);
         assert!(
-            explore(&branching_invocation(&session, handler, &fields, &decrypted)).is_none()
+            explore(&branching_invocation(
+                &session, handler, &fields, &decrypted
+            ))
+            .is_none()
         );
     }
 
