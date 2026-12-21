@@ -261,10 +261,10 @@ struct Locals<'a> {
     sources: HashMap<Binding<'a>, Source>,
 }
 
-/// Tracks assignments in `run(machine, pc, key, cells)`, including copies of register fields and
-/// indices, program counter and key setup, storing the cells argument in its register, reading
-/// the program register, and calling dispatch loops. An unsupported assignment clears the known
-/// value of its local.
+/// Tracks assignments in `run(machine, pc, key, cells)` or the realm's pc-first five-parameter
+/// form, including copies of register fields and indices, program counter and key setup, storing
+/// the cells argument in its register, reading the program register, and calling dispatch loops.
+/// An unsupported assignment clears the known value of its local.
 pub(super) fn run_function<'a>(
     script: Script<'a>,
     functions: &HashMap<SymbolId, &'a Function<'a>>,
@@ -274,10 +274,12 @@ pub(super) fn run_function<'a>(
         .body
         .as_deref()
         .context("the run function has no body")?;
-    let machine = parameter(&run.params, 0)
+    let machine_index = usize::from(run.params.items.len() == 5);
+    let machine = parameter(&run.params, machine_index)
         .context("the run function takes no machine")?
         .symbol_id();
-    let sources = (1..run.params.items.len())
+    let sources = (0..run.params.items.len())
+        .filter(|index| *index != machine_index)
         .filter_map(|index| {
             let name = parameter(&run.params, index)?;
             Some((Binding::Symbol(name.symbol_id()), Source::Parameter(index)))
@@ -821,7 +823,10 @@ pub(crate) fn indexed_dispatch<'a>(
     let symbol = script.symbol(found.array)?;
     let declaration = script.scoping.symbol_declaration(symbol);
     // The array must not be declared in the dispatch function itself.
-    if function.span().contains_inclusive(script.nodes.kind(declaration).span()) {
+    if function
+        .span()
+        .contains_inclusive(script.nodes.kind(declaration).span())
+    {
         return None;
     }
     let has_assignment = script.nodes.iter().any(|node| {
@@ -834,7 +839,10 @@ pub(crate) fn indexed_dispatch<'a>(
         if script.symbol(target) != Some(symbol) {
             return false;
         }
-        matches!(assignment.right.without_parentheses(), Expression::ArrayExpression(_))
+        matches!(
+            assignment.right.without_parentheses(),
+            Expression::ArrayExpression(_)
+        )
     });
     has_assignment.then_some(found)
 }
@@ -1857,7 +1865,7 @@ fn realm_arguments<'a>(
         .collect()
 }
 
-/// Finds a function that constructs `class` and calls a four-parameter run function with it.
+/// Finds a function that constructs `class` and calls a legacy or pc-first realm run function.
 fn realm_start<'a>(
     script: Script<'a>,
     functions: &HashMap<SymbolId, &'a Function<'a>>,
@@ -1877,7 +1885,7 @@ fn realm_start<'a>(
     Some((run, pc, key))
 }
 
-/// Follows a realm wrapper that forwards all four run arguments unchanged.
+/// Follows a realm wrapper that forwards all run arguments unchanged.
 fn forwarded_run<'a>(
     script: Script<'a>,
     functions: &HashMap<SymbolId, &'a Function<'a>>,
@@ -1936,12 +1944,12 @@ impl<'a> Visit<'a> for RealmStart<'_, 'a> {
     fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
         let machine = match &assignment.left {
             AssignmentTarget::AssignmentTargetIdentifier(name) => Some(self.script.binding(name)),
-            target => target
-                .as_member_expression()
-                .and_then(|member| match member.object().without_parentheses() {
+            target => target.as_member_expression().and_then(|member| {
+                match member.object().without_parentheses() {
                     Expression::Identifier(object) => Some(self.script.binding(object)),
                     _ => None,
-                }),
+                }
+            }),
         };
         if let Some(machine_binding) = machine
             && let Expression::NewExpression(new) = assignment.right.without_parentheses()
@@ -1959,15 +1967,19 @@ impl<'a> Visit<'a> for RealmStart<'_, 'a> {
             && let Expression::Identifier(callee) = &call.callee
             && let Some(symbol) = self.script.symbol(callee)
             && let Some(&run) = self.functions.get(&symbol)
-            && let [machine, pc, key, _] = &call.arguments[..]
+            && let Some((pc, machine, key)) = (match (&call.arguments[..], run.params.items.len()) {
+                ([machine, pc, key, _], 4) => Some((pc, machine, key)),
+                ([pc, machine, key, _, _], 5) => Some((pc, machine, key)),
+                _ => None,
+            })
             && let Some(machine) = (match ast::argument_expression(machine).without_parentheses() {
                 Expression::Identifier(machine) => Some(self.script.binding(machine)),
-                expression => expression
-                    .as_member_expression()
-                    .and_then(|member| match member.object().without_parentheses() {
+                expression => expression.as_member_expression().and_then(|member| {
+                    match member.object().without_parentheses() {
                         Expression::Identifier(object) => Some(self.script.binding(object)),
                         _ => None,
-                    }),
+                    }
+                }),
             })
             && self.machines.contains(&machine)
             && let (Some(pc), Some(key)) = (
@@ -4381,7 +4393,10 @@ mod tests {
         let definition = crate::vm::Definition::from_script(parsed.script())
             .expect("forwarded-starter fixture must produce a definition");
         assert_eq!(definition.entry, Position::new(0, 218));
-        assert_eq!(definition.run.dispatch.function.id.as_ref().unwrap().name, "dispatch");
+        assert_eq!(
+            definition.run.dispatch.function.id.as_ref().unwrap().name,
+            "dispatch"
+        );
     }
 
     #[test]
@@ -4403,7 +4418,10 @@ mod tests {
             let Statement::FunctionDeclaration(outer) = &script.program.body[0] else {
                 panic!("expected the outer function");
             };
-            let body = outer.body.as_deref().expect("the outer function has a body");
+            let body = outer
+                .body
+                .as_deref()
+                .expect("the outer function has a body");
             let declarations = functions(&body.statements);
             let class = body
                 .statements
@@ -4422,6 +4440,140 @@ mod tests {
             assert!(
                 realm_start(script, &declarations, class, start).is_none(),
                 "nonconstant entry must be rejected: pc={pc}, key={key}"
+            );
+        }
+    }
+
+    #[test]
+    fn definition_from_script_supports_pc_first_five_parameter_realm_run() {
+        let source = r#"
+            var pk;
+            O._helper = (function() {
+            pk = O._realmRunner = (function(realm, bridge, names) {
+                return (function() {
+                    var handlers;
+                    handlers = [noop, (m) => {}];
+                    function noop(m) {}
+                    class M {
+                        constructor() {
+                            this.i = [];
+                            this.o = 3;
+                            this.da = 2;
+                            this.pc = 0;
+                            this.key = 1;
+                            this.special = 4;
+                            var registers = this.i;
+                            registers.G = this.pc;
+                            registers.I = this.key;
+                            registers.N = this.special;
+                        }
+                    }
+                    function cells(m) { return []; }
+                    function gbb(hbb, oab, pab, qab, rab) {
+                        var registers, cellIndex, program;
+                        registers = oab.i;
+                        cellIndex = oab.o;
+                        program = oab.da;
+                        write(registers, cellIndex, qab);
+                        program = read(registers, program);
+                        return dispatch(oab, registers, [], program);
+                    }
+                    function read(registers, index) {}
+                    function write(registers, index, value) {}
+                    function dispatch(m, registers, stack, program) {
+                        while (stack.length !== 0) {
+                            var opcode;
+                            opcode = 0;
+                            switch (opcode) {
+                                case 0: noop(m); break;
+                            }
+                        }
+                    }
+                    function start(p, g, r, b, extra) {
+                        var f6 = [];
+                        f6[0] = new M(p, g, r, b);
+                        f6[0].extra = extra;
+                        try {
+                            let result = b[29](f6[0].S, () => gbb(
+                                0x10 ^ 0x10, f6[0], 0xD8 ^ 0x02, cells(f6[0]), null));
+                            return result;
+                        } finally {}
+                    }
+                    return function(r, b) {
+                        return function(p, g) {
+                            return start(p, g, r, b, null);
+                        };
+                    };
+                })()(realm, bridge);
+            })(realm, bridge, names);
+            return {};
+            })();
+        "#;
+        let parsed = ParsedScript::parse("t", source).expect("test script must parse");
+        let definition = crate::vm::Definition::from_script(parsed.script())
+            .expect("pc-first five-parameter realm run must produce a definition");
+        assert_eq!(definition.entry, Position::new(0, 218));
+        assert_eq!(definition.run.cells, "o");
+        assert_eq!(
+            definition.run.dispatch.arguments,
+            [
+                Argument::Machine,
+                Argument::Registers,
+                Argument::Other,
+                Argument::Program
+            ]
+        );
+        let machine = crate::vm::Machine::try_new(&definition)
+            .expect("the five-parameter machine mapping must initialize the VM");
+        assert_eq!(machine.session.layout.cells, 3);
+    }
+
+    #[test]
+    fn realm_start_rejects_wrong_arity_and_nonconstant_pc_first_entries() {
+        for (parameters, arguments) in [
+            ("hbb, oab, pab, qab", "0, f6[0], 218, [], null"),
+            ("hbb, oab, pab, qab, rab", "f6[0], 0, 218, []"),
+            ("hbb, oab, pab, qab, rab", "p, f6[0], 218, [], null"),
+            ("hbb, oab, pab, qab, rab", "0, f6[0], g, [], null"),
+        ] {
+            let source = format!(
+                "function outer() {{\
+                    class M {{}}\
+                    function gbb({parameters}) {{}}\
+                    function start(p, g, r, b, extra) {{\
+                        var f6 = [];\
+                        f6[0] = new M(p, g, r, b);\
+                        gbb({arguments});\
+                    }}\
+                }}"
+            );
+            let parsed = ParsedScript::parse("t", &source).expect("test script must parse");
+            let script = parsed.script();
+            let Statement::FunctionDeclaration(outer) = &script.program.body[0] else {
+                panic!("expected the outer function");
+            };
+            let body = outer
+                .body
+                .as_deref()
+                .expect("the outer function has a body");
+            let declarations = functions(&body.statements);
+            let class = body
+                .statements
+                .iter()
+                .find_map(|statement| match statement {
+                    Statement::ClassDeclaration(class) => Some(class.id.as_ref()?.symbol_id()),
+                    _ => None,
+                })
+                .expect("the fixture declares its machine class");
+            let start = declarations
+                .values()
+                .find(|function| function.id.as_ref().is_some_and(|id| id.name == "start"))
+                .copied()
+                .expect("the fixture declares its starter");
+
+            assert!(
+                realm_start(script, &declarations, class, start).is_none(),
+                "invalid pc-first run must be rejected: parameters={parameters}, arguments={arguments}"
             );
         }
     }
@@ -4482,8 +4634,8 @@ mod tests {
         let script = parsed.script();
         let found = find(script).expect("expected the realm factory VM");
         let declarations = functions(&found.body.statements);
-        let run = run_function(script, &declarations, found.run)
-            .expect("expected the realm run layout");
+        let run =
+            run_function(script, &declarations, found.run).expect("expected the realm run layout");
         assert!(run.members.is_realm(), "realm run must have realm members");
         let handler_map = handlers(script, &declarations, &run.dispatch)
             .expect("realm indexed handlers must skip elisions");
