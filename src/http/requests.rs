@@ -201,7 +201,8 @@ pub async fn fetch_orchestrator(
     url: &Url,
     referer: &Url,
 ) -> Result<String> {
-    let request = decode::preserve_encoding(client.http.get(url.as_str()));
+    let request = decode::preserve_encoding(client.http.get(url.as_str()))
+        .timeout(std::time::Duration::from_secs(180));
     let supplied = [("referer", Some(referer.as_str()))];
     let response = client
         .send(request, RequestKind::Orchestrator, &supplied)
@@ -582,6 +583,7 @@ pub async fn open_websocket(
 mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::Arc;
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
 
@@ -644,6 +646,43 @@ mod tests {
             received
         });
         (address, server)
+    }
+
+    #[tokio::test]
+    async fn orchestrator_body_may_outlive_the_default_client_timeout() {
+        const BODY: &str = "window._cf_chl_opt = {};";
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            read_request(&mut stream);
+
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                BODY.len()
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(&BODY.as_bytes()[..1]).unwrap();
+            stream.flush().unwrap();
+            thread::sleep(Duration::from_secs(31));
+            let _ = stream.write_all(&BODY.as_bytes()[1..]);
+        });
+
+        let client = BrowserClient::from_http(
+            Client::builder()
+                .timeout(Duration::from_secs(30))
+                .build()
+                .unwrap(),
+        );
+        let url = Url::parse(&format!("http://{address}/orchestrator.js")).unwrap();
+
+        let result = fetch_orchestrator(&client, &url, &url).await;
+        server.join().unwrap();
+        assert_eq!(result.unwrap(), BODY);
     }
 
     #[tokio::test]
@@ -1245,8 +1284,8 @@ mod tests {
         let Received { head, body } = server.join().unwrap().remove(0);
         // The body must be exact raw bytes, not a lossy UTF-8 conversion.
         assert_eq!(body, raw_bytes);
-        let content_length = header_value(&head, "content-length")
-            .expect("Content-Length header must be present");
+        let content_length =
+            header_value(&head, "content-length").expect("Content-Length header must be present");
         assert_eq!(
             content_length,
             expected_len.to_string(),
@@ -1275,13 +1314,48 @@ mod tests {
         assert_eq!(response.status().as_u16(), 200);
         let Received { head, body } = server.join().unwrap().remove(0);
         assert_eq!(body, raw_bytes);
-        let content_length = header_value(&head, "content-length")
-            .expect("Content-Length header must be present");
+        let content_length =
+            header_value(&head, "content-length").expect("Content-Length header must be present");
         assert_eq!(
             content_length,
             expected_len.to_string(),
             "Content-Length must exactly match raw byte count"
         );
+    }
+
+    #[tokio::test]
+    async fn live13_orchestrator_sends_raw_envelope_as_exact_octet_stream() {
+        let (address, server) = serve(vec![
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        ]);
+        let client = Arc::new(BrowserClient::from_http(Client::new()));
+        let page = Url::parse(&format!("http://{address}/page")).unwrap();
+        let encoded = crate::challenge::program::EncodedBody::from_parts(
+            "legacy-base64-text".to_owned(),
+            vec![0x00, 0xFF, 0x80, 0x01, 0xDE, 0xAD],
+        );
+        let bytes = crate::session::Channel::select_bytes(
+            &client,
+            &crate::session::Origin::Page(&page),
+            &encoded,
+        );
+        let response = post_orchestrator(
+            &client,
+            &page,
+            &page.join("/fo/build/ray/token").unwrap(),
+            "token",
+            bytes,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        let Received { head, body } = server.join().unwrap().remove(0);
+        assert_eq!(body, [0x00, 0xFF, 0x80, 0x01, 0xDE, 0xAD]);
+        assert_eq!(
+            header_value(&head, "content-type"),
+            Some("application/octet-stream")
+        );
+        assert_eq!(header_value(&head, "content-length"), Some("6"));
     }
 
     #[tokio::test]
@@ -1308,14 +1382,14 @@ mod tests {
         assert_eq!(response.status().as_u16(), 200);
         let Received { head, body } = server.join().unwrap().remove(0);
         assert_eq!(body, text_body.as_bytes());
-        let content_type = header_value(&head, "content-type")
-            .expect("Content-Type header must be present");
+        let content_type =
+            header_value(&head, "content-type").expect("Content-Type header must be present");
         assert_eq!(
             content_type, "text/plain;charset=UTF-8",
             "legacy text Content-Type must be preserved"
         );
-        let content_length = header_value(&head, "content-length")
-            .expect("Content-Length header must be present");
+        let content_length =
+            header_value(&head, "content-length").expect("Content-Length header must be present");
         assert_eq!(
             content_length,
             text_body.len().to_string(),

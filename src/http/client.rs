@@ -364,7 +364,14 @@ impl BrowserClient {
         let order = order.unwrap_or_else(|| panic!("the profile orders no `{kind}` requests"));
         for slot in order {
             request = match slot {
-                Slot::Fixed(name, value) => request.header(name, value),
+                Slot::Fixed(name, value) => {
+                    // Live13's orchestrator sends Uint8Array, not the legacy text profile.
+                    if kind == RequestKind::OrchestratorPost && name == "content-type" {
+                        request.header(name, "application/octet-stream")
+                    } else {
+                        request.header(name, value)
+                    }
+                }
                 // Request-supplied values override browser defaults, including an explicit
                 // omission.
                 Slot::Named(name) => match supplied.iter().find(|(given, _)| name == given) {

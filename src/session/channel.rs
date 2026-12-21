@@ -89,13 +89,13 @@ pub(crate) struct PostResult {
 }
 
 /// Document origin used in POST headers.
-pub(super) enum Origin<'document> {
+pub(crate) enum Origin<'document> {
     Iframe(&'document Iframe),
     /// A challenge page, whose orchestrator posts on the page's own origin.
     Page(&'document Url),
 }
 
-pub(super) struct Channel<'session> {
+pub(crate) struct Channel<'session> {
     pub(super) client: &'session std::sync::Arc<BrowserClient>,
     pub(super) sink: &'session dyn Sink,
     pub(super) origin: Origin<'session>,
@@ -113,10 +113,14 @@ impl Channel<'_> {
         self.post(body, stage).await
     }
 
-    /// Selects the byte representation for the given origin and profile.
-    fn select_bytes(client: &BrowserClient, origin: &Origin<'_>, body: &EncodedBody) -> Vec<u8> {
+    /// Orchestrators send the Live13 Uint8Array envelope; iframe POSTs retain profile selection.
+    pub(crate) fn select_bytes(
+        client: &BrowserClient,
+        origin: &Origin<'_>,
+        body: &EncodedBody,
+    ) -> Vec<u8> {
         let orchestrator = matches!(origin, Origin::Page(_));
-        let binary = http::challenge_body_uses_binary(client, orchestrator);
+        let binary = orchestrator || http::challenge_body_uses_binary(client, false);
         body.bytes(binary).to_vec()
     }
 
@@ -224,10 +228,7 @@ mod tests {
     }
 
     fn test_body() -> EncodedBody {
-        EncodedBody::from_parts(
-            "base64text".to_owned(),
-            vec![0x00, 0xFF, 0x80, 0x01],
-        )
+        EncodedBody::from_parts("base64text".to_owned(), vec![0x00, 0xFF, 0x80, 0x01])
     }
 
     #[test]
@@ -272,13 +273,13 @@ mod tests {
     }
 
     #[test]
-    fn channel_select_bytes_uses_text_for_text_orchestrator_origin() {
+    fn channel_select_bytes_uses_raw_for_text_profile_orchestrator_origin() {
         let client = text_client();
         let body = test_body();
         let page = Url::parse("https://example.com/page").unwrap();
         let origin = Origin::Page(&page);
         let bytes = Channel::select_bytes(&client, &origin, &body);
-        assert_eq!(bytes, body.bytes(false));
-        assert_ne!(bytes, body.bytes(true));
+        assert_eq!(bytes, body.bytes(true));
+        assert_ne!(bytes, body.bytes(false));
     }
 }

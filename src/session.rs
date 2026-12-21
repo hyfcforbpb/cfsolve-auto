@@ -16,6 +16,8 @@ mod timing;
 mod widget;
 
 pub use channel::Stage;
+#[cfg(test)]
+pub(crate) use channel::{Channel, Origin};
 pub use sink::Sink;
 pub(crate) use sink::{Discard, SinkFailed};
 pub use widget::{Clearance, Outcome};

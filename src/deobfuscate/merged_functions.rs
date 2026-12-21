@@ -58,18 +58,23 @@ pub(super) fn run<'a>(program: &mut Program<'a>, analysis: &mut Analysis<'a>) ->
     };
     calls.visit_program(program);
     let mut splits = HashMap::default();
-    for (id, picked) in calls.picked {
-        if picked.calls != analysis.bindings.references(&id) {
-            continue;
+    {
+        let mut names = analysis.name_cache();
+        for (id, picked) in calls.picked {
+            if picked.calls != analysis.bindings.references(&id) {
+                continue;
+            }
+            let scope = analysis.scope(id);
+            let base = analysis.name(id).to_owned();
+            let span = analysis.span(id);
+            let names = (0..functions[&id].labels.len()).map(|index| {
+                let used = picked.cases.contains(&index);
+                used.then(|| {
+                    analysis.fresh_binding(&mut names, &format!("{base}_{index}"), scope, span)
+                })
+            });
+            splits.insert(id, names.collect());
         }
-        let scope = analysis.scope(id);
-        let base = analysis.name(id).to_owned();
-        let span = analysis.span(id);
-        let names = (0..functions[&id].labels.len()).map(|index| {
-            let used = picked.cases.contains(&index);
-            used.then(|| analysis.fresh_binding(&format!("{base}_{index}"), scope, span))
-        });
-        splits.insert(id, names.collect());
     }
     if splits.is_empty() {
         return false;

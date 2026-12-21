@@ -31,7 +31,53 @@ pub(super) mod unconditional;
 
 use bindings::Bindings;
 
-use super::ast;
+use super::{HashSet, ast};
+
+pub(super) struct NameCache {
+    taken: HashSet<String>,
+}
+
+impl NameCache {
+    fn is_name_taken(&self, name: &str) -> bool {
+        #[cfg(test)]
+        record_name_probe(name);
+        self.taken.contains(name)
+    }
+}
+
+fn suffixed_with(base: &str, mut taken: impl FnMut(&str) -> bool) -> String {
+    (1..)
+        .map(|suffix| format!("{base}_{suffix}"))
+        .find(|name| !taken(name))
+        .expect("the suffixes are unbounded")
+}
+
+#[cfg(test)]
+thread_local! {
+    static NAME_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static NAME_PROBES: std::cell::RefCell<Vec<String>> = const {
+        std::cell::RefCell::new(Vec::new())
+    };
+}
+
+#[cfg(test)]
+fn record_name_probe(name: &str) {
+    NAME_PROBES.with(|probes| probes.borrow_mut().push(name.to_owned()));
+}
+
+#[cfg(test)]
+pub(super) fn reset_name_diagnostics() {
+    NAME_COMPARISONS.with(|comparisons| comparisons.set(0));
+    NAME_PROBES.with(|probes| probes.borrow_mut().clear());
+}
+
+#[cfg(test)]
+pub(super) fn name_diagnostics() -> (usize, Vec<String>) {
+    (
+        NAME_COMPARISONS.with(std::cell::Cell::get),
+        NAME_PROBES.with(|probes| probes.borrow().clone()),
+    )
+}
 
 /// A binding identity. Unresolved globals use the first reference to their spelling, which lets
 /// helpers assigned to globals participate without inventing symbols.
@@ -168,35 +214,53 @@ impl<'a> Analysis<'a> {
         self.bindings = Bindings::collect(program, &self.scoping)
     }
 
+    pub(super) fn name_cache(&self) -> NameCache {
+        let mut taken: HashSet<String> = self
+            .scoping
+            .symbol_ids()
+            .map(|symbol| self.scoping.symbol_name(symbol).to_owned())
+            .collect();
+        taken.extend(
+            self.scoping
+                .root_unresolved_references()
+                .keys()
+                .map(|name| name.as_str().to_owned()),
+        );
+        NameCache { taken }
+    }
+
     /// Checks whether a symbol or an unresolved global already uses `name`.
     fn is_name_taken(&self, name: &str) -> bool {
-        self.scoping
-            .symbol_ids()
-            .any(|symbol| self.scoping.symbol_name(symbol) == name)
-            || self.scoping.root_unresolved_references().contains_key(name)
+        #[cfg(test)]
+        record_name_probe(name);
+        self.scoping.symbol_ids().any(|symbol| {
+            #[cfg(test)]
+            NAME_COMPARISONS.with(|comparisons| comparisons.set(comparisons.get() + 1));
+            self.scoping.symbol_name(symbol) == name
+        }) || self.scoping.root_unresolved_references().contains_key(name)
     }
 
     /// Returns the first of `base_1`, `base_2`, and so on that no symbol or global uses.
     pub(super) fn suffixed_name(&self, base: &str) -> String {
-        let mut names = (1..).map(|suffix| format!("{base}_{suffix}"));
-        names
-            .find(|name| !self.is_name_taken(name))
-            .expect("the suffixes are unbounded")
+        suffixed_with(base, |name| self.is_name_taken(name))
     }
 
     /// Creates a local named `base`, or `base_1`, `base_2`, and so on if that name is taken.
     pub(super) fn fresh_binding(
         &mut self,
+        names: &mut NameCache,
         base: &str,
         scope: ScopeId,
         span: Span,
     ) -> BindingIdentifier<'a> {
-        let name = if self.is_name_taken(base) {
-            self.suffixed_name(base)
+        let name = if names.is_name_taken(base) {
+            suffixed_with(base, |name| names.is_name_taken(name))
         } else {
             base.to_owned()
         };
-        self.binding(&name, scope, span)
+        let binding = self.binding(&name, scope, span);
+        names.taken.insert(name);
+        binding
     }
 
     /// Creates a new symbol, which may reuse the spelling of another binding.
@@ -278,3 +342,65 @@ impl<'a> MayHaveSideEffectsContext<'a> for Analysis<'a> {
 }
 
 impl<'a> ConstantEvaluationCtx<'a> for Analysis<'a> {}
+
+#[cfg(test)]
+mod tests {
+    use oxc::allocator::Allocator;
+    use oxc::span::Span;
+    use oxc::syntax::node::NodeId;
+    use oxc::syntax::scope::ScopeFlags;
+
+    use super::{name_diagnostics, reset_name_diagnostics};
+    use crate::deobfuscate::pipeline;
+
+    #[test]
+    fn fresh_binding_preserves_suffixed_name_probe_order() {
+        let allocator = Allocator::default();
+        let (_program, mut analysis) =
+            pipeline::parse(&allocator, "var r_0, r_0_1; r_1;").expect("test script should parse");
+        let root = analysis.scoping.root_scope_id();
+        let other = analysis
+            .scoping
+            .add_scope(Some(root), NodeId::DUMMY, ScopeFlags::Function);
+        let cases = [
+            ("r_0", root, Span::new(1, 2)),
+            ("r_1", root, Span::new(3, 4)),
+            ("r_2", root, Span::new(5, 6)),
+            ("r_2", root, Span::new(7, 8)),
+            ("r_3", root, Span::new(9, 10)),
+            ("r_3", other, Span::new(11, 12)),
+        ];
+        reset_name_diagnostics();
+        let mut cache = analysis.name_cache();
+        let mut names = Vec::new();
+        let mut places = Vec::new();
+        for (base, scope, span) in cases {
+            let binding = analysis.fresh_binding(&mut cache, base, scope, span);
+            names.push(binding.name.as_str().to_owned());
+            places.push((
+                analysis.scoping.symbol_scope_id(binding.symbol_id()),
+                binding.span,
+            ));
+        }
+        assert_eq!(names, ["r_0_2", "r_1_1", "r_2", "r_2_1", "r_3", "r_3_1"]);
+        assert_eq!(
+            places,
+            [
+                (root, Span::new(1, 2)),
+                (root, Span::new(3, 4)),
+                (root, Span::new(5, 6)),
+                (root, Span::new(7, 8)),
+                (root, Span::new(9, 10)),
+                (other, Span::new(11, 12)),
+            ]
+        );
+        let (_, probes) = name_diagnostics();
+        assert_eq!(
+            probes,
+            [
+                "r_0", "r_0_1", "r_0_2", "r_1", "r_1_1", "r_2", "r_2", "r_2_1", "r_3", "r_3",
+                "r_3_1",
+            ]
+        );
+    }
+}

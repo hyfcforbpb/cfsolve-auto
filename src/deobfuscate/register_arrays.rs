@@ -51,40 +51,48 @@ pub(super) fn run<'a>(program: &mut Program<'a>, analysis: &mut Analysis<'a>) ->
     uses.visit_program(program);
     let mut slots = uses.slots;
     let mut arrays = HashMap::default();
-    for (id, created) in uses.created {
-        let [creation] = created.as_slice() else {
-            continue;
-        };
-        let slots = slots.remove(&id).unwrap_or_default();
-        let bindings = &analysis.bindings;
-        if creation.function == root
-            || analysis.scope(id) != creation.function
-            || !bindings.is_written_once(&id)
-            || bindings.is_parameter(&id)
-            || slots.opaque
-            || slots.accesses != bindings.references(&id)
-            || slots
-                .read
-                .iter()
-                .chain(&slots.written)
-                .any(|&index| index >= creation.length)
-        {
-            continue;
+    {
+        let mut names = analysis.name_cache();
+        for (id, created) in uses.created {
+            let [creation] = created.as_slice() else {
+                continue;
+            };
+            let slots = slots.remove(&id).unwrap_or_default();
+            let bindings = &analysis.bindings;
+            if creation.function == root
+                || analysis.scope(id) != creation.function
+                || !bindings.is_written_once(&id)
+                || bindings.is_parameter(&id)
+                || slots.opaque
+                || slots.accesses != bindings.references(&id)
+                || slots
+                    .read
+                    .iter()
+                    .chain(&slots.written)
+                    .any(|&index| index >= creation.length)
+            {
+                continue;
+            }
+            let base = analysis.name(id).to_owned();
+            let span = analysis.span(id);
+            let locals = (0..creation.length).map(|index| {
+                let used = slots.read.contains(&index) || creation.defined.contains(&index);
+                used.then(|| {
+                    analysis.fresh_binding(
+                        &mut names,
+                        &format!("{base}_{index}"),
+                        creation.function,
+                        span,
+                    )
+                })
+            });
+            let array = Array {
+                locals: locals.collect(),
+                read: slots.read,
+                reset: !creation.once,
+            };
+            arrays.insert(id, array);
         }
-        let base = analysis.name(id).to_owned();
-        let span = analysis.span(id);
-        let locals = (0..creation.length).map(|index| {
-            let used = slots.read.contains(&index) || creation.defined.contains(&index);
-            used.then(|| {
-                analysis.fresh_binding(&format!("{base}_{index}"), creation.function, span)
-            })
-        });
-        let array = Array {
-            locals: locals.collect(),
-            read: slots.read,
-            reset: !creation.once,
-        };
-        arrays.insert(id, array);
     }
     if arrays.is_empty() {
         return false;
