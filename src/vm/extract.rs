@@ -11,7 +11,8 @@ use oxc::ast::ast::{
     ArrowFunctionExpression, AssignmentExpression, AssignmentTarget, BindingIdentifier,
     BindingPattern, CallExpression, Class, ClassElement, DoWhileStatement, Expression,
     ForStatement, FormalParameters, Function, FunctionBody, IdentifierReference, IfStatement,
-    MemberExpression, MethodDefinitionKind, NewExpression, ReturnStatement, Statement,
+    MemberExpression, MethodDefinitionKind, NewExpression, ReturnStatement, SimpleAssignmentTarget,
+    Statement,
     SwitchStatement, UnaryExpression, UpdateExpression, WhileStatement,
 };
 use oxc::ast_visit::{Visit, walk};
@@ -1619,12 +1620,19 @@ impl<'ast> Runner<'ast> {
             .filter(|function| assignment.right.span().contains_inclusive(function.span))
             .filter_map(|function| realm_definition(script, function));
         if let Some(found) = definitions.next() {
-            if definitions.next().is_some() {
-                return None;
+            // Merge nested Found.body spans: choose the innermost body when one
+            // contains another, and reject disjoint ambiguous bodies.
+            let mut merged = found;
+            for other in definitions {
+                if merged.body.span.contains_inclusive(other.body.span) {
+                    merged = other;
+                } else if !other.body.span.contains_inclusive(merged.body.span) {
+                    return None;
+                }
             }
             return Some(Self {
                 name,
-                kind: RunnerKind::Realm(found),
+                kind: RunnerKind::Realm(merged),
                 span: assignment.span,
             });
         }
@@ -1822,9 +1830,12 @@ impl<'ast> Runner<'ast> {
 /// Finds the VM body, class, run function, and entry in a realm factory.
 fn realm_definition<'a>(script: Script<'a>, function: &'a Function<'a>) -> Option<Found<'a>> {
     let body = function.body.as_deref()?;
-    let functions = functions(&body.statements);
-    let mut definitions = body.statements.iter().filter_map(|statement| {
-        let Statement::ClassDeclaration(class) = statement else {
+    let functions = realm_functions(script, body);
+    let mut definitions = script.nodes.iter().filter_map(|node| {
+        if !body.span.contains_inclusive(node.span()) {
+            return None;
+        }
+        let AstKind::Class(class) = node.kind() else {
             return None;
         };
         let class_symbol = class.id.as_ref()?.symbol_id();
@@ -1895,6 +1906,7 @@ fn realm_start<'a>(
         functions,
         class,
         machines: Vec::new(),
+        constants: numeric_constants(script),
         found: None,
     };
     found.visit_function(function, ScopeFlags::Function);
@@ -1959,7 +1971,74 @@ struct RealmStart<'functions, 'a> {
     functions: &'functions HashMap<SymbolId, &'a Function<'a>>,
     class: SymbolId,
     machines: Vec<Binding<'a>>,
+    constants: HashMap<SymbolId, f64>,
     found: Option<(&'a Function<'a>, f64, f64)>,
+}
+
+/// Numeric bindings declared once and never reassigned.
+fn numeric_constants(script: Script<'_>) -> HashMap<SymbolId, f64> {
+    let mut values = HashMap::default();
+    let mut declarations = HashMap::default();
+    let mut modified = super::HashSet::default();
+    for node in script.nodes.iter() {
+        match node.kind() {
+            AstKind::VariableDeclarator(declarator) => {
+                if let BindingPattern::BindingIdentifier(name) = &declarator.id {
+                    let symbol = name.symbol_id();
+                    *declarations.entry(symbol).or_insert(0usize) += 1;
+                    if let Some(value) = declarator
+                        .init
+                        .as_ref()
+                        .and_then(|init| ast::fold_number(init, &|_| None))
+                    {
+                        values.insert(symbol, value);
+                    } else {
+                        values.remove(&symbol);
+                    }
+                }
+            }
+            AstKind::AssignmentExpression(assignment) => {
+                if let AssignmentTarget::AssignmentTargetIdentifier(name) = &assignment.left
+                    && let Some(symbol) = script.symbol(name)
+                {
+                    modified.insert(symbol);
+                }
+            }
+            AstKind::UpdateExpression(update) => {
+                if let SimpleAssignmentTarget::AssignmentTargetIdentifier(name) = &update.argument
+                    && let Some(symbol) = script.symbol(name)
+                {
+                    modified.insert(symbol);
+                }
+            }
+            AstKind::UnaryExpression(unary) => {
+                if unary.operator == UnaryOperator::Delete
+                    && let Expression::Identifier(name) = &unary.argument
+                    && let Some(symbol) = script.symbol(name)
+                {
+                    modified.insert(symbol);
+                }
+            }
+            _ => {}
+        }
+    }
+    values.retain(|symbol, _| {
+        declarations.get(symbol) == Some(&1) && !modified.contains(symbol)
+    });
+    values
+}
+
+impl RealmStart<'_, '_> {
+    fn number(&self, expression: &Expression<'_>) -> Option<f64> {
+        ast::fold_number(expression, &|leaf| match leaf {
+            Expression::Identifier(reference) => self
+                .script
+                .symbol(reference)
+                .and_then(|symbol| self.constants.get(&symbol))
+                .copied(),
+            _ => None,
+        })
+    }
 }
 
 impl<'a> Visit<'a> for RealmStart<'_, 'a> {
@@ -2009,8 +2088,8 @@ impl<'a> Visit<'a> for RealmStart<'_, 'a> {
             })
             && self.machines.contains(&machine)
             && let (Some(pc), Some(key)) = (
-                ast::fold_number(ast::argument_expression(pc), &|_| None),
-                ast::fold_number(ast::argument_expression(key), &|_| None),
+                self.number(ast::argument_expression(pc)),
+                self.number(ast::argument_expression(key)),
             )
         {
             self.found = Some((run, pc, key));
@@ -2053,18 +2132,18 @@ fn realm_factory<'a>(
                     })
             });
         }
-        // Forwarded-starter form: `(..., f7[0])(pV, fs, fG, fP, f5, fQ)` — callee is a
-        // computed/sequence expression, arguments[0] is an identifier (the starter's first
-        // argument), and arguments[1]/[2] forward the wrapper's two formal parameters.
+        // Forwarded-starter form: `(..., f7[0])(start, fs, fG, fP, f5, fQ)` — callee is a
+        // computed/sequence expression, arguments[0] is the starter identifier, and
+        // arguments[1]/[2] forward the wrapper's two formal parameters.
         if let Expression::CallExpression(call) = argument.without_parentheses()
             && call.arguments.len() == 5
         {
             let first_arg = ast::argument_expression(&call.arguments[0]);
-            if matches!(first_arg, Expression::Identifier(_)) {
+            if let Expression::Identifier(first_arg_id) = first_arg {
                 // The callee must not be a plain identifier (that's the direct form).
                 let is_computed =
                     !matches!(call.callee.without_parentheses(), Expression::Identifier(_));
-                if is_computed {
+                if is_computed && script.symbol(first_arg_id) == Some(start) {
                     return parameters(&function.params).is_some_and(|parameters| {
                         parameters
                             .iter()
@@ -4214,14 +4293,14 @@ mod tests {
     fn forwarded_starter_realm_factory_direct() {
         // Direct test of realm_factory with the forwarded-starter pattern.
         // The wrapper `function(p, g)` forwards p/g as arguments[1]/[2].
-        // arguments[0] is an identifier (the starter's first argument).
+        // arguments[0] is the starter identifier.
         let source = r#"
             function outer() {
                 function start(p, g, r, b, extra) {}
                 var f7 = [start];
                 return function(r, b) {
                     return function(p, g) {
-                        return (0, f7[0])(r, p, g, b, null);
+                        return (0, f7[0])(start, p, g, b, null);
                     };
                 };
             }
@@ -4243,8 +4322,8 @@ mod tests {
 
     #[test]
     fn forwarded_starter_realm_factory() {
-        // The wrapper returns `(..., f7[0])(pV, fs, fG, fP, f5, fQ)` where pV is the
-        // starter's first argument and fs/fG forward the wrapper's two formal parameters.
+        // The wrapper returns `(..., f7[0])(start, fs, fG, fP, f5, fQ)` where start is the
+        // starter identifier and fs/fG forward the wrapper's two formal parameters.
         let source = r#"
             var pk;
             O._helper = (function() {
@@ -4286,7 +4365,7 @@ mod tests {
                     var f7 = [start];
                     return function(r, b) {
                         return function(p, g) {
-                            return (0, f7[0])(r, p, g, b, null);
+                            return (0, f7[0])(start, p, g, b, null);
                         };
                     };
                 })()(realm, bridge);
@@ -4370,6 +4449,7 @@ mod tests {
             O._helper = (function() {
             pk = O._realmRunner = (function(realm, bridge, names) {
                 return (function() {
+                    var entryMask = 0x10, entryKey = 0xD8 ^ 0x02;
                     var handlers;
                     handlers = [noop, (m) => {}];
                     function noop(m) {}
@@ -4400,14 +4480,14 @@ mod tests {
                         f6[0].extra = extra;
                         try {
                             let result = b[29](f6[0].S, () => run(
-                                f6[0], 0x10 ^ 0x10, 0xD8 ^ 0x02, cells(f6[0])));
+                                f6[0], 0x10 ^ entryMask, entryKey, cells(f6[0])));
                             return result;
                         } finally {}
                     }
                     var f7 = [start];
                     return function(r, b) {
                         return function(p, g) {
-                            return (0, f7[0])(r, p, g, b, null);
+                            return (0, f7[0])(start, p, g, b, null);
                         };
                     };
                 })()(realm, bridge);
@@ -4427,12 +4507,18 @@ mod tests {
 
     #[test]
     fn realm_start_rejects_nonconstant_entry_expressions() {
-        for (pc, key) in [("p", "218"), ("0", "g"), ("p ^ 1", "218")] {
+        for (pc, key, prefix) in [
+            ("p", "218", ""),
+            ("0", "g", ""),
+            ("p ^ 1", "218", ""),
+            ("0x10 ^ mask", "218", "var mask = 0x10; mask = 1;"),
+        ] {
             let source = format!(
                 "function outer() {{\
                     class M {{}}\
                     function run(m, pc, key, cells) {{}}\
                     function start(p, g, r, b, extra) {{\
+                        {prefix}\
                         var f6 = [];\
                         f6[0] = new M(p, g, r, b);\
                         run(f6[0], {pc}, {key}, []);\
@@ -4992,6 +5078,170 @@ mod tests {
         assert_eq!(definition.entry, Position::new(0, 218));
         let machine = crate::vm::Machine::try_new(&definition)
             .expect("nested gbb XOR entry machine must initialize");
+        assert_eq!(machine.session.layout.cells, 3);
+    }
+
+    #[test]
+    fn realm_definition_nested_class_and_starter_in_switch_block() {
+        // Regression: class and starter are nested inside switch/block statements,
+        // so `body.statements` only sees direct declarations and misses them.
+        // realm_definition must find ClassDeclaration nodes recursively within
+        // body.span using script.nodes, and use realm_functions for start candidates.
+        let source = r#"
+            var pk;
+            O._helper = (function() {
+            pk = O._realmRunner = (function(realm, bridge, names) {
+                return (function() {
+                    var handlers;
+                    handlers = [noop, (m) => {}];
+                    function noop(m) {}
+                    // Class and starter are nested inside a block statement
+                    {
+                        class M {
+                            constructor() {
+                                this.i = [];
+                                this.o = 3;
+                                this.da = 2;
+                                this.pc = 0;
+                                this.key = 1;
+                                this.special = 4;
+                                var registers = this.i;
+                                registers.G = this.pc;
+                                registers.I = this.key;
+                                registers.N = this.special;
+                            }
+                        }
+                        function cells(m) { return []; }
+                        function start(p, g, r, b, extra) {
+                            var f6 = [];
+                            f6[0] = new M(p, g, r, b);
+                            f6[0].extra = extra;
+                            // gbb is nested inside start
+                            function gbb(hbb, oab, pab, qab, rab) {
+                                var registers, cellIndex, program;
+                                registers = oab.i;
+                                cellIndex = oab.o;
+                                program = oab.da;
+                                write(registers, cellIndex, qab);
+                                program = read(registers, program);
+                                return dispatch(oab, registers, [], program);
+                            }
+                            function read(registers, index) {}
+                            function write(registers, index, value) {}
+                            function dispatch(m, registers, stack, program) {
+                                while (stack.length !== 0) {
+                                    var opcode;
+                                    opcode = 0;
+                                    switch (opcode) {
+                                        case 0: noop(m); break;
+                                    }
+                                }
+                            }
+                            try {
+                                let result = b[29](f6[0].S, () => gbb(
+                                    0x10 ^ 0x10, f6[0], 0xD8 ^ 0x02, cells(f6[0]), null));
+                                return result;
+                            } finally {}
+                        }
+                    }
+                    var f7 = [start];
+                    return function(r, b) {
+                        return function(p, g) {
+                            return (0, f7[0])(start, p, g, b, null);
+                        };
+                    };
+                })()(realm, bridge);
+            })(realm, bridge, names);
+            return {};
+            })();
+        "#;
+        let parsed = ParsedScript::parse("t", source).expect("test script must parse");
+        let definition = crate::vm::Definition::from_script(parsed.script())
+            .expect("nested class+starter in block must produce a definition");
+        assert_eq!(definition.entry, Position::new(0, 218));
+        let machine = crate::vm::Machine::try_new(&definition)
+            .expect("nested class+starter machine must initialize");
+        assert_eq!(machine.session.layout.cells, 3);
+    }
+
+    #[test]
+    fn realm_definition_nested_class_and_starter_in_switch() {
+        // Regression: class and starter are nested inside a switch statement body.
+        let source = r#"
+            var pk;
+            O._helper = (function() {
+            pk = O._realmRunner = (function(realm, bridge, names) {
+                return (function() {
+                    var handlers;
+                    handlers = [noop, (m) => {}];
+                    function noop(m) {}
+                    switch (0) {
+                        case 0: {
+                            class M {
+                                constructor() {
+                                    this.i = [];
+                                    this.o = 3;
+                                    this.da = 2;
+                                    this.pc = 0;
+                                    this.key = 1;
+                                    this.special = 4;
+                                    var registers = this.i;
+                                    registers.G = this.pc;
+                                    registers.I = this.key;
+                                    registers.N = this.special;
+                                }
+                            }
+                            function cells(m) { return []; }
+                            function start(p, g, r, b, extra) {
+                                var f6 = [];
+                                f6[0] = new M(p, g, r, b);
+                                f6[0].extra = extra;
+                                function gbb(hbb, oab, pab, qab, rab) {
+                                    var registers, cellIndex, program;
+                                    registers = oab.i;
+                                    cellIndex = oab.o;
+                                    program = oab.da;
+                                    write(registers, cellIndex, qab);
+                                    program = read(registers, program);
+                                    return dispatch(oab, registers, [], program);
+                                }
+                                function read(registers, index) {}
+                                function write(registers, index, value) {}
+                                function dispatch(m, registers, stack, program) {
+                                    while (stack.length !== 0) {
+                                        var opcode;
+                                        opcode = 0;
+                                        switch (opcode) {
+                                            case 0: noop(m); break;
+                                        }
+                                    }
+                                }
+                                try {
+                                    let result = b[29](f6[0].S, () => gbb(
+                                        0, f6[0], 218, cells(f6[0]), null));
+                                    return result;
+                                } finally {}
+                            }
+                            break;
+                        }
+                    }
+                    var f7 = [start];
+                    return function(r, b) {
+                        return function(p, g) {
+                            return (0, f7[0])(start, p, g, b, null);
+                        };
+                    };
+                })()(realm, bridge);
+            })(realm, bridge, names);
+            return {};
+            })();
+        "#;
+        let parsed = ParsedScript::parse("t", source).expect("test script must parse");
+        let definition = crate::vm::Definition::from_script(parsed.script())
+            .expect("nested class+starter in switch must produce a definition");
+        assert_eq!(definition.entry, Position::new(0, 218));
+        let machine = crate::vm::Machine::try_new(&definition)
+            .expect("nested class+starter in switch machine must initialize");
         assert_eq!(machine.session.layout.cells, 3);
     }
 }
