@@ -1,0 +1,72 @@
+name: Interstitial Transport Diagnostic
+
+on:
+  workflow_dispatch:
+    inputs:
+      execute_interstitial:
+        description: "Run Interstitial route once with transport_error_kind diagnostics"
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: interstitial-transport-diagnostic
+  cancel-in-progress: false
+
+jobs:
+  interstitial-diagnostic:
+    if: inputs.execute_interstitial == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+      - name: Install native build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake clang libclang-dev
+          rustup toolchain install
+      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6  # v2.7.8
+        with:
+          shared-key: canary-rust
+          cache-on-failure: false
+      - name: Build and install locked native wheel
+        run: |
+          uv sync --extra dev
+          uv run --with maturin==1.16.0 maturin build --release --locked --manifest-path bindings/python/Cargo.toml --out dist
+          uv pip install --python .venv/bin/python --no-deps dist/*.whl
+      - name: Check native production profile
+        run: |
+          uv run python -c 'import cfsolve_auto_native as n; b = n.Browser.impersonate("edge-158-windows"); assert b.has_jsd_clean_frame(); print("native_profile_ready=true")'
+      - name: Run Interstitial route once with transport diagnostics
+        run: |
+          set +e
+          timeout --signal=TERM --kill-after=10s 150s \
+            uv run python -m tools.profile_lab.native_route_matrix \
+            --execute --route interstitial --profile edge-158-windows --timeout 120 \
+            --output "interstitial-diagnostic.json" \
+            2>/dev/null
+          printf 'route_process_exit=%s\n' "$?"
+          exit 0
+      - name: Upload diagnostic result
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: interstitial-transport-diagnostic
+          path: interstitial-diagnostic.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Display diagnostic result
+        if: always()
+        run: |
+          if [ -f interstitial-diagnostic.json ]; then
+            cat interstitial-diagnostic.json | jq '.'
+          else
+            echo "No diagnostic file produced"
+          fi
