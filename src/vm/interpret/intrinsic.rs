@@ -1111,8 +1111,8 @@ mod tests {
                 function getMethod(object, key) { return object[key]; }
                 function test(value) { return getMethod(value, 0); }
             "#;
-            let mut simple_native = crate::vm::session::Session::new(simple_source);
-            crate::vm::interpret::prepare(&mut simple_native);
+            let mut simple_native = Session::new(simple_source);
+            prepare(&mut simple_native);
             let simple_test = simple_native.declared("test");
             let simple_match = pattern::matches(
                 &pattern::template(simple_template),
