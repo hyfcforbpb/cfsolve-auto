@@ -31,8 +31,8 @@ pub fn stage_name(stage: cfsolve::Stage) -> &'static str {
 
 pub fn to_py_err(py: Python<'_>, error: cfsolve::Error) -> PyErr {
     // Extract transport_error_kind before matching to avoid borrow issues
-    let transport_kind = match &error {
-        cfsolve::Error::Network { kind, .. } => Some(kind.as_str()),
+    let transport_kind: Option<String> = match &error {
+        cfsolve::Error::Network { kind, .. } => Some(kind.as_str().to_owned()),
         _ => None,
     };
 
