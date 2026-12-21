@@ -114,6 +114,10 @@ SAFE_CATEGORIES = NATIVE_CATEGORIES | frozenset({
     "not_cleared",
     "clearance_empty",
     "get_cleared_failed",
+    "get_cleared_timeout",
+    "negative_control_unavailable",
+    "negative_control_timeout",
+    "negative_control_accepted",
     "response_redirect",
     "response_empty",
     "response_error",
@@ -336,6 +340,28 @@ def _failure(exc: BaseException) -> dict[str, Any]:
     return result
 
 
+def _has_cf_clearance(clearance: object) -> bool:
+    """Check the actual cookie list without retaining or emitting its values."""
+    cookies = getattr(clearance, "cookies", ())
+    return any(
+        getattr(cookie, "name", None) == "cf_clearance"
+        and isinstance(getattr(cookie, "value", None), str)
+        and bool(cookie.value.strip())
+        for cookie in cookies
+    )
+
+
+def _accepted_response(response: Any) -> bool:
+    """Apply the same final-page predicate to candidate and control responses."""
+    html = response.text()
+    return (
+        200 <= response.status < 300
+        and bool(html.strip())
+        and NativeCapture._accepted_page(html)
+        and NativeCapture._same_origin(TARGET_URL, response.url)
+    )
+
+
 def run_canary(
     *,
     _native: Any = None,
@@ -346,6 +372,7 @@ def run_canary(
 
     Uses dependency injection for testability: _native is the native module
     (must have .Browser and .Options), _profile_loader returns (profile, answers).
+    Successful acceptance also requires the fresh-jar, no-clearance native GET.
     Never prints raw exception text, URLs, cookies, tokens or body.
     """
     if _native is None:
@@ -384,7 +411,12 @@ def run_canary(
 
         clearance = outcome.clearance
         value = getattr(clearance, "clearance", None)
-        if clearance is None or not isinstance(value, str) or not value.strip():
+        if (
+            clearance is None
+            or not isinstance(value, str)
+            or not value.strip()
+            or not _has_cf_clearance(clearance)
+        ):
             return {"status": "FAILED", "category": "clearance_empty"}
 
         # get_cleared
@@ -393,25 +425,73 @@ def run_canary(
                 browser.get_cleared(TARGET_URL, clearance),
                 timeout,
             )
+            if not _accepted_response(response):
+                return {
+                    "status": "FAILED",
+                    "category": "response_error",
+                    "stage": "get_cleared",
+                }
         except asyncio.TimeoutError:
-            return {"status": "FAILED", "category": "solve_timeout"}
+            return {
+                "status": "FAILED",
+                "category": "get_cleared_timeout",
+                "stage": "get_cleared",
+            }
         except Exception as exc:
-            return {"status": "FAILED", "category": categorize_error(exc)}
+            result = _failure(exc)
+            result["stage"] = "get_cleared"
+            return result
 
-        html = response.text()
-        if (
-            not (200 <= response.status < 300)
-            or not html.strip()
-            or not NativeCapture._accepted_page(html)
-            or not NativeCapture._same_origin(TARGET_URL, response.url)
-        ):
-            return {"status": "FAILED", "category": "response_error"}
+        # A separate browser performs one plain GET. The native method creates
+        # a new client and empty jar, receives no clearance, and never solves.
+        try:
+            control = native.Browser.from_json(dict(profile), None, None)
+        except Exception as exc:
+            result = _failure(exc)
+            result.update(stage="negative_control", negative_control="INCONCLUSIVE")
+            return result
+
+        control_get = getattr(control, "get_cleared_unauthenticated", None)
+        if not callable(control_get):
+            return {
+                "status": "FAILED",
+                "category": "negative_control_unavailable",
+                "stage": "negative_control",
+                "negative_control": "INCONCLUSIVE",
+            }
+
+        try:
+            control_response = await asyncio.wait_for(
+                control_get(TARGET_URL),
+                timeout,
+            )
+            control_accepted = _accepted_response(control_response)
+        except asyncio.TimeoutError:
+            return {
+                "status": "FAILED",
+                "category": "negative_control_timeout",
+                "stage": "negative_control",
+                "negative_control": "INCONCLUSIVE",
+            }
+        except Exception as exc:
+            result = _failure(exc)
+            result.update(stage="negative_control", negative_control="INCONCLUSIVE")
+            return result
+
+        if control_accepted:
+            return {
+                "status": "FAILED",
+                "category": "negative_control_accepted",
+                "stage": "negative_control",
+                "negative_control": "FAIL",
+            }
 
         return {
             "status": "CLEARED",
             "clearance_nonempty": True,
             "get_cleared_status": response.status,
             "normal_page": True,
+            "negative_control": "PASS",
         }
 
     try:

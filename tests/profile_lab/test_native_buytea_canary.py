@@ -83,35 +83,81 @@ def _fake_native(
     from_json_exc: Exception | None = None,
     get_cleared_response: Any = None,
     get_cleared_exc: Exception | None = None,
+    control_response: Any = None,
+    control_exc: Exception | None = None,
 ) -> Any:
     """Build a fake native module with Browser and Options."""
+    calls = {
+        "constructions": 0,
+        "candidate_solves": 0,
+        "control_solves": 0,
+        "candidate_gets": 0,
+        "control_gets": 0,
+        "browser_ids": [],
+        "control_answers": "not-run",
+    }
+
     class FakeOptions:
         def __init__(self, proxy: object = None) -> None:
             self.proxy = proxy
 
     class FakeBrowser:
+        def __init__(self, *, is_control: bool) -> None:
+            self.is_control = is_control
+            calls["browser_ids"].append(id(self))
+
         @classmethod
         def from_json(cls, *args: object) -> "FakeBrowser":
+            calls["constructions"] += 1
             if from_json_exc is not None:
                 raise from_json_exc
-            return cls()
+            answers = args[2] if len(args) > 2 else None
+            is_control = answers is None
+            if is_control:
+                calls["control_answers"] = answers
+            return cls(is_control=is_control)
 
         async def solve(self, url: str, *, options: object) -> Any:
+            calls["control_solves" if self.is_control else "candidate_solves"] += 1
             if solve_exc is not None:
                 raise solve_exc
             return solve_outcome
 
         async def get_cleared(self, url: str, clearance: object) -> Any:
+            assert not self.is_control
+            calls["candidate_gets"] += 1
             if get_cleared_exc is not None:
                 raise get_cleared_exc
             return get_cleared_response
 
-    return type("FakeNative", (), {"Browser": FakeBrowser, "Options": FakeOptions})
+        async def get_cleared_unauthenticated(
+            self, url: str, *, options: object = None,
+        ) -> Any:
+            assert self.is_control
+            calls["control_gets"] += 1
+            if control_exc is not None:
+                raise control_exc
+            if control_response is not None:
+                return control_response
+            return _ok_response(
+                status=403,
+                body='<html>window._cf_chl_opt = {}</html>',
+            )
+
+    return type("FakeNative", (), {
+        "Browser": FakeBrowser,
+        "Options": FakeOptions,
+        "calls": calls,
+    })
 
 
 def _cleared_outcome(clearance_value: str = "valid-clearance") -> Any:
     class FakeClearance:
         clearance = clearance_value
+        cookies = [type("Cookie", (), {
+            "name": "cf_clearance",
+            "value": clearance_value,
+        })()]
     return type("Outcome", (), {
         "is_cleared": True,
         "clearance": FakeClearance(),
@@ -498,6 +544,220 @@ class TestRunCanary:
             _native=native, _profile_loader=_loader, timeout=10,
         )
         assert result["status"] == "FAILED"
+
+
+class TestGetClearedDiagnostics:
+    def test_rejected_response_has_fixed_stage(self) -> None:
+        canary = _import_canary()
+        native = _fake_native(
+            solve_outcome=_cleared_outcome(),
+            get_cleared_response=_ok_response(status=503),
+        )
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=10,
+        )
+        assert result == {
+            "status": "FAILED",
+            "category": "response_error",
+            "stage": "get_cleared",
+        }
+
+    @pytest.mark.parametrize(
+        "kind",
+        ["dns", "connect", "tls", "timeout", "body", "decode", "certificate", "proxy", "other"],
+    )
+    def test_network_failure_has_fixed_stage_and_transport_kind(self, kind: str) -> None:
+        """A GET failure must not be mislabeled as an unclassified solve failure."""
+        canary = _import_canary()
+        error = type("NetworkError", (Exception,), {})(
+            "GET failed with cf_clearance=secret and https://evil.example.com/token"
+        )
+        error.transport_error_kind = kind
+        native = _fake_native(
+            solve_outcome=_cleared_outcome(),
+            get_cleared_exc=error,
+        )
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=10,
+        )
+        assert result["status"] == "FAILED"
+        assert result["category"] == "NetworkError"
+        assert result["stage"] == "get_cleared"
+        assert result["transport_error_kind"] == kind
+        serialized = json.dumps(result)
+        assert "cf_clearance" not in serialized
+        assert "secret" not in serialized
+        assert "evil.example.com" not in serialized
+
+    def test_timeout_has_get_cleared_stage_and_category(self) -> None:
+        """A timeout after solving must be distinguishable from a solve timeout."""
+        canary = _import_canary()
+        native = _fake_native(
+            solve_outcome=_cleared_outcome(),
+            get_cleared_exc=TimeoutError("secret-timeout-detail"),
+        )
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=10,
+        )
+        assert result == {
+            "status": "FAILED",
+            "category": "get_cleared_timeout",
+            "stage": "get_cleared",
+        }
+
+    def test_unknown_transport_kind_is_omitted(self) -> None:
+        """An unapproved diagnostic value must not become an output channel."""
+        canary = _import_canary()
+        error = type("NetworkError", (Exception,), {})("GET failed")
+        error.transport_error_kind = "secret-cookie-value"
+        native = _fake_native(
+            solve_outcome=_cleared_outcome(),
+            get_cleared_exc=error,
+        )
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=10,
+        )
+        assert result["stage"] == "get_cleared"
+        assert "transport_error_kind" not in result
+        assert "secret-cookie-value" not in json.dumps(result)
+
+
+class TestNegativeControl:
+    def test_success_uses_one_isolated_bounded_control(self) -> None:
+        """Candidate success alone must not satisfy the acceptance gate."""
+        canary = _import_canary()
+        native = _fake_native(
+            solve_outcome=_cleared_outcome(),
+            get_cleared_response=_ok_response(),
+        )
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=10,
+        )
+        assert result["status"] == "CLEARED"
+        assert result["negative_control"] == "PASS"
+        assert native.calls["constructions"] == 2
+        assert native.calls["candidate_solves"] == 1
+        assert native.calls["control_solves"] == 0
+        assert native.calls["candidate_gets"] == 1
+        assert native.calls["control_gets"] == 1
+        assert native.calls["control_answers"] is None
+        assert len(set(native.calls["browser_ids"])) == 2
+
+    def test_open_control_response_invalidates_candidate_success(self) -> None:
+        """An ordinary same-origin page without clearance is an OPEN_CONTROL rejection."""
+        canary = _import_canary()
+        native = _fake_native(
+            solve_outcome=_cleared_outcome(),
+            get_cleared_response=_ok_response(),
+            control_response=_ok_response(),
+        )
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=10,
+        )
+        assert result["status"] == "FAILED"
+        assert result["category"] == "negative_control_accepted"
+        assert result["stage"] == "negative_control"
+        assert result["negative_control"] == "FAIL"
+        serialized = json.dumps(result)
+        assert "valid-clearance" not in serialized
+        assert "ordinary page" not in serialized
+
+    def test_control_network_error_fails_closed_with_safe_diagnostics(self) -> None:
+        """An unavailable control is inconclusive, never a successful control."""
+        canary = _import_canary()
+        error = type("NetworkError", (Exception,), {})(
+            "secret-cookie=abc123 https://evil.example.com/token"
+        )
+        error.transport_error_kind = "proxy"
+        native = _fake_native(
+            solve_outcome=_cleared_outcome(),
+            get_cleared_response=_ok_response(),
+            control_exc=error,
+        )
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=10,
+        )
+        assert result["status"] == "FAILED"
+        assert result["category"] == "NetworkError"
+        assert result["stage"] == "negative_control"
+        assert result["negative_control"] == "INCONCLUSIVE"
+        assert result["transport_error_kind"] == "proxy"
+        serialized = json.dumps(result)
+        assert "secret-cookie" not in serialized
+        assert "abc123" not in serialized
+        assert "evil.example.com" not in serialized
+
+    def test_control_timeout_fails_closed(self) -> None:
+        canary = _import_canary()
+        native = _fake_native(
+            solve_outcome=_cleared_outcome(),
+            get_cleared_response=_ok_response(),
+            control_exc=TimeoutError("secret-timeout-detail"),
+        )
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=10,
+        )
+        assert result == {
+            "status": "FAILED",
+            "category": "negative_control_timeout",
+            "stage": "negative_control",
+            "negative_control": "INCONCLUSIVE",
+        }
+
+    def test_missing_control_api_fails_closed(self) -> None:
+        """An older native module without a plain GET cannot produce CLEARED."""
+        canary = _import_canary()
+
+        class Options:
+            pass
+
+        class Browser:
+            @classmethod
+            def from_json(cls, *args: object) -> "Browser":
+                return cls()
+
+            async def solve(self, url: str, *, options: object) -> Any:
+                return _cleared_outcome()
+
+            async def get_cleared(self, url: str, clearance: object) -> Any:
+                return _ok_response()
+
+        native = type("LegacyNative", (), {"Browser": Browser, "Options": Options})
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=10,
+        )
+        assert result == {
+            "status": "FAILED",
+            "category": "negative_control_unavailable",
+            "stage": "negative_control",
+            "negative_control": "INCONCLUSIVE",
+        }
+
+    @pytest.mark.parametrize(
+        "cookies",
+        [
+            [],
+            [type("Cookie", (), {"name": "cf_clearance", "value": ""})()],
+            [type("Cookie", (), {"name": "cf_clearance", "value": "   "})()],
+            [type("Cookie", (), {"name": "other", "value": "valid-clearance"})()],
+        ],
+    )
+    def test_candidate_requires_nonempty_cf_clearance_cookie(self, cookies: list[Any]) -> None:
+        """A clearance string alone must not hide a missing or empty cookie jar entry."""
+        canary = _import_canary()
+        outcome = _cleared_outcome()
+        outcome.clearance.cookies = cookies
+        native = _fake_native(
+            solve_outcome=outcome,
+            get_cleared_response=_ok_response(),
+        )
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=10,
+        )
+        assert result["status"] == "FAILED"
+        assert result["category"] == "clearance_empty"
+        assert native.calls["candidate_gets"] == 0
+        assert native.calls["control_gets"] == 0
 
 
 # ── install_shapes in failure output ────────────────────────────────────────
