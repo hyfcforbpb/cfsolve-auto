@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -37,7 +38,9 @@ class Response:
         return self.content.decode()
 
 
-def fake_native(route: str, artifacts: tuple[str, ...]) -> Any:
+def fake_native(
+    route: str, artifacts: tuple[str, ...], *, outcome: Any = None
+) -> Any:
     class Options:
         def __init__(self, *, sink: object = None, raw_sink: bool = False) -> None:
             assert sink is not None
@@ -53,7 +56,7 @@ def fake_native(route: str, artifacts: tuple[str, ...]) -> Any:
             assert url == matrix.ROUTES[route]["url"]
             for name in artifacts:
                 options.sink.artifact(name, b"discarded")
-            return Outcome()
+            return outcome if outcome is not None else Outcome()
 
         async def get_cleared(self, url: str, clearance: object) -> Response:
             return Response()
@@ -61,9 +64,16 @@ def fake_native(route: str, artifacts: tuple[str, ...]) -> Any:
     return type("Native", (), {"Browser": Browser, "Options": Options})
 
 
-def run(route: str, artifacts: tuple[str, ...]) -> dict[str, object]:
+def run(
+    route: str, artifacts: tuple[str, ...], *, outcome: Any = None
+) -> dict[str, object]:
     return asyncio.run(
-        matrix.run_route(route, "edge-158-windows", 120, _native=fake_native(route, artifacts))
+        matrix.run_route(
+            route,
+            "edge-158-windows",
+            120,
+            _native=fake_native(route, artifacts, outcome=outcome),
+        )
     )
 
 
@@ -105,11 +115,57 @@ def test_protected_route_requires_both_current_events_and_accepted_page() -> Non
     assert result["clearance_claim_valid"] is True
 
 
-def test_jsd_exchange_is_accepted_only_on_protected_jsd_route() -> None:
-    """A current JSD POST is clearance evidence only for the protected JSD endpoint."""
-    result = run("js-protected", ("page.html", "jsd-payload.json"))
+def test_direct_jsd_exchange_does_not_require_challenge_page_artifact() -> None:
+    """The native direct-JSD path emits its payload without a separate page.html."""
+    result = run("js-protected", ("jsd-payload.json",))
     assert result["status"] == "CLEARED"
+    assert result["fresh_challenge_observed"] is True
     assert result["fresh_clearance_observed"] is True
+    assert result["clearance_claim_valid"] is True
+
+
+@pytest.mark.parametrize("route", ["turnstile", "interstitial"])
+def test_challenge_page_routes_still_require_page_artifact(route: str) -> None:
+    """A JSD payload cannot substitute for a challenge page on non-JSD routes."""
+    result = run(route, ("jsd-payload.json",))
+    assert result["status"] == "NO_CURRENT_CHALLENGE"
+    assert result["fresh_challenge_observed"] is False
+    assert result["clearance_claim_valid"] is False
+
+
+@pytest.mark.parametrize("route", ["turnstile", "interstitial"])
+def test_challenge_page_routes_require_current_clearance_exchange(route: str) -> None:
+    """A current challenge page without a clearance exchange is not clearance."""
+    result = run(route, ("page.html",))
+    assert result["status"] == "NO_CURRENT_CLEARANCE"
+    assert result["fresh_challenge_observed"] is True
+    assert result["fresh_clearance_observed"] is False
+    assert result["clearance_claim_valid"] is False
+
+
+def test_direct_jsd_payload_without_cf_clearance_is_rejected() -> None:
+    """Fresh JSD evidence cannot turn an empty cookie jar into clearance."""
+    class WithoutClearance:
+        cookies = []
+
+    outcome = Outcome()
+    outcome.clearance = WithoutClearance()
+    result = run("js-protected", ("jsd-payload.json",), outcome=outcome)
+    assert result["status"] == "FAILED"
+    assert result["stage"] == "cf_clearance"
+    assert result["cf_clearance"] is False
+    assert result["clearance_claim_valid"] is False
+
+
+def test_not_cleared_outcome_is_rejected_before_freshness_can_pass() -> None:
+    """Artifact names alone cannot promote a non-cleared native outcome."""
+    outcome = Outcome()
+    outcome.is_cleared = False
+    result = run("js-protected", ("jsd-payload.json",), outcome=outcome)
+    assert result["status"] == "NOT_CLEARED"
+    assert result["fresh_challenge_observed"] is True
+    assert result["fresh_clearance_observed"] is True
+    assert result["clearance_claim_valid"] is False
 
 
 def test_cli_open_control_is_not_a_success_exit(capsys: pytest.CaptureFixture[str]) -> None:
@@ -120,6 +176,42 @@ def test_cli_open_control_is_not_a_success_exit(capsys: pytest.CaptureFixture[st
     )
     assert rc == 1
     assert json.loads(capsys.readouterr().out)["status"] == "OPEN_CONTROL"
+
+
+@pytest.mark.parametrize("status", ["FAILED", "INCONCLUSIVE"])
+def test_cli_failed_or_inconclusive_is_not_a_success_exit(
+    status: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An opted-in single route succeeds only for a verified CLEARED result."""
+    async def inconclusive_route(*args: object, **kwargs: object) -> dict[str, object]:
+        return {"route": "js-protected", "status": status}
+
+    monkeypatch.setattr(matrix, "run_route", inconclusive_route)
+    rc = matrix.main(["--execute", "--route", "js-protected"])
+    assert rc == 1
+    assert json.loads(capsys.readouterr().out)["status"] == status
+
+
+def test_workflow_does_not_mask_route_failures() -> None:
+    """The workflow must aggregate nonzero route exits instead of exiting zero."""
+    workflow = (
+        Path(__file__).parents[2] / ".github" / "workflows" / "native-route-matrix.yml"
+    ).read_text(encoding="utf-8")
+    assert 'if [ "$route_exit" -ne 0 ]; then' in workflow
+    assert "matrix_exit=1" in workflow
+    assert 'exit "$matrix_exit"' in workflow
+    assert "exit 0" not in workflow
+
+
+def test_workflow_executes_only_protected_routes() -> None:
+    """Open controls stay separate from the authorized protected-route matrix."""
+    workflow = (
+        Path(__file__).parents[2] / ".github" / "workflows" / "native-route-matrix.yml"
+    ).read_text(encoding="utf-8")
+    assert "for route in turnstile interstitial js-protected; do" in workflow
+    assert "for route in home public" not in workflow
 
 
 # ── Bounded fixed-shape diagnostics ──────────────────────────────────────────

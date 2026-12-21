@@ -48,19 +48,23 @@ jobs:
           uv run python -c 'import cfsolve_auto_native as n; b = n.Browser.impersonate("edge-158-windows"); assert b.has_jsd_clean_frame(); assert not any(x in __import__("sys").modules for x in ("playwright", "selenium", "pyppeteer")); print("native_profile_ready=true")'
       - name: Run one bounded native attempt per authorized route
         run: |
-          set +e
           # Home and public remain OPEN_CONTROL in the runner and are not
           # contacted by this protected-route matrix. JS Detection is
           # /resources/js-protected, not the open home page.
+          matrix_exit=0
           for route in turnstile interstitial js-protected; do
+            route_exit=0
             timeout --signal=TERM --kill-after=10s 150s \
               uv run python -m tools.profile_lab.native_route_matrix \
               --execute --route "$route" --profile edge-158-windows --timeout 120 \
               --output "matrix-$route.json" \
-              2>/dev/null
-            printf 'route_process_exit=%s\n' "$?"
+              2>/dev/null || route_exit=$?
+            printf 'route=%s route_process_exit=%s\n' "$route" "$route_exit"
+            if [ "$route_exit" -ne 0 ]; then
+              matrix_exit=1
+            fi
           done
-          exit 0
+          exit "$matrix_exit"
       - name: Upload sanitized route results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2

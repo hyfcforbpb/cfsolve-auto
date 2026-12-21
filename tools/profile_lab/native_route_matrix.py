@@ -181,8 +181,15 @@ async def run_route(
         )
         result["token_only"] = bool(outcome.is_token)
         # These names are emitted only after the current attempt receives a
-        # challenge document and submits a JSD payload or clearance form.
-        result["fresh_challenge_observed"] = "page.html" in evidence.names
+        # challenge document and submits a JSD payload or clearance form. The
+        # direct-JSD path parses its challenge without saving a separate
+        # page.html; its payload therefore witnesses both current events.
+        direct_jsd_exchange = (
+            route == "js-protected" and "jsd-payload.json" in evidence.names
+        )
+        result["fresh_challenge_observed"] = (
+            "page.html" in evidence.names or direct_jsd_exchange
+        )
         result["fresh_clearance_observed"] = bool(
             {"jsd-payload.json", "clearance-form.json"}.intersection(evidence.names)
         )
