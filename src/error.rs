@@ -203,10 +203,10 @@ fn classify_transport_error(error: &anyhow::Error) -> TransportErrorKind {
             }
         }
         // Check for io::Error timeout
-        if let Some(io_err) = cause.downcast_ref::<io::Error>() {
-            if io_err.kind() == io::ErrorKind::TimedOut {
-                return TransportErrorKind::Timeout;
-            }
+        if let Some(io_err) = cause.downcast_ref::<io::Error>()
+            && io_err.kind() == io::ErrorKind::TimedOut
+        {
+            return TransportErrorKind::Timeout;
         }
     }
     TransportErrorKind::Other
