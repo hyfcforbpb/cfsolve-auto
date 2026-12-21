@@ -261,15 +261,6 @@ mod tests {
 
     #[test]
     fn classifies_transport_error_kinds() {
-        // Test DNS classification
-        let dns_error = anyhow::Error::new(io::Error::new(
-            io::ErrorKind::NotFound,
-            "dns resolution failed",
-        ))
-        .context("looking up the host");
-        // Note: Without an actual wreq::Error with DnsError in chain, this will be Other
-        // The real classification happens when wreq errors are present
-
         // Test timeout classification via io::Error
         let timeout_error = anyhow::Error::new(io::Error::from(io::ErrorKind::TimedOut))
             .context("request timed out");
