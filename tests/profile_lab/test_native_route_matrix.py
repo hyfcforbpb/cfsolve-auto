@@ -325,3 +325,85 @@ class TestBoundedDiagnostics:
             assert result["target_rejection"] == expected_rejection, (
                 f"Expected {expected_rejection} for {error_msg}"
             )
+
+
+class TestTransportErrorDiagnostics:
+    """Verify that transport_error_kind is emitted for NetworkError."""
+
+    def _fake_native_with_network_error(self, route: str, kind: str) -> Any:
+        """Build a fake native module whose solve raises NetworkError with transport_error_kind."""
+        class Options:
+            def __init__(self, *, sink: object = None, raw_sink: bool = False) -> None:
+                assert sink is not None
+                assert raw_sink is False
+                self.sink = sink
+
+        class NetworkError(Exception):
+            def __init__(self, message: str, transport_error_kind: str) -> None:
+                super().__init__(message)
+                self.transport_error_kind = transport_error_kind
+
+        class Browser:
+            @classmethod
+            def impersonate(cls, profile: str) -> "Browser":
+                return cls()
+
+            async def solve(self, url: str, *, options: object) -> Outcome:
+                raise NetworkError("connection failed", kind)
+
+            async def get_cleared(self, url: str, clearance: object) -> Response:
+                return Response()
+
+        return type("Native", (), {"Browser": Browser, "Options": Options})
+
+    def test_transport_error_kind_emitted(self) -> None:
+        """transport_error_kind must appear when NetworkError carries it."""
+        for kind in ["dns", "connect", "tls", "timeout", "body", "decode", "certificate", "proxy", "other"]:
+            native = self._fake_native_with_network_error("interstitial", kind)
+            result = asyncio.run(
+                matrix.run_route("interstitial", "edge-158-windows", 120, _native=native)
+            )
+            assert result["status"] == "FAILED"
+            assert result["transport_error_kind"] == kind, f"Expected {kind}"
+
+    def test_transport_error_kind_not_emitted_for_other_errors(self) -> None:
+        """transport_error_kind must not appear for non-NetworkError exceptions."""
+        error = RuntimeError("some other error")
+        native = _fake_native_with_solve_error("interstitial", error)
+        result = asyncio.run(
+            matrix.run_route("interstitial", "edge-158-windows", 120, _native=native)
+        )
+        assert "transport_error_kind" not in result
+
+    def test_transport_error_kind_secret_safe(self) -> None:
+        """transport_error_kind must never expose raw URLs or secrets."""
+        class Options:
+            def __init__(self, *, sink: object = None, raw_sink: bool = False) -> None:
+                assert sink is not None
+                assert raw_sink is False
+                self.sink = sink
+
+        class NetworkError(Exception):
+            def __init__(self, message: str) -> None:
+                super().__init__(message)
+                self.transport_error_kind = "connect"
+
+        class Browser:
+            @classmethod
+            def impersonate(cls, profile: str) -> "Browser":
+                return cls()
+
+            async def solve(self, url: str, *, options: object) -> Outcome:
+                raise NetworkError("https://secret.example.com/token=abc123 connection refused")
+
+            async def get_cleared(self, url: str, clearance: object) -> Response:
+                return Response()
+
+        native = type("Native", (), {"Browser": Browser, "Options": Options})
+        result = asyncio.run(
+            matrix.run_route("interstitial", "edge-158-windows", 120, _native=native)
+        )
+        serialized = json.dumps(result)
+        assert "secret.example.com" not in serialized
+        assert "abc123" not in serialized
+        assert result["transport_error_kind"] == "connect"

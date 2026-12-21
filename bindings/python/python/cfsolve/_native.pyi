@@ -9,7 +9,8 @@ class SinkProtocol(Protocol):
 
 class CfSolveError(Exception): ...
 class ConfigError(CfSolveError): ...
-class NetworkError(CfSolveError): ...
+class NetworkError(CfSolveError):
+    transport_error_kind: str
 
 class BlockedError(CfSolveError):
     status: int

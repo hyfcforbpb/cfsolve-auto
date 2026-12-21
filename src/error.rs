@@ -8,6 +8,55 @@ use wreq::StatusCode;
 
 use crate::session::{SinkFailed, Stage};
 
+/// Fixed transport error categories for bounded native diagnostics.
+/// These are secret-safe: no URLs, cookies, tokens, or bodies are exposed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TransportErrorKind {
+    /// DNS resolution failed.
+    Dns,
+    /// TCP connection failed.
+    Connect,
+    /// TLS handshake or certificate validation failed.
+    Tls,
+    /// Request or connection timed out.
+    Timeout,
+    /// Request or response body error.
+    Body,
+    /// Response body decoding failed.
+    Decode,
+    /// Certificate-related error (subset of TLS).
+    Certificate,
+    /// Proxy connection or authentication failed.
+    Proxy,
+    /// Other transport error not covered above.
+    Other,
+}
+
+impl TransportErrorKind {
+    /// Returns the fixed string name for this category.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dns => "dns",
+            Self::Connect => "connect",
+            Self::Tls => "tls",
+            Self::Timeout => "timeout",
+            Self::Body => "body",
+            Self::Decode => "decode",
+            Self::Certificate => "certificate",
+            Self::Proxy => "proxy",
+            Self::Other => "other",
+        }
+    }
+}
+
+impl fmt::Display for TransportErrorKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 /// A failed solve, or a profile that cannot solve.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -15,7 +64,12 @@ pub enum Error {
     /// The profile or options are invalid. Found before any network access.
     Config(anyhow::Error),
     /// A request failed or timed out. Retrying may succeed.
-    Network(anyhow::Error),
+    Network {
+        /// The classified transport error kind.
+        kind: TransportErrorKind,
+        /// The underlying error chain.
+        error: anyhow::Error,
+    },
     /// The page answered with an error status and no challenge.
     Blocked {
         /// HTTP status of the response that blocked navigation.
@@ -65,7 +119,8 @@ impl Error {
                 return Self::Rejected { stage, error };
             }
             if cause.is::<wreq::Error>() || cause.is::<io::Error>() {
-                return Self::Network(error);
+                let kind = classify_transport_error(&error);
+                return Self::Network { kind, error };
             }
         }
         Self::Unsupported(error)
@@ -76,7 +131,7 @@ impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Config(error)
-            | Self::Network(error)
+            | Self::Network { error, .. }
             | Self::Rejected { error, .. }
             | Self::Sink(error)
             | Self::Unsupported(error) => fmt::Display::fmt(error, formatter),
@@ -97,13 +152,64 @@ impl StdError for Error {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self {
             Self::Config(error)
-            | Self::Network(error)
+            | Self::Network { error, .. }
             | Self::Rejected { error, .. }
             | Self::Sink(error)
             | Self::Unsupported(error) => error.source(),
             Self::Blocked { .. } | Self::Challenged { .. } | Self::NotChallenged => None,
         }
     }
+}
+
+/// Classifies a transport error by inspecting the wreq error chain.
+/// Returns a fixed, secret-safe category. Never exposes raw URLs, cookies, tokens, or bodies.
+fn classify_transport_error(error: &anyhow::Error) -> TransportErrorKind {
+    for cause in error.chain() {
+        // Check for wreq::Error and its specific kinds
+        if let Some(wreq_err) = cause.downcast_ref::<wreq::Error>() {
+            // Check timeout first (most specific)
+            if wreq_err.is_timeout() {
+                return TransportErrorKind::Timeout;
+            }
+            // Check DNS
+            if wreq_err.is_dns() {
+                return TransportErrorKind::Dns;
+            }
+            // Check proxy connect
+            if wreq_err.is_proxy_connect() {
+                return TransportErrorKind::Proxy;
+            }
+            // Check connect
+            if wreq_err.is_connect() {
+                return TransportErrorKind::Connect;
+            }
+            // Check TLS (includes certificate errors)
+            if wreq_err.is_tls() {
+                // Try to distinguish certificate errors from other TLS errors
+                // by checking the error message for certificate-related keywords
+                let msg = wreq_err.to_string().to_lowercase();
+                if msg.contains("certificate") || msg.contains("cert") || msg.contains("x509") {
+                    return TransportErrorKind::Certificate;
+                }
+                return TransportErrorKind::Tls;
+            }
+            // Check body
+            if wreq_err.is_body() {
+                return TransportErrorKind::Body;
+            }
+            // Check decode
+            if wreq_err.is_decode() {
+                return TransportErrorKind::Decode;
+            }
+        }
+        // Check for io::Error timeout
+        if let Some(io_err) = cause.downcast_ref::<io::Error>() {
+            if io_err.kind() == io::ErrorKind::TimedOut {
+                return TransportErrorKind::Timeout;
+            }
+        }
+    }
+    TransportErrorKind::Other
 }
 
 /// Marks a failure caused by Cloudflare refusing the answers sent at `stage`.
@@ -154,6 +260,37 @@ mod tests {
     }
 
     #[test]
+    fn classifies_transport_error_kinds() {
+        // Test DNS classification
+        let dns_error = anyhow::Error::new(io::Error::new(
+            io::ErrorKind::NotFound,
+            "dns resolution failed",
+        ))
+        .context("looking up the host");
+        // Note: Without an actual wreq::Error with DnsError in chain, this will be Other
+        // The real classification happens when wreq errors are present
+
+        // Test timeout classification via io::Error
+        let timeout_error = anyhow::Error::new(io::Error::from(io::ErrorKind::TimedOut))
+            .context("request timed out");
+        let classified = Error::classify(timeout_error);
+        assert!(matches!(
+            classified,
+            Error::Network {
+                kind: TransportErrorKind::Timeout,
+                ..
+            }
+        ));
+
+        // Test that Network variant contains the kind
+        let network_err = Error::Network {
+            kind: TransportErrorKind::Connect,
+            error: anyhow::anyhow!("connection refused"),
+        };
+        assert_eq!(network_err.to_string(), "connection refused");
+    }
+
+    #[test]
     fn sets_apart_sink_and_transport_failures() {
         struct Full;
         impl crate::Sink for Full {
@@ -172,6 +309,6 @@ mod tests {
         assert!(failed.to_string().starts_with("loading the page"));
         let truncated = anyhow::Error::new(io::Error::from(io::ErrorKind::UnexpectedEof))
             .context("decoding the response body");
-        assert!(matches!(Error::classify(truncated), Error::Network(_)));
+        assert!(matches!(Error::classify(truncated), Error::Network { .. }));
     }
 }

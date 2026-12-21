@@ -326,6 +326,13 @@ def _failure(exc: BaseException) -> dict[str, Any]:
     factory_count = _parse_factory_source_count(text)
     if factory_count is not None:
         result["factory_source_count"] = factory_count
+    # Extract transport_error_kind from NetworkError if present
+    transport_kind = getattr(exc, "transport_error_kind", None)
+    if transport_kind is not None and isinstance(transport_kind, str):
+        # Validate against allowlisted categories
+        allowed = {"dns", "connect", "tls", "timeout", "body", "decode", "certificate", "proxy", "other"}
+        if transport_kind in allowed:
+            result["transport_error_kind"] = transport_kind
     return result
 
 

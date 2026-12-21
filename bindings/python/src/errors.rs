@@ -34,8 +34,10 @@ pub fn to_py_err(py: Python<'_>, error: cfsolve::Error) -> PyErr {
         cfsolve::Error::Config(_) => {
             ConfigError::new_err(format!("{:#}", anyhow::Error::new(error)))
         }
-        cfsolve::Error::Network(_) => {
-            NetworkError::new_err(format!("{:#}", anyhow::Error::new(error)))
+        cfsolve::Error::Network { kind, .. } => {
+            let err = NetworkError::new_err(format!("{:#}", anyhow::Error::new(error)));
+            let _ = err.value(py).setattr("transport_error_kind", kind.as_str());
+            err
         }
         cfsolve::Error::Blocked { status } => {
             let status = status.as_u16();

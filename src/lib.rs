@@ -81,7 +81,7 @@ pub use browser::Browser;
 #[doc(hidden)]
 pub use deobfuscate::{Deobfuscated, Unconverged, deobfuscate};
 pub use embedding_page::page::Widget;
-pub use error::Error;
+pub use error::{Error, TransportErrorKind};
 pub use http::PageDocument;
 pub use js::{JsObject, JsValue};
 pub use session::{Clearance, Outcome, Sink, Stage};
