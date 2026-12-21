@@ -27,6 +27,10 @@ pub struct Definition<'a> {
     pub(super) run: RunFunction<'a>,
     /// Where the program runner starts a program.
     pub(super) entry: Position,
+    pub(super) arguments: Vec<(
+        crate::js::ast::Binding<'a>,
+        &'a oxc::ast::ast::Expression<'a>,
+    )>,
     dispatch: Dispatch<'a>,
 }
 
@@ -46,6 +50,7 @@ impl<'a> Definition<'a> {
             functions,
             run,
             entry: found.entry,
+            arguments: found.arguments,
             dispatch,
         })
     }

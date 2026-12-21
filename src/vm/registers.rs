@@ -10,6 +10,46 @@
 
 use crate::js;
 
+/// Field names used by one VM generation.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Members {
+    realm: bool,
+}
+
+impl Members {
+    #[must_use]
+    pub(crate) fn realm() -> Self {
+        Self { realm: true }
+    }
+
+    #[must_use]
+    pub(crate) fn is_realm(self) -> bool {
+        self.realm
+    }
+
+    #[must_use]
+    pub(crate) fn of(self, name: &str) -> Option<Member> {
+        if self.realm {
+            return Some(match name {
+                "m" | "U" | "T" | "V" => Member::Mask,
+                "P" | "R" => Member::Integer,
+                "v" => Member::Pc,
+                "A" => Member::Key,
+                "$" => Member::OtherPc,
+                "aa" => Member::OtherKey,
+                "G" => Member::PcIndex,
+                "I" => Member::KeyIndex,
+                "N" => Member::SpecialIndex,
+                "C" => Member::SpecialValue,
+                "H" => Member::Values,
+                "D" => Member::Tags,
+                _ => return None,
+            });
+        }
+        Member::of(name)
+    }
+}
+
 /// Meaning of a field on the register file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Member {
@@ -25,6 +65,9 @@ pub(crate) enum Member {
     /// Register indices for the program counter and dispatch key.
     PcIndex,
     KeyIndex,
+    /// Index of the optional wrapped-value register and that wrapper itself.
+    SpecialIndex,
+    SpecialValue,
     Values,
     Tags,
 }

@@ -17,7 +17,7 @@ use super::mix32;
 use crate::js::ast::{self, Script};
 use crate::vm::HashSet;
 use crate::vm::extract::{self, Accessors};
-use crate::vm::registers::Member;
+use crate::vm::registers::{Member, Members};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Helper {
@@ -72,7 +72,10 @@ pub(super) fn recognize(
         .into_iter()
         .map(|parameter| parameter.symbol_id())
         .collect();
-    let recognizer = Recognizer { script };
+    let recognizer = Recognizer {
+        script,
+        members: accessors.map_or_else(Members::default, |accessors| accessors.members),
+    };
     if let Some(accessors) = accessors
         && let [Statement::IfStatement(branch)] = &body.statements[..]
         && let Some(helper) = recognizer.wrapper(accessors, branch, &parameters)
@@ -140,13 +143,19 @@ pub(super) fn recognize(
 fn constant(member: Member) -> bool {
     matches!(
         member,
-        Member::Mask | Member::Integer | Member::PcIndex | Member::KeyIndex
+        Member::Mask
+            | Member::Integer
+            | Member::PcIndex
+            | Member::KeyIndex
+            | Member::SpecialIndex
+            | Member::SpecialValue
     )
 }
 
 /// Resolves the helper's references in the script declaring it.
 struct Recognizer<'s> {
     script: Script<'s>,
+    members: Members,
 }
 
 impl Recognizer<'_> {
@@ -218,7 +227,7 @@ impl Recognizer<'_> {
         if !mix32::is_symbol(self.script, member.object(), object) {
             return None;
         }
-        Member::of(ast::member_str(member)?)
+        self.members.of(ast::member_str(member)?)
     }
 
     fn target_member(&self, target: &AssignmentTarget<'_>, object: SymbolId) -> Option<Member> {
@@ -535,6 +544,7 @@ pub(super) mod tests {
         let accessors = Accessors {
             read: session.declared("read"),
             write: session.declared("write"),
+            members: Default::default(),
         };
         let recognized =
             |name: &str| match recognize(script, Some(accessors), session.declared(name)) {
@@ -576,6 +586,7 @@ pub(super) mod tests {
         session.accessors = Some(Accessors {
             read: session.declared("read"),
             write: session.declared("write"),
+            members: Default::default(),
         });
         session.intrinsics = intrinsics(&session);
         let mut run = Run::method(&session);
@@ -594,6 +605,54 @@ pub(super) mod tests {
         let arguments = vec![Value::Registers, Value::Number(5.0)];
         let read = run.invoke(&function("read"), Value::Undefined, arguments);
         assert_eq!(read.ok().map(|value| value.expr()), Some(symbolic.expr()));
+    }
+
+    #[test]
+    fn realm_key_setter_is_recognized_with_realm_members() {
+        let source = "function read(r,i) { return r.H[i]; }\
+            function write(r,i,v) { r.H[i] = v; }\
+            function setkey(r,v) {\
+            if ('number' === typeof v && v === (v | 0) && (v !== 0 || 1/v > 0)) {\
+                r.R = 1; r.A = v ^ r.m;\
+            } else { r.R = 0; r.aa = v; }\
+        }";
+        let parsed = ParsedScript::parse("t", source).unwrap();
+        let script = parsed.script();
+        let mut session = Session::empty(script);
+        session.members = crate::vm::registers::Members::realm();
+        session.accessors = Some(Accessors {
+            read: session.declared("read"),
+            write: session.declared("write"),
+            members: crate::vm::registers::Members::realm(),
+        });
+        let accessors = session.accessors;
+
+        let function = session.declared("setkey");
+        assert!(matches!(
+            recognize(script, accessors, function),
+            Some(Helper::Key { returns: false })
+        ));
+
+        session.layout = Layout {
+            pc: 30,
+            key: 50,
+            ..Layout::default()
+        };
+        session.intrinsics = intrinsics(&session);
+        let mut run = Run::method(&session);
+        run.start_at(0, 9);
+        let result = run.invoke(
+            &Callable::Script {
+                name: None,
+                function,
+                scope: None,
+            },
+            Value::Undefined,
+            vec![Value::Registers, Value::Number(137.0)],
+        );
+        assert!(result.is_ok());
+        assert_eq!(run.register_value(50).number(), Some(137.0));
+        assert_eq!(run.register_value(30).number(), Some(0.0));
     }
 
     #[test]

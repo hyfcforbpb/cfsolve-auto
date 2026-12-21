@@ -23,7 +23,7 @@ use super::extract::{self, Accessors, RunFunction};
 use super::interpret::{self, Branching, Frozen, Intrinsics, Plans, Run, Spare, StringDecoder};
 use super::machine::Definition;
 use super::output::{Constant, Position, Term};
-use super::registers::Member;
+use super::registers::{Member, Members};
 use super::value::Value;
 use super::{HashMap, convert};
 use crate::js::ast::{self, Binding, Script};
@@ -31,6 +31,7 @@ use crate::js::ast::{self, Binding, Script};
 pub(crate) struct Session<'ast> {
     /// The script defining the VM, which resolves its bindings.
     pub script: Script<'ast>,
+    pub members: Members,
     /// Functions declared beside the class: handlers and their helpers.
     pub functions: HashMap<SymbolId, &'ast Function<'ast>>,
     /// Function values created lazily and shared across runs. Functions declared beside the
@@ -95,6 +96,7 @@ pub(crate) struct Layout {
     pub key: u8,
     pub program: u8,
     pub cells: u8,
+    pub special: u8,
 }
 
 impl<'ast> Session<'ast> {
@@ -109,6 +111,7 @@ impl<'ast> Session<'ast> {
             ref functions,
             ref run,
             entry,
+            ref arguments,
             ..
         } = definition;
         let constructor = extract::constructor(class)?;
@@ -116,6 +119,7 @@ impl<'ast> Session<'ast> {
         let record_decoder = extract::record_decoder(script, run.accessors.read)
             .and_then(|symbol| functions.get(&symbol).copied());
         let mut session = Self {
+            members: run.members,
             functions: functions.clone(),
             handlers,
             entry,
@@ -124,7 +128,7 @@ impl<'ast> Session<'ast> {
             ..Self::unevaluated(script, constructor)
         };
         (session.bindings, session.unavailable) =
-            interpret::setup(&session, prelude, &body.statements);
+            interpret::setup(&session, prelude, &body.statements, arguments);
         session
             .state
             .insert(run.registers.clone(), Value::Registers);
@@ -151,6 +155,7 @@ impl<'ast> Session<'ast> {
     fn unevaluated(script: Script<'ast>, constructor: &'ast [Statement<'ast>]) -> Self {
         Self {
             script,
+            members: Members::default(),
             functions: HashMap::default(),
             function_values: RefCell::default(),
             compiled: Plans::default(),
@@ -279,6 +284,7 @@ struct Constructed<'a> {
     /// Source fields for the register file program counter and dispatch key indices.
     pc: Option<String>,
     key: Option<String>,
+    special: Option<Value<'a>>,
     registers: Vec<RegisterWrite<'a>>,
 }
 
@@ -500,9 +506,12 @@ fn construct_assignment<'a>(
                 return;
             }
             let field = copied_field(script, &assign.right, copies);
-            match ast::member_str(target).and_then(Member::of) {
+            match ast::member_str(target).and_then(|name| run.session().members.of(name)) {
                 Some(Member::PcIndex) => constructed.pc = field,
                 Some(Member::KeyIndex) => constructed.key = field,
+                Some(Member::SpecialIndex) => {
+                    constructed.special = run.expression(&assign.right).ok();
+                }
                 _ => {}
             }
         }
@@ -569,11 +578,34 @@ fn recover_state<'a>(
         state.insert(name.to_owned(), Value::Number(f64::from(register)));
         Ok(register)
     };
+    let (pc, key, program, cells) = (
+        register(pc)?,
+        register(key)?,
+        register(&names.program)?,
+        register(&names.cells)?,
+    );
+    let special = constructed
+        .special
+        .as_ref()
+        .map(|value| {
+            let (mask, register) =
+                masked(value).context("the VM constructor's special index is not a register")?;
+            masks.extend(mask);
+            Ok::<u8, anyhow::Error>(register)
+        })
+        .transpose()?;
     let layout = Layout {
-        pc: register(pc)?,
-        key: register(key)?,
-        program: register(&names.program)?,
-        cells: register(&names.cells)?,
+        pc,
+        key,
+        program,
+        cells,
+        special: match special {
+            Some(register) => register,
+            None if session.members.is_realm() => {
+                bail!("the VM constructor sets no special register")
+            }
+            None => 0,
+        },
     };
     ensure!(
         masks.len() <= 1,

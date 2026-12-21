@@ -124,7 +124,9 @@ impl<'ast> Run<'ast, '_> {
             Key::Value(value) => value.number(),
         };
         Ok(match object {
-            Value::Registers if let Some(member) = name.and_then(Member::of) => {
+            Value::Registers
+                if let Some(member) = name.and_then(|name| self.session.members.of(name)) =>
+            {
                 self.register_member(member)
             }
             Value::Registers | Value::RegisterSlots(Slots::Values) => {
@@ -284,11 +286,18 @@ impl<'ast> Run<'ast, '_> {
         self.setup_mutation(object);
         let layout = self.session.layout;
         match object {
-            Value::Registers => match key.text().and_then(Member::of) {
+            Value::Registers => match key.text().and_then(|name| self.session.members.of(name)) {
                 Some(Member::Pc | Member::OtherPc) => self.set_register(layout.pc, value),
                 Some(Member::Key | Member::OtherKey) => self.set_register(layout.key, value),
                 // These fields have fixed values in the interpreter model.
-                Some(Member::Mask | Member::Integer | Member::PcIndex | Member::KeyIndex) => {}
+                Some(
+                    Member::Mask
+                    | Member::Integer
+                    | Member::PcIndex
+                    | Member::KeyIndex
+                    | Member::SpecialIndex
+                    | Member::SpecialValue,
+                ) => {}
                 Some(_) => return Err(unsupported("register file member", key)),
                 None => self.write_register(self.register(key)?, value),
             },
@@ -423,6 +432,8 @@ impl<'ast> Run<'ast, '_> {
             Member::OtherPc | Member::OtherKey => Value::Undefined,
             Member::PcIndex => Value::Number(f64::from(layout.pc)),
             Member::KeyIndex => Value::Number(f64::from(layout.key)),
+            Member::SpecialIndex => Value::Number(f64::from(layout.special)),
+            Member::SpecialValue => Value::Undefined,
             Member::Values => Value::RegisterSlots(Slots::Values),
             Member::Tags => Value::RegisterSlots(Slots::Tags),
         }
@@ -537,3 +548,34 @@ const STRING_MEMBERS: &[&str] = &[
     "__lookupGetter__",
     "__lookupSetter__",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::js::ast::ParsedScript;
+    use crate::vm::registers::Members;
+    use crate::vm::session::{Layout, Session};
+
+    #[test]
+    fn realm_key_field_reads_the_key_register_not_a_register_index() {
+        let parsed = ParsedScript::parse("t", "").unwrap();
+        let mut session = Session::empty(parsed.script());
+        session.members = Members::realm();
+        session.layout = Layout {
+            pc: 30,
+            key: 50,
+            program: 60,
+            cells: 206,
+            special: 151,
+        };
+        let mut run = Run::new(&session, &[], Vec::new(), None);
+        run.start_at(0, 9);
+
+        let key = run.get(&Value::Registers, &Key::name("A"));
+        let Ok(key) = key else {
+            panic!("realm A must read the dispatch key, not a register index");
+        };
+
+        assert_eq!(key.expr(), Value::Number(9.0).expr());
+    }
+}

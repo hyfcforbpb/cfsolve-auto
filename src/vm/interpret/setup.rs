@@ -25,6 +25,7 @@ pub(crate) fn setup<'a>(
     session: &Session<'a>,
     prelude: &[&'a Statement<'a>],
     statements: &'a [Statement<'a>],
+    arguments: &[(Binding<'a>, &'a Expression<'a>)],
 ) -> (
     HashMap<Binding<'a>, Value<'a>>,
     HashMap<Binding<'a>, String>,
@@ -33,7 +34,21 @@ pub(crate) fn setup<'a>(
     let around = Env::scope(HashMap::default(), None);
     run.run_setup(around.clone(), prelude.iter().copied());
     run.unavailable.to_mut().clear();
-    let own = Env::scope(HashMap::default(), Some(around.clone()));
+    let mut provided = HashMap::default();
+    for (binding, expression) in arguments {
+        if let Ok(value) = run.expression(expression) {
+            provided.insert(*binding, value);
+        }
+    }
+    if session.members.is_realm() {
+        around
+            .borrow_mut()
+            .variables
+            .retain(|_, value| matches!(value, Value::Namespace(_)));
+    } else {
+        around.borrow_mut().variables.clear();
+    }
+    let own = Env::scope(provided, Some(around.clone()));
     run.run_setup(own.clone(), statements);
     around.borrow_mut().variables.clear();
     let bindings = mem::take(&mut own.borrow_mut().variables);
@@ -164,7 +179,7 @@ mod tests {
     fn initialized(source: &str, names: &[&str]) -> (Vec<Value<'static>>, Vec<String>) {
         let parsed = Box::leak(Box::new(ParsedScript::parse("t", source).unwrap()));
         let session = Session::empty(parsed.script());
-        let (bindings, unavailable) = setup(&session, &[], &parsed.script().program.body);
+        let (bindings, unavailable) = setup(&session, &[], &parsed.script().program.body, &[]);
         let values: Vec<Value<'static>> = names
             .iter()
             .map(|name| {

@@ -21,6 +21,7 @@ fn concrete_register_stack_keeps_its_exception_continuation() {
         key: 241,
         program: 242,
         cells: 243,
+        special: 0,
     };
     session.initial = vec![(7, Value::array(Vec::new()))];
     let mut run = Run::method(&session);

@@ -1934,13 +1934,22 @@ struct RealmStart<'functions, 'a> {
 
 impl<'a> Visit<'a> for RealmStart<'_, 'a> {
     fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
-        if let AssignmentTarget::AssignmentTargetIdentifier(name) = &assignment.left
-            && let Expression::NewExpression(machine) = assignment.right.without_parentheses()
-            && machine.arguments.len() == 4
-            && matches!(&machine.callee, Expression::Identifier(class)
+        let machine = match &assignment.left {
+            AssignmentTarget::AssignmentTargetIdentifier(name) => Some(self.script.binding(name)),
+            target => target
+                .as_member_expression()
+                .and_then(|member| match member.object().without_parentheses() {
+                    Expression::Identifier(object) => Some(self.script.binding(object)),
+                    _ => None,
+                }),
+        };
+        if let Some(machine_binding) = machine
+            && let Expression::NewExpression(new) = assignment.right.without_parentheses()
+            && new.arguments.len() == 4
+            && matches!(&new.callee, Expression::Identifier(class)
                 if self.script.symbol(class) == Some(self.class))
         {
-            self.machines.push(self.script.binding(name));
+            self.machines.push(machine_binding);
         }
         walk::walk_assignment_expression(self, assignment);
     }
@@ -1951,12 +1960,22 @@ impl<'a> Visit<'a> for RealmStart<'_, 'a> {
             && let Some(symbol) = self.script.symbol(callee)
             && let Some(&run) = self.functions.get(&symbol)
             && let [machine, pc, key, _] = &call.arguments[..]
-            && matches!(ast::argument_expression(machine), Expression::Identifier(machine)
-                if self.machines.contains(&self.script.binding(machine)))
-            && let (Expression::NumericLiteral(pc), Expression::NumericLiteral(key)) =
-                (ast::argument_expression(pc), ast::argument_expression(key))
+            && let Some(machine) = (match ast::argument_expression(machine).without_parentheses() {
+                Expression::Identifier(machine) => Some(self.script.binding(machine)),
+                expression => expression
+                    .as_member_expression()
+                    .and_then(|member| match member.object().without_parentheses() {
+                        Expression::Identifier(object) => Some(self.script.binding(object)),
+                        _ => None,
+                    }),
+            })
+            && self.machines.contains(&machine)
+            && let (Some(pc), Some(key)) = (
+                ast::fold_number(ast::argument_expression(pc), &|_| None),
+                ast::fold_number(ast::argument_expression(key), &|_| None),
+            )
         {
-            self.found = Some((run, pc.value, key.value));
+            self.found = Some((run, pc, key));
         }
         walk::walk_call_expression(self, call);
     }
@@ -4304,8 +4323,9 @@ mod tests {
     }
 
     #[test]
-    fn definition_from_script_on_forwarded_starter_fixture() {
+    fn definition_from_script_on_forwarded_starter_member_machine_constant_fold_fixture() {
         // End-to-end: Definition::from_script on a forwarded-starter realm factory.
+        // The real starter stores its machine in a member and folds the entry pc/key with XOR.
         // The fixture uses no elisions so Dispatch::from_loop's resolve_table_array accepts it.
         let source = r#"
             var pk;
@@ -4337,11 +4357,12 @@ mod tests {
                         }
                     }
                     function start(p, g, r, b, extra) {
-                        var m;
-                        m = new M(p, g, r, b);
-                        m.extra = extra;
+                        var f6 = [];
+                        f6[0] = new M(p, g, r, b);
+                        f6[0].extra = extra;
                         try {
-                            let result = b[29](m.S, () => run(m, 0, 218, cells(m)));
+                            let result = b[29](f6[0].S, () => run(
+                                f6[0], 0x10 ^ 0x10, 0xD8 ^ 0x02, cells(f6[0])));
                             return result;
                         } finally {}
                     }
@@ -4359,7 +4380,50 @@ mod tests {
         let parsed = ParsedScript::parse("t", source).expect("test script must parse");
         let definition = crate::vm::Definition::from_script(parsed.script())
             .expect("forwarded-starter fixture must produce a definition");
+        assert_eq!(definition.entry, Position::new(0, 218));
         assert_eq!(definition.run.dispatch.function.id.as_ref().unwrap().name, "dispatch");
+    }
+
+    #[test]
+    fn realm_start_rejects_nonconstant_entry_expressions() {
+        for (pc, key) in [("p", "218"), ("0", "g"), ("p ^ 1", "218")] {
+            let source = format!(
+                "function outer() {{\
+                    class M {{}}\
+                    function run(m, pc, key, cells) {{}}\
+                    function start(p, g, r, b, extra) {{\
+                        var f6 = [];\
+                        f6[0] = new M(p, g, r, b);\
+                        run(f6[0], {pc}, {key}, []);\
+                    }}\
+                }}"
+            );
+            let parsed = ParsedScript::parse("t", &source).expect("test script must parse");
+            let script = parsed.script();
+            let Statement::FunctionDeclaration(outer) = &script.program.body[0] else {
+                panic!("expected the outer function");
+            };
+            let body = outer.body.as_deref().expect("the outer function has a body");
+            let declarations = functions(&body.statements);
+            let class = body
+                .statements
+                .iter()
+                .find_map(|statement| match statement {
+                    Statement::ClassDeclaration(class) => Some(class.id.as_ref()?.symbol_id()),
+                    _ => None,
+                })
+                .expect("the fixture declares its machine class");
+            let start = declarations
+                .values()
+                .find(|function| function.id.as_ref().is_some_and(|id| id.name == "start"))
+                .copied()
+                .expect("the fixture declares its starter");
+
+            assert!(
+                realm_start(script, &declarations, class, start).is_none(),
+                "nonconstant entry must be rejected: pc={pc}, key={key}"
+            );
+        }
     }
 
     #[test]
