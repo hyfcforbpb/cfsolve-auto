@@ -1195,6 +1195,14 @@ impl<'a> Matcher<'_, 'a, '_> {
                     && template.prefix == actual.prefix
                     && self.simple_target(&template.argument, &actual.argument, state)
             }
+            (Expression::SequenceExpression(template), Expression::SequenceExpression(actual)) => {
+                template.expressions.len() == actual.expressions.len()
+                    && template
+                        .expressions
+                        .iter()
+                        .zip(&actual.expressions)
+                        .all(|(template, actual)| self.expression(template, actual, state))
+            }
             (
                 Expression::ConditionalExpression(template),
                 Expression::ConditionalExpression(actual),
@@ -1911,6 +1919,17 @@ mod tests {
         ] {
             assert!(check(template, other).is_none(), "{other}");
         }
+    }
+
+    #[test]
+    fn matches_sequence_expressions() {
+        assert!(
+            check(
+                "function f(a) { return (a === null, a === undefined); }",
+                "function f(b) { return (b === null, b === undefined); }",
+            )
+            .is_some()
+        );
     }
 
     #[test]
