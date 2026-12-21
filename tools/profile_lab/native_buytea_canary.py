@@ -431,7 +431,7 @@ def run_canary(
                     "category": "response_error",
                     "stage": "get_cleared",
                 }
-        except asyncio.TimeoutError:
+        except (asyncio.TimeoutError, TimeoutError):
             return {
                 "status": "FAILED",
                 "category": "get_cleared_timeout",
@@ -466,7 +466,7 @@ def run_canary(
                 timeout,
             )
             control_accepted = _accepted_response(control_response)
-        except asyncio.TimeoutError:
+        except (asyncio.TimeoutError, TimeoutError):
             return {
                 "status": "FAILED",
                 "category": "negative_control_timeout",
