@@ -40,6 +40,8 @@ pub(super) struct Found<'a> {
     pub entry: Position,
     /// Actual arguments of the factory enclosing the VM body.
     pub arguments: Vec<(Binding<'a>, &'a Expression<'a>)>,
+    /// Whether this VM was found through a realm factory (nested functions).
+    pub is_realm: bool,
 }
 
 /// Finds the VM from its one program runner: the class the runner constructs, the run function
@@ -91,6 +93,7 @@ pub(super) fn find<'a>(script: Script<'a>) -> Result<Found<'a>> {
         run,
         entry: Position::new(pc, key),
         arguments: Vec::new(),
+        is_realm: false,
     })
 }
 
@@ -136,6 +139,20 @@ pub(super) fn functions<'a>(
             }
             _ => None,
         })
+        .collect()
+}
+
+/// Collects all functions within `body`'s span, including nested declarations.
+/// This is needed for realm factories where `gbb` and other functions are nested
+/// inside `start` rather than being direct declarations of the body.
+pub(super) fn realm_functions<'a>(
+    script: Script<'a>,
+    body: &'a FunctionBody<'a>,
+) -> HashMap<SymbolId, &'a Function<'a>> {
+    script
+        .functions()
+        .filter(|function| body.span.contains_inclusive(function.span))
+        .filter_map(|function| Some((function.id.as_ref()?.symbol_id(), function)))
         .collect()
 }
 
@@ -1826,6 +1843,7 @@ fn realm_definition<'a>(script: Script<'a>, function: &'a Function<'a>) -> Optio
         run,
         entry: Position::new(convert::position(pc)?, convert::byte(key)?),
         arguments: realm_arguments(script, function).unwrap_or_default(),
+        is_realm: true,
     })
 }
 
@@ -1902,7 +1920,11 @@ fn forwarded_run<'a>(
             if self.found.is_none()
                 && let Expression::Identifier(callee) = &call.callee
                 && let Some(symbol) = self.script.symbol(callee)
-                && let Some(&function) = self.functions.get(&symbol)
+                && let Some(function) = self
+                    .functions
+                    .get(&symbol)
+                    .copied()
+                    .or_else(|| declared_function(self.script, symbol))
                 && call.arguments.len() == self.parameters.len()
                 && call
                     .arguments
@@ -1966,7 +1988,11 @@ impl<'a> Visit<'a> for RealmStart<'_, 'a> {
         if self.found.is_none()
             && let Expression::Identifier(callee) = &call.callee
             && let Some(symbol) = self.script.symbol(callee)
-            && let Some(&run) = self.functions.get(&symbol)
+            && let Some(run) = self
+                .functions
+                .get(&symbol)
+                .copied()
+                .or_else(|| declared_function(self.script, symbol))
             && let Some((pc, machine, key)) = (match (&call.arguments[..], run.params.items.len()) {
                 ([machine, pc, key, _], 4) => Some((pc, machine, key)),
                 ([pc, machine, key, _, _], 5) => Some((pc, machine, key)),
@@ -4652,5 +4678,320 @@ mod tests {
             result.is_err(),
             "legacy array dispatch must reject elisions: {legacy_source}"
         );
+    }
+
+    #[test]
+    fn nested_gbb_in_realm_factory() {
+        // Real gbb is nested ~13 levels inside the realm factory, so `functions(&body.statements)`
+        // only finds direct declarations and `RealmStart.functions.get(gbb)` returns None.
+        let source = r#"
+            var pk;
+            O._helper = (function() {
+            pk = O._realmRunner = (function(realm, bridge, names) {
+                return (function() {
+                    var handlers;
+                    handlers = [noop, (m) => {}];
+                    function noop(m) {}
+                    class M {
+                        constructor() {
+                            this.i = [];
+                            this.o = 3;
+                            this.da = 2;
+                            this.pc = 0;
+                            this.key = 1;
+                            this.special = 4;
+                            var registers = this.i;
+                            registers.G = this.pc;
+                            registers.I = this.key;
+                            registers.N = this.special;
+                        }
+                    }
+                    function cells(m) { return []; }
+                    function start(p, g, r, b, extra) {
+                        var f6 = [];
+                        f6[0] = new M(p, g, r, b);
+                        f6[0].extra = extra;
+                        // gbb is nested inside start, not a direct declaration of the body
+                        function gbb(hbb, oab, pab, qab, rab) {
+                            var registers, cellIndex, program;
+                            registers = oab.i;
+                            cellIndex = oab.o;
+                            program = oab.da;
+                            write(registers, cellIndex, qab);
+                            program = read(registers, program);
+                            return dispatch(oab, registers, [], program);
+                        }
+                        function read(registers, index) {}
+                        function write(registers, index, value) {}
+                        function dispatch(m, registers, stack, program) {
+                            while (stack.length !== 0) {
+                                var opcode;
+                                opcode = 0;
+                                switch (opcode) {
+                                    case 0: noop(m); break;
+                                }
+                            }
+                        }
+                        try {
+                            let result = b[29](f6[0].S, () => gbb(
+                                0x10 ^ 0x10, f6[0], 0xD8 ^ 0x02, cells(f6[0]), null));
+                            return result;
+                        } finally {}
+                    }
+                    return function(r, b) {
+                        return function(p, g) {
+                            return start(p, g, r, b, null);
+                        };
+                    };
+                })()(realm, bridge);
+            })(realm, bridge, names);
+            return {};
+            })();
+        "#;
+        let parsed = ParsedScript::parse("t", source).expect("test script must parse");
+        let definition = crate::vm::Definition::from_script(parsed.script())
+            .expect("nested gbb realm factory must produce a definition");
+        assert_eq!(definition.entry, Position::new(0, 218));
+        assert_eq!(definition.run.cells, "o");
+        assert_eq!(
+            definition.run.dispatch.arguments,
+            [
+                Argument::Machine,
+                Argument::Registers,
+                Argument::Other,
+                Argument::Program
+            ]
+        );
+        let machine = crate::vm::Machine::try_new(&definition)
+            .expect("nested gbb machine mapping must initialize the VM");
+        assert_eq!(machine.session.layout.cells, 3);
+    }
+
+    #[test]
+    fn nested_gbb_five_param_pc_first() {
+        // Test nested gbb with five-parameter pc-first form
+        let source = r#"
+            var pk;
+            O._helper = (function() {
+            pk = O._realmRunner = (function(realm, bridge, names) {
+                return (function() {
+                    var handlers;
+                    handlers = [noop, (m) => {}];
+                    function noop(m) {}
+                    class M {
+                        constructor() {
+                            this.i = [];
+                            this.o = 3;
+                            this.da = 2;
+                            this.pc = 0;
+                            this.key = 1;
+                            this.special = 4;
+                            var registers = this.i;
+                            registers.G = this.pc;
+                            registers.I = this.key;
+                            registers.N = this.special;
+                        }
+                    }
+                    function cells(m) { return []; }
+                    function start(p, g, r, b, extra) {
+                        var f6 = [];
+                        f6[0] = new M(p, g, r, b);
+                        f6[0].extra = extra;
+                        // gbb is nested inside start with five-param pc-first form
+                        function gbb(hbb, oab, pab, qab, rab) {
+                            var registers, cellIndex, program;
+                            registers = oab.i;
+                            cellIndex = oab.o;
+                            program = oab.da;
+                            write(registers, cellIndex, qab);
+                            program = read(registers, program);
+                            return dispatch(oab, registers, [], program);
+                        }
+                        function read(registers, index) {}
+                        function write(registers, index, value) {}
+                        function dispatch(m, registers, stack, program) {
+                            while (stack.length !== 0) {
+                                var opcode;
+                                opcode = 0;
+                                switch (opcode) {
+                                    case 0: noop(m); break;
+                                }
+                            }
+                        }
+                        try {
+                            let result = b[29](f6[0].S, () => gbb(
+                                0x10 ^ 0x10, f6[0], 0xD8 ^ 0x02, cells(f6[0]), null));
+                            return result;
+                        } finally {}
+                    }
+                    return function(r, b) {
+                        return function(p, g) {
+                            return start(p, g, r, b, null);
+                        };
+                    };
+                })()(realm, bridge);
+            })(realm, bridge, names);
+            return {};
+            })();
+        "#;
+        let parsed = ParsedScript::parse("t", source).expect("test script must parse");
+        let definition = crate::vm::Definition::from_script(parsed.script())
+            .expect("nested gbb five-param pc-first must produce a definition");
+        assert_eq!(definition.entry, Position::new(0, 218));
+        let machine = crate::vm::Machine::try_new(&definition)
+            .expect("nested gbb five-param machine must initialize");
+        assert_eq!(machine.session.layout.cells, 3);
+    }
+
+    #[test]
+    fn nested_gbb_member_machine() {
+        // Test nested gbb with member machine (f6[0] instead of plain identifier)
+        let source = r#"
+            var pk;
+            O._helper = (function() {
+            pk = O._realmRunner = (function(realm, bridge, names) {
+                return (function() {
+                    var handlers;
+                    handlers = [noop, (m) => {}];
+                    function noop(m) {}
+                    class M {
+                        constructor() {
+                            this.i = [];
+                            this.o = 3;
+                            this.da = 2;
+                            this.pc = 0;
+                            this.key = 1;
+                            this.special = 4;
+                            var registers = this.i;
+                            registers.G = this.pc;
+                            registers.I = this.key;
+                            registers.N = this.special;
+                        }
+                    }
+                    function cells(m) { return []; }
+                    function start(p, g, r, b, extra) {
+                        var f6 = [];
+                        f6[0] = new M(p, g, r, b);
+                        f6[0].extra = extra;
+                        // gbb is nested inside start, called with member machine f6[0]
+                        function gbb(hbb, oab, pab, qab, rab) {
+                            var registers, cellIndex, program;
+                            registers = oab.i;
+                            cellIndex = oab.o;
+                            program = oab.da;
+                            write(registers, cellIndex, qab);
+                            program = read(registers, program);
+                            return dispatch(oab, registers, [], program);
+                        }
+                        function read(registers, index) {}
+                        function write(registers, index, value) {}
+                        function dispatch(m, registers, stack, program) {
+                            while (stack.length !== 0) {
+                                var opcode;
+                                opcode = 0;
+                                switch (opcode) {
+                                    case 0: noop(m); break;
+                                }
+                            }
+                        }
+                        try {
+                            let result = b[29](f6[0].S, () => gbb(
+                                0, f6[0], 218, cells(f6[0]), null));
+                            return result;
+                        } finally {}
+                    }
+                    return function(r, b) {
+                        return function(p, g) {
+                            return start(p, g, r, b, null);
+                        };
+                    };
+                })()(realm, bridge);
+            })(realm, bridge, names);
+            return {};
+            })();
+        "#;
+        let parsed = ParsedScript::parse("t", source).expect("test script must parse");
+        let definition = crate::vm::Definition::from_script(parsed.script())
+            .expect("nested gbb member machine must produce a definition");
+        assert_eq!(definition.entry, Position::new(0, 218));
+        let machine = crate::vm::Machine::try_new(&definition)
+            .expect("nested gbb member machine must initialize");
+        assert_eq!(machine.session.layout.cells, 3);
+    }
+
+    #[test]
+    fn nested_gbb_xor_entry() {
+        // Test nested gbb with XOR entry expressions
+        let source = r#"
+            var pk;
+            O._helper = (function() {
+            pk = O._realmRunner = (function(realm, bridge, names) {
+                return (function() {
+                    var handlers;
+                    handlers = [noop, (m) => {}];
+                    function noop(m) {}
+                    class M {
+                        constructor() {
+                            this.i = [];
+                            this.o = 3;
+                            this.da = 2;
+                            this.pc = 0;
+                            this.key = 1;
+                            this.special = 4;
+                            var registers = this.i;
+                            registers.G = this.pc;
+                            registers.I = this.key;
+                            registers.N = this.special;
+                        }
+                    }
+                    function cells(m) { return []; }
+                    function start(p, g, r, b, extra) {
+                        var f6 = [];
+                        f6[0] = new M(p, g, r, b);
+                        f6[0].extra = extra;
+                        // gbb is nested inside start, called with XOR entry
+                        function gbb(hbb, oab, pab, qab, rab) {
+                            var registers, cellIndex, program;
+                            registers = oab.i;
+                            cellIndex = oab.o;
+                            program = oab.da;
+                            write(registers, cellIndex, qab);
+                            program = read(registers, program);
+                            return dispatch(oab, registers, [], program);
+                        }
+                        function read(registers, index) {}
+                        function write(registers, index, value) {}
+                        function dispatch(m, registers, stack, program) {
+                            while (stack.length !== 0) {
+                                var opcode;
+                                opcode = 0;
+                                switch (opcode) {
+                                    case 0: noop(m); break;
+                                }
+                            }
+                        }
+                        try {
+                            let result = b[29](f6[0].S, () => gbb(
+                                0x10 ^ 0x10, f6[0], 0xD8 ^ 0x02, cells(f6[0]), null));
+                            return result;
+                        } finally {}
+                    }
+                    return function(r, b) {
+                        return function(p, g) {
+                            return start(p, g, r, b, null);
+                        };
+                    };
+                })()(realm, bridge);
+            })(realm, bridge, names);
+            return {};
+            })();
+        "#;
+        let parsed = ParsedScript::parse("t", source).expect("test script must parse");
+        let definition = crate::vm::Definition::from_script(parsed.script())
+            .expect("nested gbb XOR entry must produce a definition");
+        assert_eq!(definition.entry, Position::new(0, 218));
+        let machine = crate::vm::Machine::try_new(&definition)
+            .expect("nested gbb XOR entry machine must initialize");
+        assert_eq!(machine.session.layout.cells, 3);
     }
 }

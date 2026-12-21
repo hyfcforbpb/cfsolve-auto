@@ -39,7 +39,11 @@ impl<'a> Definition<'a> {
     /// dispatch loop has the expected shape.
     pub(crate) fn from_script(script: Script<'a>) -> Result<Self> {
         let found = extract::find(script).context("finding the VM")?;
-        let functions = extract::functions(&found.body.statements);
+        let functions = if found.is_realm {
+            extract::realm_functions(script, found.body)
+        } else {
+            extract::functions(&found.body.statements)
+        };
         let run = extract::run_function(script, &functions, found.run)?;
         let dispatch = Dispatch::from_loop(script, &run.dispatch)?;
         Ok(Self {
