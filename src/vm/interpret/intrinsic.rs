@@ -1207,7 +1207,14 @@ mod tests {
                 Value::Undefined,
                 vec![
                     Value::Number(28.0),
-                    Value::Object(Rc::new(RefCell::new(Vec::new()))),
+                    Value::Object(Rc::new(RefCell::new(vec![(
+                        "valueOf".into(),
+                        Value::function(Callable::Script {
+                            name: None,
+                            function: interpreted.declared("valueOf"),
+                            scope: None,
+                        }),
+                    )]))),
                 ],
             )
             .unwrap_or_else(|_| panic!("the interpreted control converts an object"));
