@@ -1,0 +1,413 @@
+{
+  "schema_version": 1,
+  "manifest_id": "gate0-offline-fixtures-2026-12-21",
+  "required_live_builds": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+  "fixtures": [
+    {
+      "id": "buytea-current",
+      "build": "buytea-current",
+      "route": "/resources/js-protected",
+      "source": {
+        "root": "capture",
+        "path": ".agents/current-buytea/orchestrator.decoded.js",
+        "sha256": "9c1c92258bd54946a081079a7744e62b684077abcabb69ab2b16a311b1bc4554",
+        "bytes": 776253
+      },
+      "program": {
+        "root": "capture",
+        "path": ".agents/differential/direct-vm/out/opcode43-snapshot.json",
+        "encoding": "base64-json-field",
+        "field": "program_table_base64",
+        "artifact_sha256": "0ce72ee1f9a7e6a9d94c1208a4514458f7c71d75c0d36b86ab936496b26d1422",
+        "decoded_sha256": "a73c5d6c3e575d95e216616b6e1568ddd4607513d3e00994b86d4b3b7192a329",
+        "decoded_bytes": 40877,
+        "fnv1a64": "97aa8bacfe79b20e"
+      },
+      "expected": {"stage": "chrome_prefix_32", "outcome": "pass"},
+      "oracles": [
+        {
+          "root": "capture",
+          "path": ".agents/differential/direct-vm/out/chrome-sequence-sanitized.json",
+          "sha256": "fdafd12e5987e71a1cd58f452e2abae0fb5f1cac2d42ec4a6aaca45166de2d3b",
+          "marker": "\"pc_chain_complete\": true"
+        }
+      ]
+    },
+    {
+      "id": "native-live1",
+      "build": "native-live1",
+      "route": "/resources/js-protected",
+      "source": {
+        "root": "reference",
+        "path": "target/issue-52/native-live1/orchestrator.deobfuscated.js",
+        "sha256": "332542c7d63f0af941c57c4afe275d7b1c04abbe2306e5e4d798a6fba3079c78",
+        "bytes": 699454
+      },
+      "program": {
+        "root": "reference",
+        "path": "target/issue-52/native-live1/initial-program.txt",
+        "encoding": "base64",
+        "artifact_sha256": "82613417d08a278208553f1806ae276ca674f71eec90aabf64514b107101212a",
+        "decoded_sha256": "c451bb864ef5b41de4c07b16827f663b18aa63091b2efaf03b1fcfa4ed34902c",
+        "decoded_bytes": 40772,
+        "fnv1a64": "acb0c4ef1eca5545"
+      },
+      "expected": {"stage": "prepared_session", "outcome": "pass"},
+      "oracles": [
+        {
+          "root": "reference",
+          "path": "target/issue-52/native-live1-callable-report.md",
+          "sha256": "7f3f5121604eecc392c45087d3e2a4f8ed4f71cfc6d830ab060ab91d7f02e0fc",
+          "marker": "recovers_the_native_live1_key_transform ... ok"
+        }
+      ]
+    },
+    {
+      "id": "native-live2",
+      "build": "native-live2",
+      "route": "/resources/js-protected",
+      "source": {
+        "root": "reference",
+        "path": "target/issue-52/native-live2/orchestrator.deobfuscated.js",
+        "sha256": "c0291844bb4e7ba56adeefc343b9ba5fe0ca049f509680f93a1bf452958e9373",
+        "bytes": 725417
+      },
+      "program": {
+        "root": "reference",
+        "path": "target/issue-52/native-live2/initial-program.txt",
+        "encoding": "base64",
+        "artifact_sha256": "69dd75176dbfb4d6dc430f756ec20753bfd1849a85f0c13fa0a2260f3a1e417c",
+        "decoded_sha256": "5d3740d76d8e0fe2f2344cf9574afdbe2af574711193669d5eb3c16fdb8aa08c",
+        "decoded_bytes": 40885,
+        "fnv1a64": "5e10f6f24023add6"
+      },
+      "expected": {"stage": "prepared_session", "outcome": "pass"},
+      "oracles": [
+        {
+          "root": "reference",
+          "path": "target/issue-52/live2-callable-fix-report.md",
+          "sha256": "b8036b3cdd5e00f088dea92faafda8beb0a1b121e6583cb20fd1231eb013a112",
+          "marker": "live2 key-transform"
+        }
+      ]
+    },
+    {
+      "id": "native-live3",
+      "build": "native-live3",
+      "route": "/resources/js-protected",
+      "source": {
+        "root": "reference",
+        "path": "target/issue-52/native-live3/orchestrator.deobfuscated.js",
+        "sha256": "c624ee9daa8c913419fa6351fa8e74bdb25c78ce5792113ae2fcdba4c2e88af6",
+        "bytes": 723634
+      },
+      "program": {
+        "root": "reference",
+        "path": "target/issue-52/native-live3/initial-program.txt",
+        "encoding": "base64",
+        "artifact_sha256": "e4b5244ebf9b3d83fe367b5a5303b240d323cd4632ae5c4a8c4ebd1ae106f7e2",
+        "decoded_sha256": "4f93d0a0b5964d942cca8f049a041e83e754af8b34f750fcb00844c46d807079",
+        "decoded_bytes": 40885,
+        "fnv1a64": "58a97d307fe04d87"
+      },
+      "expected": {"stage": "machine_constructor", "outcome": "pass"},
+      "oracles": [
+        {
+          "root": "reference",
+          "path": "target/issue-52/native-live3-constructor-report.md",
+          "sha256": "a8fdd8809c41b2400f95dbda1876d9d0b6862696d8c376b74e703fe06503ab92",
+          "marker": "native_live3_constructor_recovers_realm_indices"
+        }
+      ]
+    },
+    {
+      "id": "native-live4",
+      "build": "native-live4",
+      "route": "/resources/js-protected",
+      "source": {
+        "root": "reference",
+        "path": "target/issue-52/native-live4/orchestrator.deobfuscated.js",
+        "sha256": "b72a586f078534041141f2a8436c1630114ab9159707d6f036d84f7d9aba4557",
+        "bytes": 726178
+      },
+      "program": {
+        "root": "reference",
+        "path": "target/issue-52/native-live4/initial-program.txt",
+        "encoding": "base64",
+        "artifact_sha256": "41dc0c68b395210a3c2d714e4fcee4e262e755b05ceb4e0e605f53d903223e3b",
+        "decoded_sha256": "eee205e9c81721657f0f1b63c74158f7f271a7276b2b559206a8eab8f4fd745f",
+        "decoded_bytes": 40885,
+        "fnv1a64": "570268ea2ae1b167"
+      },
+      "expected": {"stage": "key_transform", "outcome": "fail"},
+      "oracles": [
+        {
+          "root": "reference",
+          "path": "target/issue-52/native-live4-key-transform-report.md",
+          "sha256": "7fcff2d940298be2b30a178ee19914a6273465bdae554f28821b58c3e177d3c0",
+          "marker": "1244 instructions / 30 functions / 19 failures"
+        }
+      ]
+    },
+    {
+      "id": "native-live5",
+      "build": "native-live5",
+      "route": "/resources/js-protected",
+      "source": {
+        "root": "reference",
+        "path": "target/issue-52/native-live5/orchestrator.deobfuscated.js",
+        "sha256": "4e9f84f3c6ff0c6cc92d1de0f40b1489477ce349350efd5e213ad3b38520e6a4",
+        "bytes": 704952
+      },
+      "program": {
+        "root": "reference",
+        "path": "target/issue-52/native-live5/initial-program.txt",
+        "encoding": "base64",
+        "artifact_sha256": "711e0fd5336e38c6eab7788c941777104865f015a4ad213d1c11bb83688e1084",
+        "decoded_sha256": "d0ec5d8c32cc38da779dce2763e80b3e029b228b13516aa892e1f8a98d58489d",
+        "decoded_bytes": 40893,
+        "fnv1a64": "4315befe50fd791d"
+      },
+      "expected": {"stage": "prepared_session", "outcome": "pass"},
+      "oracles": [
+        {
+          "root": "reference",
+          "path": "target/issue-52/native-live5-analysis.md",
+          "sha256": "7f1f99a3e19f256e27f3a7df031bc92c7c59ced7486341214fc0a364fbd3e07d",
+          "marker": "3074 instructions / 43 functions / 2 hidden / 0 failures"
+        }
+      ]
+    },
+    {
+      "id": "native-live6",
+      "build": "native-live6",
+      "route": "/resources/js-protected",
+      "source": {
+        "root": "reference",
+        "path": "target/issue-52/native-live6/orchestrator.deobfuscated.js",
+        "sha256": "746d1015aa7ce5e181d1ffca07a6e4f3a49c5bed6e59764eff126051a98eb553",
+        "bytes": 698843
+      },
+      "program": {
+        "root": "reference",
+        "path": "target/issue-52/native-live6/initial-program.txt",
+        "encoding": "base64",
+        "artifact_sha256": "da4e681ed2c1f670de6bf6ccdf1f63abc2670808e78aa07dc8e381be5e0ac0d1",
+        "decoded_sha256": "cb09dccc0e233cf61b6519d4d13af7d540f8e85c40d0b3829e75a0cf43ef76e2",
+        "decoded_bytes": 40748,
+        "fnv1a64": "efa8ca620d515413"
+      },
+      "expected": {"stage": "prepared_session", "outcome": "pass"},
+      "oracles": [
+        {
+          "root": "reference",
+          "path": "target/issue-52/native-live6-op219-verification.md",
+          "sha256": "e589105aabe5c139de5ff116bcbbc381b2aea051d392473fa91595c160ca8fb6",
+          "marker": "3080 instructions / 43 functions / 2 hidden / 0 failures"
+        }
+      ]
+    },
+    {
+      "id": "native-live7",
+      "build": "native-live7",
+      "route": "/resources/js-protected",
+      "source": {
+        "root": "reference",
+        "path": "target/issue-52/native-live7/orchestrator.deobfuscated.js",
+        "sha256": "1022218dd82a49340487cc9a74102742828ffff72059da56b737bda09e5d165f",
+        "bytes": 710069
+      },
+      "program": {
+        "root": "reference",
+        "path": "target/issue-52/native-live7/initial-program.txt",
+        "encoding": "base64",
+        "artifact_sha256": "e1e6123bd39e3fd2b7ed32c7bc1ecedf8bd65c9cbae102866ede0ac7ad7fd23d",
+        "decoded_sha256": "fe722c9d126b823b323ef649aa156f2a19b49d16f4cbf03675b15c64f9913f2b",
+        "decoded_bytes": 40897,
+        "fnv1a64": "b7650dd719c760b5"
+      },
+      "expected": {"stage": "prepared_session", "outcome": "pass"},
+      "oracles": [
+        {
+          "root": "reference",
+          "path": "target/issue-52/native-live7-first-failure-report.md",
+          "sha256": "bd7b5b0eeae557e03b73af0aded1e07e4282aee4bc606cc7416b059be5629165",
+          "marker": "3084 instructions / 43 functions / 2 hidden / 0 failures"
+        }
+      ]
+    },
+    {
+      "id": "native-live8",
+      "build": "native-live8",
+      "route": "/resources/js-protected",
+      "source": {
+        "root": "reference",
+        "path": "target/issue-52/native-live8/orchestrator.deobfuscated.js",
+        "sha256": "02d309f5cbb35653e98e5d3af601a72025455bb657405be4e5fdb25d6091e018",
+        "bytes": 706067
+      },
+      "program": {
+        "root": "reference",
+        "path": "target/issue-52/native-live8/initial-program.txt",
+        "encoding": "base64",
+        "artifact_sha256": "e286d866ee49e6b84b04682e61a6ab35a66312336e0dcab2dc2ed6a2912876a5",
+        "decoded_sha256": "95419ad9b4cb3eea9eba5e0caae15828df0d3b77442743c6c25bb9be8d62a1fe",
+        "decoded_bytes": 40727,
+        "fnv1a64": "08ef4937ec70e2e4"
+      },
+      "expected": {"stage": "prepared_session", "outcome": "pass"},
+      "oracles": [
+        {
+          "root": "reference",
+          "path": "target/issue-52/live8-binary-helpers-report.md",
+          "sha256": "238831b42e404587a76798ce3338d6da7851d90bb6bab9240573b4672d8132e8",
+          "marker": "live8 PreparedSession"
+        }
+      ]
+    },
+    {
+      "id": "native-live9",
+      "build": "native-live9",
+      "route": "/resources/js-protected",
+      "source": {
+        "root": "reference",
+        "path": "target/issue-52/native-live9/orchestrator.deobfuscated.js",
+        "sha256": "bf69ba85900cff2e27a9d949efae690c5ea1dee7c0354584a2c671d60732e3e2",
+        "bytes": 704265
+      },
+      "program": {
+        "root": "reference",
+        "path": "target/issue-52/native-live9/initial-program.txt",
+        "encoding": "base64",
+        "artifact_sha256": "61a4cedd873db6b15a9f404a085089ac659e371cd6c9899dc2acde4f6cf17aa5",
+        "decoded_sha256": "2387347ab58ca0c57d2fe54544ba278e17d8099ed8b8786433bf32ff5aa1e4c4",
+        "decoded_bytes": 40833,
+        "fnv1a64": "216aa1ec133c242d"
+      },
+      "expected": {"stage": "prepared_session", "outcome": "pass"},
+      "oracles": [
+        {
+          "root": "reference",
+          "path": "target/issue-52/live9-wk-binary-report.md",
+          "sha256": "50c8666766d1b17f0958c4249140fc151f0648774d009850f65fb2556760e249",
+          "marker": "1/1 GREEN"
+        }
+      ]
+    },
+    {
+      "id": "native-live10",
+      "build": "native-live10",
+      "route": "/resources/js-protected",
+      "source": {
+        "root": "reference",
+        "path": "target/issue-52/native-live10/orchestrator.deobfuscated.js",
+        "sha256": "2013c6bc304f881f1ae71a5775d0964ff8c32f093240aa0e9df5c36f606e8965",
+        "bytes": 707014
+      },
+      "program": {
+        "root": "reference",
+        "path": "target/issue-52/native-live10/initial-program.txt",
+        "encoding": "base64",
+        "artifact_sha256": "9dc2bfad37d6b530b288ef498a8f20d0e6ea73539e5c033daf0e0fbe42696819",
+        "decoded_sha256": "e8d34dd6dd80127c0df95bf591fdd43be400f708e9bb4b0078445729d68eaafa",
+        "decoded_bytes": 40869,
+        "fnv1a64": "762b27c5c02945bc"
+      },
+      "expected": {"stage": "first_payload", "outcome": "pass"},
+      "oracles": [
+        {
+          "root": "reference",
+          "path": "target/issue-52/live10-acceptance-live10-first-payload.utf8.log",
+          "sha256": "b3666d7967ec523f3e8b2e6e6d1cd2dd7dd2ba1086e80b936424a25691528ca6",
+          "marker": "validated first-payload sender fields"
+        }
+      ]
+    },
+    {
+      "id": "native-live11",
+      "build": "native-live11",
+      "route": "/resources/js-protected",
+      "source": {
+        "root": "reference",
+        "path": "target/issue-52/native-live11-deobfuscation/profile.deobfuscated.js",
+        "sha256": "27927ccddd0a9b162678103e3b170d5104bfcf70c6ba1ff1eecd9047a253d5ef",
+        "bytes": 706496
+      },
+      "program": {
+        "root": "reference",
+        "path": "target/issue-52/native-live11-deobfuscation/initial-program.txt",
+        "encoding": "base64",
+        "artifact_sha256": "1abb889693454be53d897312547db4c6edfd7de4f487055f81912414f9394f11",
+        "decoded_sha256": "66305ba82316336cd67235e1c5e729f2baa179cce8ea05c32e16be8c79f4624b",
+        "decoded_bytes": 40874,
+        "fnv1a64": "c70772139dc66454"
+      },
+      "expected": {"stage": "prepared_session", "outcome": "pass"},
+      "oracles": [
+        {
+          "root": "reference",
+          "path": "target/issue-52/live11-proxy-factory-final-session.log",
+          "sha256": "a6e3dcf9d3d0dc95d0c3eadfbb32bd0b378331f49dde34936bea0e03f15f20c6",
+          "marker": "validated target secret, codec, and zero probes"
+        }
+      ]
+    },
+    {
+      "id": "native-live13",
+      "build": "native-live13",
+      "route": "/resources/js-protected",
+      "source": {
+        "root": "reference",
+        "path": "target/issue-52/native-live13/orchestrator.deobfuscated.js",
+        "sha256": "9a62927e38c73689591ea8b53f9b6eb25a0926b88880d8a2db1fef6e14e513cf",
+        "bytes": 707265
+      },
+      "program": {
+        "root": "reference",
+        "path": "target/issue-52/native-live13/orchestrator.deobfuscated.js",
+        "encoding": "base64-source-literals",
+        "artifact_sha256": "9a62927e38c73689591ea8b53f9b6eb25a0926b88880d8a2db1fef6e14e513cf",
+        "literal_count": 3,
+        "literal_chars": 54392,
+        "literal_sha256": "9fbd6173d853edbeea047fa0dfba5ffb195f0aee2c075aaddd1aed75905d1535",
+        "decoded_sha256": "dcab32351bb371fb7aecbeea5b861130e4d6068933496e3b6988db0f993edaaf",
+        "decoded_bytes": 40794,
+        "fnv1a64": "4c2a2f8a10d21e60"
+      },
+      "expected": {"stage": "first_post", "outcome": "http_400"},
+      "oracles": [
+        {
+          "root": "reference",
+          "path": "target/issue-52/native-live13-report.md",
+          "sha256": "8f0dc68265bab6ddabdb77eca3e66bfe0e2cb455bc3dfca4f5a3daf8e7a30511",
+          "marker": "POST returned HTTP 400 Bad Request"
+        },
+        {
+          "root": "reference",
+          "path": "target/issue-52/native-live13-first-post-analysis.md",
+          "sha256": "3b9e143c32130c166fd0d8835c1ebf610f454a153f8d5760e10bab857b5794e6",
+          "marker": "PreparedSession::try_new"
+        }
+      ]
+    }
+  ],
+  "missing": [
+    {
+      "build": "native-live12",
+      "reason": "orchestrator download timed out; only page.html was retained, so no source/program fixture exists",
+      "required_absent": [
+        {"root": "reference", "path": "target/issue-52/native-live12/orchestrator.js"},
+        {"root": "reference", "path": "target/issue-52/native-live12/orchestrator.deobfuscated.js"},
+        {"root": "reference", "path": "target/issue-52/native-live12/initial-program.txt"}
+      ],
+      "oracles": [
+        {
+          "root": "reference",
+          "path": "target/issue-52/native-live12-report.md",
+          "sha256": "0b3bd6a61b1ae0825109732941ee942a6170bf959195ee1d60040148c6a87a1d",
+          "marker": "operation timed out"
+        }
+      ]
+    }
+  ]
+}
