@@ -30,13 +30,21 @@ pub fn stage_name(stage: cfsolve::Stage) -> &'static str {
 }
 
 pub fn to_py_err(py: Python<'_>, error: cfsolve::Error) -> PyErr {
-    match &error {
+    // Extract transport_error_kind before matching to avoid borrow issues
+    let transport_kind = match &error {
+        cfsolve::Error::Network { kind, .. } => Some(kind.as_str()),
+        _ => None,
+    };
+
+    match error {
         cfsolve::Error::Config(_) => {
             ConfigError::new_err(format!("{:#}", anyhow::Error::new(error)))
         }
-        cfsolve::Error::Network { kind, .. } => {
+        cfsolve::Error::Network { .. } => {
             let err = NetworkError::new_err(format!("{:#}", anyhow::Error::new(error)));
-            let _ = err.value(py).setattr("transport_error_kind", kind.as_str());
+            if let Some(kind) = transport_kind {
+                let _ = err.value(py).setattr("transport_error_kind", kind);
+            }
             err
         }
         cfsolve::Error::Blocked { status } => {
@@ -53,7 +61,7 @@ pub fn to_py_err(py: Python<'_>, error: cfsolve::Error) -> PyErr {
         }
         cfsolve::Error::NotChallenged => NotChallengedError::new_err(error.to_string()),
         cfsolve::Error::Rejected { stage, .. } => {
-            let stage = stage_name(*stage);
+            let stage = stage_name(stage);
             let err = RejectedError::new_err(format!("{:#}", anyhow::Error::new(error)));
             let _ = err.value(py).setattr("stage", stage);
             err
