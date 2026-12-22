@@ -6,7 +6,7 @@
 
 use oxc::ast::ast::Function;
 
-use super::HashMap;
+use super::{HashMap, HashSet};
 use super::extract::Accessors;
 use super::interpret::NativeDispatch;
 use super::machine::Definition;
@@ -86,6 +86,8 @@ pub struct CapturedSession<'ast> {
     pub(super) tags: HashMap<u8, Value<'ast>>,
     pub(super) cells: HashMap<u32, Value<'ast>>,
     pub(super) state: HashMap<String, Value<'ast>>,
+    pub(super) unavailable_fields: HashSet<String>,
+    pub(super) unavailable_registers: HashSet<u8>,
     pub(super) register_fields: HashMap<String, Value<'ast>>,
     pub(super) special_value: Option<Value<'ast>>,
     pub(super) bindings: HashMap<Binding<'ast>, Value<'ast>>,

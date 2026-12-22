@@ -61,6 +61,7 @@ pub(super) fn value_tag(value: &Value<'_>) -> u8 {
         Value::Map(_) => 16,
         Value::RegisterSlots(_) => 17,
         Value::Symbol(_) => 18,
+        Value::Unavailable(_) => 19,
     }
 }
 

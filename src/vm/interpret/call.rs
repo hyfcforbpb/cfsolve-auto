@@ -51,6 +51,9 @@ impl<'ast> Run<'ast, '_> {
         this: Value<'ast>,
         arguments: Vec<Value<'ast>>,
     ) -> Evaluation<'ast, Value<'ast>> {
+        if let Value::Unavailable(reason) = &callee {
+            return Err(Stop::unsupported(reason));
+        }
         if let Value::Symbolic(term) = &callee
             && let Term::Global(path) = &**term
             && let Some(method) = self.own_method(path, &this)?

@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use cfsolve::script::Source;
 use cfsolve::vm::{CapturedDefinition, CapturedLayout, Exit};
 use serde::Serialize;
@@ -52,6 +52,9 @@ struct Report {
     entry: Entry,
     opcode: u8,
     next: Vec<Next>,
+    next_total: usize,
+    next_truncated: bool,
+    outcome: &'static str,
     layout: Layout,
     failure: Option<String>,
 }
@@ -85,6 +88,9 @@ fn main() -> Result<()> {
         },
         opcode: entry.opcode,
         next: Vec::new(),
+        next_total: 0,
+        next_truncated: false,
+        outcome: "pending",
         layout: output_layout(&layout),
         failure: None,
     };
@@ -96,30 +102,60 @@ fn main() -> Result<()> {
                 .map_err(|error| anyhow::anyhow!(error))
         });
     match outcome {
-        Ok(instruction) => {
-            report.opcode = instruction.opcode;
-            let mut next = BTreeSet::new();
-            for path in &instruction.paths {
-                if let Some(position) = path.exit.continues_at() {
-                    next.insert((position.pc, position.key));
-                }
-                if let Exit::Unfollowed { reason, .. } = &path.exit {
-                    report.failure.get_or_insert_with(|| bounded(reason));
-                }
-            }
-            report.next = next
-                .into_iter()
-                .take(MAX_NEXT)
-                .map(|(pc, key)| Next { pc, key })
-                .collect();
+        Ok(instruction) => apply_outcome(&mut report, instruction),
+        Err(error) => {
+            report.outcome = "failed";
+            report.failure = Some(bounded(&format!("{error:#}")));
         }
-        Err(error) => report.failure = Some(bounded(&format!("{error:#}"))),
     }
     println!("{}", serde_json::to_string(&report)?);
     if report.failure.is_some() {
         bail!("captured replay failed")
     }
     Ok(())
+}
+
+fn apply_outcome(report: &mut Report, instruction: cfsolve::vm::Instruction) {
+    report.opcode = instruction.opcode;
+    report.outcome = "proof";
+    if instruction.paths.is_empty() {
+        report.failure = Some("captured entry has no handler paths".into());
+    }
+    let mut next = BTreeSet::new();
+    for path in &instruction.paths {
+        if let Some(position) = path.exit.continues_at() {
+            next.insert((position.pc, position.key));
+        }
+        match &path.exit {
+            Exit::Unfollowed { reason, .. } => {
+                report.failure.get_or_insert_with(|| bounded(reason));
+            }
+            Exit::Throw => {
+                report
+                    .failure
+                    .get_or_insert_with(|| "captured handler path throws".into());
+            }
+            Exit::Next { .. } | Exit::Return => {}
+        }
+    }
+    report.next_total = next.len();
+    report.next_truncated = next.len() > MAX_NEXT;
+    if report.next_truncated {
+        report.failure.get_or_insert_with(|| {
+            format!(
+                "captured entry has {} next states, exceeding the bounded proof",
+                next.len()
+            )
+        });
+    }
+    report.next = next
+        .into_iter()
+        .take(MAX_NEXT)
+        .map(|(pc, key)| Next { pc, key })
+        .collect();
+    if report.failure.is_some() {
+        report.outcome = "failed";
+    }
 }
 
 fn output_layout(layout: &CapturedLayout) -> Layout {
@@ -174,4 +210,76 @@ fn required_path(descriptor: &Json) -> Result<PathBuf> {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use cfsolve::vm::{Instruction, Path};
+
+    use super::*;
+
+    fn report() -> Report {
+        Report {
+            stage: "captured-entry",
+            entry: Entry {
+                pc: 0,
+                input_key: 0,
+            },
+            opcode: 182,
+            next: Vec::new(),
+            next_total: 0,
+            next_truncated: false,
+            outcome: "pending",
+            layout: output_layout(&CapturedLayout {
+                pc_field: "la".into(),
+                key_field: "ka".into(),
+                pc: 158,
+                key: 200,
+                program: 58,
+                cells: 209,
+                special_field: Some("N".into()),
+                special: Some(235),
+                mask_field: Some("j".into()),
+            }),
+            failure: None,
+        }
+    }
+
+    fn instruction(paths: Vec<Exit>) -> Instruction {
+        Instruction {
+            pc: 0,
+            key: 0,
+            opcode: 182,
+            paths: paths
+                .into_iter()
+                .map(|exit| Path {
+                    conditions: Vec::new(),
+                    effects: Vec::new(),
+                    exit,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn throw_is_not_a_successful_proof() {
+        let mut report = report();
+        apply_outcome(&mut report, instruction(vec![Exit::Throw]));
+        assert_eq!(report.outcome, "failed");
+        assert!(report.failure.is_some());
+    }
+
+    #[test]
+    fn truncated_next_states_are_not_a_successful_proof() {
+        let exits = (0..=MAX_NEXT as u32)
+            .map(|pc| Exit::Next { pc, key: 0 })
+            .collect();
+        let mut report = report();
+        apply_outcome(&mut report, instruction(exits));
+        assert_eq!(report.outcome, "failed");
+        assert_eq!(report.next_total, MAX_NEXT + 1);
+        assert!(report.next_truncated);
+        assert_eq!(report.next.len(), MAX_NEXT);
+        assert!(report.failure.is_some());
+    }
 }

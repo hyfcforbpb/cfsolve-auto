@@ -268,6 +268,7 @@ pub(crate) enum Argument {
     Machine,
     Registers,
     Program,
+    Selector(u32),
     Other,
 }
 

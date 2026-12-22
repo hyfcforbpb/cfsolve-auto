@@ -26,7 +26,7 @@ use super::machine::Definition;
 use super::output::{Constant, Position, Term};
 use super::registers::{Member, Members};
 use super::value::{Callable, Value};
-use super::{HashMap, convert};
+use super::{HashMap, HashSet, convert};
 use crate::js::ast::{self, Binding, Script};
 
 pub(crate) struct Session<'ast> {
@@ -54,6 +54,9 @@ pub(crate) struct Session<'ast> {
     pub layout: Layout,
     /// Handler state: registers, register mask, and state-register indices.
     pub state: HashMap<String, Value<'ast>>,
+    /// Captured fields and registers whose values are unavailable; reads must stop.
+    pub unavailable_fields: HashSet<String>,
+    pub unavailable_registers: HashSet<u8>,
     /// Concrete `i.C` captured beside the special register index.
     pub special_value: Option<Value<'ast>>,
     /// Initial register stacks created by the constructor for handler execution.
@@ -328,6 +331,8 @@ impl<'ast> Session<'ast> {
                 special: layout.special.unwrap_or(0),
             },
             state: captured.state.clone(),
+            unavailable_fields: captured.unavailable_fields.clone(),
+            unavailable_registers: captured.unavailable_registers.clone(),
             special_value: captured.special_value.clone(),
             initial: captured.registers.clone(),
             captured_tags: Some(captured.tags.clone()),
@@ -367,6 +372,8 @@ impl<'ast> Session<'ast> {
             unavailable: HashMap::default(),
             layout: Layout::default(),
             state: HashMap::default(),
+            unavailable_fields: HashSet::default(),
+            unavailable_registers: HashSet::default(),
             special_value: None,
             program_key: None,
             symbol_fields: Vec::new(),

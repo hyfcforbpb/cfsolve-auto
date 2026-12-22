@@ -99,6 +99,10 @@ impl<'ast> Run<'ast, '_> {
         key: &Key<'_, 'ast>,
     ) -> Evaluation<'ast, Value<'ast>> {
         let result = self.get_inner(object, key);
+        let result = match result {
+            Ok(Value::Unavailable(reason)) => Err(Stop::unsupported(&reason)),
+            result => result,
+        };
         if self.trace.enabled() {
             let target = trace::value_tag(object) as u64;
             let keyhash = key.text().map(trace::stable_hash).unwrap_or(0);
@@ -130,7 +134,13 @@ impl<'ast> Run<'ast, '_> {
                 self.register_member(member)
             }
             Value::Registers | Value::RegisterSlots(Slots::Values) => {
-                self.register_value(self.register(key)?)
+                let register = self.register(key)?;
+                if self.session.unavailable_registers.contains(&register) {
+                    return Err(Stop::unsupported(&format!(
+                        "captured register {register} is unavailable"
+                    )));
+                }
+                self.register_value(register)
             }
             Value::RegisterSlots(Slots::Tags) => {
                 let register = self.register(key)?;
@@ -164,6 +174,11 @@ impl<'ast> Run<'ast, '_> {
                         .find(|(key, _)| Rc::ptr_eq(key, symbol))
                         .ok_or_else(|| unsupported("machine member", key))?;
                     self.isolate(field)
+                }
+                (_, Some(name)) if self.session.unavailable_fields.contains(name) => {
+                    return Err(Stop::unsupported(&format!(
+                        "captured machine field {name} is unavailable"
+                    )));
                 }
                 (_, Some(name)) => match self.session.state.get(name) {
                     Some(value) => value.clone(),
@@ -256,6 +271,7 @@ impl<'ast> Run<'ast, '_> {
                 (_, Some("apply")) => Value::function(Callable::Apply(object.clone())),
                 _ => Value::symbolic(Term::Get(Box::new((**expr).clone()), Box::new(key.expr()))),
             },
+            Value::Unavailable(reason) => return Err(Stop::unsupported(reason)),
             Value::Undefined | Value::Null => {
                 let error = format!("TypeError: reading {}", key.expr());
                 return Err(Stop::throw(Value::string(&error)));

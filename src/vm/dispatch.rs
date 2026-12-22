@@ -211,6 +211,7 @@ impl<'a> Dispatch<'a> {
                 Argument::Machine => Value::Machine,
                 Argument::Registers => Value::Registers,
                 Argument::Program => Value::Program,
+                Argument::Selector(selector) => Value::Number(f64::from(*selector)),
                 Argument::Other => Value::Undefined,
             })
             .collect();

@@ -36,6 +36,8 @@ pub(crate) enum Value<'ast> {
     Namespace(Rc<String>),
     /// A register-dependent symbolic value.
     Symbolic(Rc<Term>),
+    /// Captured data that is unavailable; reading or calling it stops interpretation.
+    Unavailable(Rc<String>),
     /// The interpreter instance, `this` inside a handler.
     Machine,
     /// The register file (see [`super::registers`]).
@@ -269,6 +271,7 @@ impl<'ast> Value<'ast> {
             Self::Set(_) => Term::Opaque("set".into()),
             Self::Map(_) => Term::Opaque("map".into()),
             Self::Symbol(_) => Term::Opaque("symbol".into()),
+            Self::Unavailable(reason) => Term::Opaque(format!("unavailable: {reason}")),
             Self::Namespace(path) if path.is_empty() => Term::Global("globalThis".into()),
             Self::Namespace(path) => Term::Global(path.to_string()),
             Self::Machine | Self::Registers | Self::RegisterSlots(_) | Self::Program => {

@@ -180,6 +180,8 @@ fn captured(script: Script<'_>, entry: CapturedEntry) -> CapturedDefinition<'_> 
             ("programField".into(), Value::Number(2.0)),
             ("cellsField".into(), Value::Number(3.0)),
         ]),
+        unavailable_fields: Default::default(),
+        unavailable_registers: Default::default(),
         register_fields: HashMap::default(),
         special_value: None,
         bindings: HashMap::default(),

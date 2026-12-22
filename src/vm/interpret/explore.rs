@@ -242,6 +242,7 @@ fn same_value<'ast>(left: &Value<'ast>, right: &Value<'ast>) -> bool {
         (Value::Number(a), Value::Number(b)) => a.to_bits() == b.to_bits(),
         (Value::String(a), Value::String(b)) => a == b,
         (Value::Symbolic(a), Value::Symbolic(b)) => a == b,
+        (Value::Unavailable(a), Value::Unavailable(b)) => Rc::ptr_eq(a, b),
         (Value::Array(a), Value::Array(b)) => Rc::ptr_eq(a, b),
         (Value::Object(a), Value::Object(b)) => Rc::ptr_eq(a, b),
         (Value::Set(a), Value::Set(b)) => Rc::ptr_eq(a, b),

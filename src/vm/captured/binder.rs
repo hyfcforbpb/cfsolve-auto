@@ -3,17 +3,17 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
+use oxc::ast::AstKind;
 use oxc::ast::ast::{
     ArrayExpression, ArrayExpressionElement, BindingPattern, Class, Expression, Function,
     FunctionBody, MemberExpression, Statement,
 };
-use oxc::ast::AstKind;
 use oxc::semantic::SymbolId;
 use oxc::span::{GetSpan, Span};
-use oxc::syntax::operator::UnaryOperator;
+use oxc::syntax::operator::{BinaryOperator, UnaryOperator};
 use oxc::syntax::scope::ScopeId;
-use serde_json::{json, Value as Json};
+use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 
 use super::{CapturedDefinition, CapturedLayout, CapturedSession};
@@ -22,12 +22,13 @@ use crate::js::ast::{Binding, Script};
 use crate::script::Source;
 use crate::vm::dispatch::{Decoder, Dispatch};
 use crate::vm::extract::{Accessors, Argument, DispatchLoop, RegisterIndex, RunFunction};
+use crate::vm::interpret::Builtin;
 use crate::vm::machine::Definition;
 use crate::vm::output::{CapturedEntry, Position};
 use crate::vm::registers::{Members, Stored};
 use crate::vm::session::{Handler, HandlerFunction};
 use crate::vm::value::{Callable, Value};
-use crate::vm::HashMap;
+use crate::vm::{HashMap, HashSet};
 
 impl<'ast> CapturedDefinition<'ast> {
     /// Constructs a source-bound captured definition from the V2 runtime, mapped roles, and full
@@ -44,8 +45,10 @@ impl<'ast> CapturedDefinition<'ast> {
             "capture is not a captured-session-v2 runtime"
         );
         ensure!(
-            capture["entry_phase"] == "wB_entry_before_decode"
-                && capture["dispatch_phase"] == "after_opcode_before_handler",
+            matches!(
+                capture["entry_phase"].as_str(),
+                Some("wB_entry_before_decode" | "Sm_entry_before_decode")
+            ) && capture["dispatch_phase"] == "after_opcode_before_handler",
             "capture does not contain atomic pre-decode state and post-decode opcode evidence"
         );
         ensure!(
@@ -58,21 +61,24 @@ impl<'ast> CapturedDefinition<'ast> {
         );
         let script = source.script();
         let source_hash = Sha256::digest(script.source.as_bytes());
+        let raw_hash = hex(Sha256::digest(raw_source.as_bytes()).as_slice());
+        ensure!(
+            mapped["raw_sha256"].as_str() == Some(raw_hash.as_str())
+                && capture["rawSha256"].as_str() == Some(raw_hash.as_str()),
+            "capture AST map or runtime belongs to a different raw source"
+        );
         ensure!(
             mapped["decoded_sha256"].as_str() == Some(hex(source_hash.as_slice()).as_str())
                 && functions["source_sha256"].as_str()
                     == Some(hex(source_hash.as_slice()).as_str()),
             "captured AST maps belong to a different decoded source"
         );
-        if let Some(script_id) = capture["scriptId"].as_str() {
-            ensure!(
-                mapped["script_id"]
-                    .as_str()
-                    .is_none_or(|mapped| mapped == script_id),
-                "capture and AST map use different script identities"
-            );
-        }
-        let ast = AstBinder::new(script, raw_source, functions)?;
+        let script_id = required_string(capture, "scriptId")?;
+        ensure!(
+            mapped["script_id"] == script_id,
+            "capture and AST map use different script identities"
+        );
+        let ast = AstBinder::new(script, raw_source, functions, script_id)?;
         let caller = ast.role_function(mapped, "caller")?;
         let dispatch_function = ast.role_function(mapped, "dispatch")?;
         let machine_class = ast.role_class(mapped, "machine_class")?;
@@ -91,15 +97,15 @@ impl<'ast> CapturedDefinition<'ast> {
                 "captured {what} is not declared in the caller's function body"
             );
         }
-        let arguments = vec![
-            Argument::Machine,
-            Argument::Registers,
-            Argument::Other,
-            Argument::Program,
-        ];
+        ensure!(
+            dispatch_function.params.rest.is_none(),
+            "captured dispatch has a rest parameter"
+        );
+        let (program_argument, arguments) =
+            validate_arguments(capture, dispatch_function.params.items.len())?;
         let table = required_string(&capture["dispatch"], "table")?;
-        let (dispatch, handler_arguments) =
-            ast.array_dispatch(dispatch_function, &capture["dispatch"], table, &arguments)?;
+        let (dispatch, handler_arguments, selector_binding) =
+            ast.array_dispatch(dispatch_function, capture, table, &arguments)?;
         let entry = captured_entry(capture)?;
         let layout = captured_layout(capture)?;
         let members = Members::realm();
@@ -112,8 +118,23 @@ impl<'ast> CapturedDefinition<'ast> {
         } else {
             None
         };
-        let session =
-            ast.captured_session(capture, mapped, layout, accessors, write, handler_arguments)?;
+        let mut session = ast.captured_session(
+            capture,
+            mapped,
+            layout,
+            accessors,
+            handler_arguments,
+            program_argument,
+        )?;
+        if let Some((binding, mask)) = selector_binding {
+            ensure!(
+                session
+                    .bindings
+                    .insert(binding, Value::Number(f64::from(mask)))
+                    .is_none(),
+                "captured selector mask binding has multiple values"
+            );
+        }
         let functions = declared_functions(script, body);
         let program = &capture["machine"]["program"];
         let program_hash = digest(program, "machine.program")?;
@@ -162,6 +183,12 @@ impl<'ast> CapturedDefinition<'ast> {
         &self.session.layout
     }
 }
+
+type DispatchBinding<'ast> = (
+    Dispatch<'ast>,
+    Vec<Value<'ast>>,
+    Option<(Binding<'ast>, u32)>,
+);
 
 #[derive(Clone, Debug)]
 struct SpanSpec {
@@ -285,7 +312,16 @@ impl RawDecodedMap {
         Ok(Self { replacements })
     }
 
-    fn decoded_offset(&self, location: &Json, raw_source: &str) -> Result<usize> {
+    fn decoded_offset(
+        &self,
+        location: &Json,
+        raw_source: &str,
+        expected_script_id: &str,
+    ) -> Result<usize> {
+        ensure!(
+            location["scriptId"] == expected_script_id,
+            "captured function location has the wrong scriptId"
+        );
         let line = required_u64(location, "lineNumber")? as usize;
         let column = required_u64(location, "columnNumber")? as usize;
         let raw_units = location_offset(raw_source, line, column)?;
@@ -350,7 +386,7 @@ fn location_offset(source: &str, line: usize, column: usize) -> Result<usize> {
     }
     ensure!(
         units == column,
-        "function location column is outside its line"
+        "function location column {column} is outside line {line} with {units} UTF-16 units"
     );
     Ok(prefix_units + column)
 }
@@ -361,10 +397,16 @@ struct AstBinder<'ast> {
     raw_source: String,
     raw_decoded: RawDecodedMap,
     by_parameter: HashMap<usize, SpanSpec>,
+    script_id: String,
 }
 
 impl<'ast> AstBinder<'ast> {
-    fn new(script: Script<'ast>, raw_source: &str, functions: &Json) -> Result<Self> {
+    fn new(
+        script: Script<'ast>,
+        raw_source: &str,
+        functions: &Json,
+        script_id: &str,
+    ) -> Result<Self> {
         let mut by_parameter = HashMap::default();
         for function in required_array(functions, "functions")? {
             let kind = required_string(function, "kind")?;
@@ -388,6 +430,7 @@ impl<'ast> AstBinder<'ast> {
             raw_source: raw_source.into(),
             raw_decoded: RawDecodedMap::new(raw_source, script.source)?,
             by_parameter,
+            script_id: script_id.into(),
         })
     }
 
@@ -462,9 +505,9 @@ impl<'ast> AstBinder<'ast> {
     }
 
     fn handler_at_location(&self, location: &Json) -> Result<HandlerFunction<'ast>> {
-        let decoded = self
-            .raw_decoded
-            .decoded_offset(location, &self.raw_source)?;
+        let decoded =
+            self.raw_decoded
+                .decoded_offset(location, &self.raw_source, &self.script_id)?;
         let spec = self
             .by_parameter
             .get(&decoded)
@@ -472,17 +515,47 @@ impl<'ast> AstBinder<'ast> {
         self.handler(spec)
     }
 
+    fn validate_function_descriptor(
+        &self,
+        descriptor: &Json,
+        role: &str,
+        expected: &'ast Function<'ast>,
+    ) -> Result<()> {
+        ensure!(
+            descriptor["kind"] == "function" && descriptor["native"] == false,
+            "captured {role} is not a script function"
+        );
+        ensure!(
+            descriptor["functionLocation"].is_object(),
+            "captured {role} has no functionLocation"
+        );
+        match self.handler_at_location(&descriptor["functionLocation"])? {
+            HandlerFunction::Function(actual) => {
+                ensure!(
+                    std::ptr::eq(actual, expected),
+                    "captured {role} has the wrong AST identity"
+                );
+                Ok(())
+            }
+            HandlerFunction::Arrow(_) => bail!("captured {role} has the wrong AST identity"),
+        }
+    }
+
     fn scope(&self, closure: &Json) -> Result<ScopeId> {
         ensure!(
             closure["startLocation"].is_object() && closure["endLocation"].is_object(),
             "captured closure has no start/end location"
         );
-        let start = self
-            .raw_decoded
-            .decoded_offset(&closure["startLocation"], &self.raw_source)?;
-        let end = self
-            .raw_decoded
-            .decoded_offset(&closure["endLocation"], &self.raw_source)?;
+        let start = self.raw_decoded.decoded_offset(
+            &closure["startLocation"],
+            &self.raw_source,
+            &self.script_id,
+        )?;
+        let end = self.raw_decoded.decoded_offset(
+            &closure["endLocation"],
+            &self.raw_source,
+            &self.script_id,
+        )?;
         let span = Span::new(self.decoded.byte(start)?, self.decoded.byte(end)?);
         for node in self.script.nodes.iter() {
             match node.kind() {
@@ -512,10 +585,11 @@ impl<'ast> AstBinder<'ast> {
     fn array_dispatch(
         &self,
         function: &'ast Function<'ast>,
-        dispatch: &Json,
+        capture: &Json,
         table: &str,
         arguments: &[Argument],
-    ) -> Result<(Dispatch<'ast>, Vec<Value<'ast>>)> {
+    ) -> Result<DispatchBinding<'ast>> {
+        let dispatch = &capture["dispatch"];
         let body = function
             .body
             .as_deref()
@@ -533,8 +607,16 @@ impl<'ast> AstBinder<'ast> {
                     format!("captured dispatch parameter {index} is not an identifier")
                 })
         };
-        let machine = parameter(0)?;
-        let registers = parameter(1)?;
+        let machine_position = arguments
+            .iter()
+            .position(|argument| *argument == Argument::Machine)
+            .context("captured dispatch has no machine role")?;
+        let registers_position = arguments
+            .iter()
+            .position(|argument| *argument == Argument::Registers)
+            .context("captured dispatch has no registers role")?;
+        let machine = parameter(machine_position)?;
+        let registers = parameter(registers_position)?;
         let call_span = Span::new(
             self.decoded
                 .byte(required_u64(dispatch, "start")? as usize)?,
@@ -582,6 +664,8 @@ impl<'ast> AstBinder<'ast> {
             .map(|argument| self.handler_argument(argument, machine, registers))
             .collect::<Result<Vec<_>>>()?;
         let mut selected = None;
+        let mut selector_binding = None;
+        let mut declaration_statements: Vec<&Statement> = body.statements.iter().collect();
         for statement in &body.statements {
             match statement {
                 Statement::ForStatement(looping)
@@ -599,6 +683,130 @@ impl<'ast> AstBinder<'ast> {
                 _ => {}
             }
         }
+        if selected.is_none() {
+            let case_number = dispatch["case"].as_u64();
+            let mut loops = self.script.nodes.iter().filter_map(|node| {
+                let found = match node.kind() {
+                    AstKind::ForStatement(looping)
+                        if function.span.contains_inclusive(looping.span)
+                            && looping.span.contains_inclusive(call_span) =>
+                    {
+                        Some((&looping.body, looping.init.as_ref()))
+                    }
+                    AstKind::WhileStatement(looping)
+                        if function.span.contains_inclusive(looping.span)
+                            && looping.span.contains_inclusive(call_span) =>
+                    {
+                        Some((&looping.body, None))
+                    }
+                    _ => None,
+                };
+                found.map(|found| (found, node))
+            });
+            let ((loop_body, initializer), loop_node) = loops
+                .next()
+                .context("captured dispatch call is not in a loop")?;
+            ensure!(
+                loops.next().is_none(),
+                "captured dispatch loop is ambiguous"
+            );
+            let case = self
+                .script
+                .nodes
+                .ancestor_kinds(loop_node.id())
+                .find_map(|kind| match kind {
+                    AstKind::SwitchCase(case) => Some(case),
+                    _ => None,
+                })
+                .context("captured dispatch loop is not in a switch case")?;
+            let selector_position = arguments
+                .iter()
+                .position(|argument| matches!(argument, Argument::Selector(_)))
+                .context("captured switch has no selector formal")?;
+            let Argument::Selector(selector) = arguments[selector_position] else {
+                bail!("captured switch has no selector value")
+            };
+            let mask = capture["mask"]
+                .as_u64()
+                .or_else(|| dispatch["mask"].as_u64())
+                .context("captured selector mask is missing")?;
+            ensure!(mask <= u32::MAX as u64, "captured selector mask is not u32");
+            let expected_case = selector ^ mask as u32;
+            ensure!(
+                case_number.is_none_or(|case_number| case_number == u64::from(expected_case)),
+                "captured selector ^ mask does not equal the dispatch case"
+            );
+            let case_number = Some(u64::from(expected_case));
+            let switch = self
+                .script
+                .nodes
+                .ancestor_kinds(loop_node.id())
+                .find_map(|kind| match kind {
+                    AstKind::SwitchStatement(switch) => Some(switch),
+                    _ => None,
+                })
+                .context("captured dispatch loop is not in a switch")?;
+            let Expression::BinaryExpression(discriminant) =
+                switch.discriminant.without_parentheses()
+            else {
+                bail!("captured switch discriminant is not a selector XOR")
+            };
+            ensure!(
+                discriminant.operator == BinaryOperator::BitwiseXOR,
+                "captured switch discriminant is not a selector XOR"
+            );
+            let Expression::Identifier(selector_reference) =
+                discriminant.left.without_parentheses()
+            else {
+                bail!("captured switch discriminant does not use the selector formal")
+            };
+            ensure!(
+                self.script.symbol(selector_reference) == Some(parameter(selector_position)?),
+                "captured switch discriminant uses the wrong selector formal"
+            );
+            let mask_name = capture["maskName"]
+                .as_str()
+                .or_else(|| dispatch["maskName"].as_str());
+            match discriminant.right.without_parentheses() {
+                Expression::NumericLiteral(number) => ensure!(
+                    number.value == mask as f64,
+                    "captured discriminant mask literal disagrees with the mask evidence"
+                ),
+                Expression::Identifier(mask_reference) => {
+                    ensure!(
+                        mask_name.is_none_or(|mask_name| mask_reference.name == mask_name),
+                        "captured discriminant uses the wrong mask binding"
+                    );
+                    selector_binding = Some((self.script.binding(mask_reference), mask as u32));
+                }
+                _ => bail!("captured discriminant mask is not a proven value"),
+            }
+            if let Some(case_number) = case_number {
+                ensure!(
+                    case.test.as_ref().is_some_and(|test| {
+                        matches!(test, Expression::NumericLiteral(number)
+                            if number.value == case_number as f64)
+                    }),
+                    "captured dispatch loop is in the wrong switch case"
+                );
+            }
+            let case_statements = match &case.consequent[..] {
+                [Statement::BlockStatement(block)] => &block.body[..],
+                statements => statements,
+            };
+            let index = case_statements
+                .iter()
+                .position(|statement| statement.span().contains_inclusive(loop_node.span()))
+                .context("captured dispatch loop is not in its case statement list")?;
+            ensure!(
+                case_statements[..index]
+                    .iter()
+                    .all(|statement| { matches!(statement, Statement::VariableDeclaration(_)) }),
+                "captured switch case has unsupported pre-loop statements"
+            );
+            declaration_statements = case_statements[..index].iter().collect();
+            selected = Some((loop_body, initializer));
+        }
         let (loop_body, initializer) = selected.context("captured table call is not in a loop")?;
         let statements = block_statements(loop_body);
         let at = statements
@@ -606,9 +814,8 @@ impl<'ast> AstBinder<'ast> {
             .position(|statement| statement.span().contains_inclusive(call_span))
             .context("captured table call is not a loop statement")?;
         let decoding = &statements[..at];
-        let declarations = body
-            .statements
-            .iter()
+        let declarations = declaration_statements
+            .into_iter()
             .chain(decoding)
             .filter_map(|statement| match statement {
                 Statement::VariableDeclaration(declaration) if !declaration.kind.is_using() => {
@@ -629,6 +836,7 @@ impl<'ast> AstBinder<'ast> {
                 arguments: arguments.to_vec(),
             },
             handler_arguments,
+            selector_binding,
         ))
     }
 
@@ -715,16 +923,23 @@ impl<'ast> AstBinder<'ast> {
         mapped: &Json,
         layout: CapturedLayout,
         accessors: Option<Accessors<'ast>>,
-        writer: &'ast Function<'ast>,
         handler_arguments: Vec<Value<'ast>>,
+        program_argument: usize,
     ) -> Result<CapturedSession<'ast>> {
-        let program_argument = validate_arguments(capture)?;
+        let writer = self.role_function(mapped, "cells_write")?;
         let mask = raw_index(capture, "machine", "j")?;
         let mut converter = ValueConverter {
             ast: self,
             objects: HashMap::default(),
             symbols: HashMap::default(),
+            complete: HashSet::default(),
+            program_object_id: required_string(
+                &capture["arguments"]["values"][program_argument],
+                "objectId",
+            )?
+            .into(),
         };
+        converter.register_identities(capture);
         let mut state = HashMap::default();
         state.insert("i".into(), Value::Registers);
         state.insert("j".into(), Value::Number(0.0));
@@ -766,6 +981,8 @@ impl<'ast> AstBinder<'ast> {
             "captured register-file special index is missing"
         );
         let mut fields = HashMap::default();
+        let mut unavailable_fields = HashSet::default();
+        let mut unavailable_registers = HashSet::default();
         let mut program_key = None;
         let mut symbol_fields = Vec::new();
         for field in required_array(&capture["machine"], "fields")? {
@@ -777,20 +994,19 @@ impl<'ast> AstBinder<'ast> {
                     if matches!(name, "i" | "j" | "la" | "ka" | "da" | "o") {
                         continue;
                     }
-                    if value["kind"] == "unavailable" || value["kind"] == "typed_array" {
+                    if matches!(value["kind"].as_str(), Some("unavailable" | "typed_array")) {
+                        unavailable_fields.insert(name.into());
                         continue;
                     }
                     match converter.value(value) {
                         Ok(value) => {
                             fields.insert(name.into(), value);
                         }
-                        Err(_)
-                            if matches!(
-                                value["kind"].as_str(),
-                                Some("object_reference" | "unavailable")
-                            ) => {}
+                        Err(_) if value["kind"] == "object_reference" => {
+                            unavailable_fields.insert(name.into());
+                        }
                         Err(error) => {
-                            return Err(error).with_context(|| format!("captured this.{name}"))
+                            return Err(error).with_context(|| format!("captured this.{name}"));
                         }
                     }
                 }
@@ -804,14 +1020,18 @@ impl<'ast> AstBinder<'ast> {
                         let argument_program = &capture["arguments"]["values"][program_argument];
                         ensure!(
                             value["objectId"] == argument_program["objectId"],
-                            "captured program symbol and fourth dispatch argument differ"
+                            "captured program symbol and dispatch program argument differ"
                         );
                         ensure!(
                             program_key.is_none(),
                             "capture has multiple program symbols"
                         );
                         program_key = Some(symbol);
-                    } else if value["kind"] != "unavailable" {
+                    } else {
+                        ensure!(
+                            value["kind"] != "unavailable",
+                            "captured symbol-keyed machine field is unavailable"
+                        );
                         symbol_fields.push((symbol, converter.value(value)?));
                     }
                 }
@@ -858,6 +1078,16 @@ impl<'ast> AstBinder<'ast> {
                     && !decoded["keyGetter"].is_null(),
                 "captured no-reader storage/getter contract is incomplete"
             );
+            self.validate_function_descriptor(
+                &decoded["pcGetter"],
+                "pcGetter",
+                self.role_function(mapped, "pc_get")?,
+            )?;
+            self.validate_function_descriptor(
+                &decoded["keyGetter"],
+                "keyGetter",
+                self.role_function(mapped, "key_get")?,
+            )?;
         }
         if accessors.is_some() {
             for entry in required_array(decoded, "values")? {
@@ -870,8 +1100,15 @@ impl<'ast> AstBinder<'ast> {
                     continue;
                 }
                 let value = match converter.value(&entry["value"]) {
+                    Ok(Value::Unavailable(_)) => {
+                        unavailable_registers.insert(native);
+                        continue;
+                    }
                     Ok(value) => value,
-                    Err(_) if entry["value"]["kind"] == "unavailable" => continue,
+                    Err(_) if entry["value"]["kind"] == "unavailable" => {
+                        unavailable_registers.insert(native);
+                        continue;
+                    }
                     Err(error) => {
                         return Err(error)
                             .with_context(|| format!("decoded register at raw slot {raw}"));
@@ -904,8 +1141,15 @@ impl<'ast> AstBinder<'ast> {
                     "no-reader non-entry slot {raw} is not raw H/D evidence"
                 );
                 let value = match converter.value(&item["value"]) {
+                    Ok(Value::Unavailable(_)) => {
+                        unavailable_registers.insert(native);
+                        continue;
+                    }
                     Ok(value) => value,
-                    Err(_) if item["value"]["kind"] == "unavailable" => continue,
+                    Err(_) if item["value"]["kind"] == "unavailable" => {
+                        unavailable_registers.insert(native);
+                        continue;
+                    }
                     Err(error) => {
                         return Err(error).with_context(|| format!("raw H slot {raw}"));
                     }
@@ -933,14 +1177,9 @@ impl<'ast> AstBinder<'ast> {
                         Value::Bool((js::int32(raw) ^ upper) != 0)
                     }
                     Stored::Record => {
-                        let Some(_) = record_decoder else {
-                            continue;
-                        };
-                        ensure!(
-                            matches!(value, Value::Array(_)),
-                            "raw slot {raw} has tag -4 but is not a record array"
-                        );
-                        value
+                        bail!(
+                            "raw slot {raw} is an encrypted record; reader-decoded evidence is required"
+                        )
                     }
                     Stored::Plain => value,
                 };
@@ -998,6 +1237,11 @@ impl<'ast> AstBinder<'ast> {
                 captured["functionLocation"] == mapped["raw_location"],
                 "handler slot {slot} has different runtime and AST locations"
             );
+            self.raw_decoded.decoded_offset(
+                &mapped["raw_location"],
+                &self.raw_source,
+                &self.script_id,
+            )?;
             let function = self.handler(&self.span(mapped)?)?;
             handlers.insert(
                 slot as u8,
@@ -1073,6 +1317,8 @@ impl<'ast> AstBinder<'ast> {
             tags,
             cells,
             state,
+            unavailable_fields,
+            unavailable_registers,
             register_fields,
             special_value,
             bindings,
@@ -1090,9 +1336,44 @@ struct ValueConverter<'binder, 'ast> {
     ast: &'binder AstBinder<'ast>,
     objects: HashMap<String, Value<'ast>>,
     symbols: HashMap<String, Rc<()>>,
+    complete: HashSet<String>,
+    program_object_id: String,
 }
 
 impl<'ast> ValueConverter<'_, 'ast> {
+    fn register_identities(&mut self, value: &Json) {
+        match value["kind"].as_str() {
+            Some("array") => {
+                if let Some(identity) = value["identity"].as_str() {
+                    self.objects
+                        .entry(identity.into())
+                        .or_insert_with(|| Value::Array(Rc::default()));
+                }
+            }
+            Some("object") => {
+                if let Some(identity) = value["identity"].as_str() {
+                    self.objects
+                        .entry(identity.into())
+                        .or_insert_with(|| Value::Object(Rc::default()));
+                }
+            }
+            _ => {}
+        }
+        match value {
+            Json::Array(values) => {
+                for value in values {
+                    self.register_identities(value);
+                }
+            }
+            Json::Object(values) => {
+                for value in values.values() {
+                    self.register_identities(value);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn symbol(&mut self, identity: &str) -> Rc<()> {
         self.symbols
             .entry(identity.into())
@@ -1102,6 +1383,14 @@ impl<'ast> ValueConverter<'_, 'ast> {
 
     fn value(&mut self, value: &Json) -> Result<Value<'ast>> {
         let kind = required_string(value, "kind")?;
+        let kind = if kind == "typed_array"
+            && value["objectId"].as_str() != Some(self.program_object_id.as_str())
+            && value["items"].is_array()
+        {
+            "array"
+        } else {
+            kind
+        };
         match kind {
             "undefined" | "hole" => Ok(Value::Undefined),
             "null" => Ok(Value::Null),
@@ -1124,42 +1413,98 @@ impl<'ast> ValueConverter<'_, 'ast> {
                 .get(required_string(value, "identity")?)
                 .cloned()
                 .context("captured object reference has no captured value"),
-            "typed_array" => bail!("captured typed array contents are unavailable"),
+            "typed_array" => {
+                if value["objectId"].as_str() == Some(self.program_object_id.as_str()) {
+                    Ok(Value::Program)
+                } else {
+                    let class_name = value["className"].as_str().unwrap_or("typed array");
+                    Ok(Value::Unavailable(Rc::new(format!(
+                        "{class_name} contents are unavailable"
+                    ))))
+                }
+            }
+            "namespace" => {
+                let identity = required_string(value, "identity")?;
+                ensure!(
+                    matches!(identity, "window" | "globalThis")
+                        && value["proof"]["equals"] == identity
+                        && value["path"].as_array().is_some_and(Vec::is_empty),
+                    "captured namespace identity is unproven"
+                );
+                Ok(Value::Namespace(Rc::default()))
+            }
             "function" => {
                 if value["native"] == true {
-                    let name = required_string(value, "name")?;
-                    return Ok(Value::function(Callable::Standard(name.into())));
+                    let identity = value["identity"].as_str().unwrap_or("");
+                    let path = value["path"]
+                        .as_array()
+                        .and_then(|parts| {
+                            parts
+                                .iter()
+                                .map(|part| {
+                                    part.as_str().filter(|part| {
+                                        !part.is_empty() && !part.contains('.')
+                                    })
+                                })
+                                .collect::<Option<Vec<_>>>()
+                        })
+                        .map(|parts| parts.join("."));
+                    let proven = path.as_deref() == Some(identity)
+                        && value["proof"]["equals"] == identity;
+                    if !proven {
+                        return Ok(Value::Unavailable(Rc::new(
+                            "native function identity is unproven".into(),
+                        )));
+                    }
+                    if let Some(builtin) = native_builtin(identity) {
+                        return Ok(Value::function(Callable::Builtin(builtin)));
+                    }
+                    return Ok(Value::Unavailable(Rc::new(format!(
+                        "unsupported native function {identity}"
+                    ))));
                 }
-                ensure!(
-                    value["functionLocation"].is_object(),
-                    "captured script function has no location"
-                );
-                Ok(
-                    match self.ast.handler_at_location(&value["functionLocation"])? {
-                        HandlerFunction::Function(function) => {
-                            let name = function.id.as_ref().map(|id| id.name.as_str());
-                            Value::function(Callable::Script {
-                                name,
-                                function,
-                                scope: None,
-                            })
-                        }
-                        HandlerFunction::Arrow(arrow) => Value::function(Callable::Arrow {
-                            arrow,
-                            this: Value::Undefined,
+                if !value["functionLocation"].is_object() {
+                    return Ok(Value::Unavailable(Rc::new(
+                        "script function location is unavailable".into(),
+                    )));
+                }
+                match self.ast.handler_at_location(&value["functionLocation"]) {
+                    Ok(HandlerFunction::Function(function)) => {
+                        let name = function.id.as_ref().map(|id| id.name.as_str());
+                        Ok(Value::function(Callable::Script {
+                            name,
+                            function,
                             scope: None,
-                        }),
-                    },
-                )
+                        }))
+                    }
+                    Ok(HandlerFunction::Arrow(arrow)) => Ok(Value::function(Callable::Arrow {
+                        arrow,
+                        this: Value::Undefined,
+                        scope: None,
+                    })),
+                    Err(error) => Ok(Value::Unavailable(Rc::new(format!(
+                        "script function is unavailable: {error}"
+                    )))),
+                }
             }
             "array" => {
                 let identity = required_string(value, "identity")?.to_owned();
-                if let Some(existing) = self.objects.get(&identity) {
-                    return Ok(existing.clone());
+                if self.complete.contains(&identity) {
+                    return self
+                        .objects
+                        .get(&identity)
+                        .cloned()
+                        .context("completed array identity is missing");
                 }
-                let elements = Rc::new(RefCell::new(Vec::new()));
-                self.objects
-                    .insert(identity.clone(), Value::Array(elements.clone()));
+                let elements = match self.objects.get(&identity) {
+                    Some(Value::Array(elements)) => elements.clone(),
+                    _ => {
+                        let elements = Rc::new(RefCell::new(Vec::new()));
+                        self.objects
+                            .insert(identity.clone(), Value::Array(elements.clone()));
+                        elements
+                    }
+                };
                 let result = (|| {
                     let mut converted = Vec::new();
                     for (index, item) in required_array(value, "items")?.iter().enumerate() {
@@ -1174,21 +1519,33 @@ impl<'ast> ValueConverter<'_, 'ast> {
                         "captured array length disagrees with its items"
                     );
                     *elements.borrow_mut() = converted;
+                    self.complete.insert(identity.clone());
                     Ok(Value::Array(elements.clone()))
                 })();
                 if result.is_err() {
+                    self.complete.remove(&identity);
                     self.objects.remove(&identity);
                 }
                 result
             }
             "object" => {
                 let identity = required_string(value, "identity")?.to_owned();
-                if let Some(existing) = self.objects.get(&identity) {
-                    return Ok(existing.clone());
+                if self.complete.contains(&identity) {
+                    return self
+                        .objects
+                        .get(&identity)
+                        .cloned()
+                        .context("completed object identity is missing");
                 }
-                let properties = Rc::new(RefCell::new(Vec::new()));
-                self.objects
-                    .insert(identity.clone(), Value::Object(properties.clone()));
+                let properties = match self.objects.get(&identity) {
+                    Some(Value::Object(properties)) => properties.clone(),
+                    _ => {
+                        let properties = Rc::new(RefCell::new(Vec::new()));
+                        self.objects
+                            .insert(identity.clone(), Value::Object(properties.clone()));
+                        properties
+                    }
+                };
                 let result = (|| {
                     let mut converted = Vec::new();
                     for field in required_array(value, "fields")? {
@@ -1202,20 +1559,60 @@ impl<'ast> ValueConverter<'_, 'ast> {
                         converted.push((name, self.value(&field["value"])?));
                     }
                     *properties.borrow_mut() = converted;
+                    self.complete.insert(identity.clone());
                     Ok(Value::Object(properties.clone()))
                 })();
                 if result.is_err() {
+                    self.complete.remove(&identity);
                     self.objects.remove(&identity);
                 }
                 result
             }
-            "unavailable" | "accessor" => bail!(
-                "captured value is unavailable: {}",
-                value["reason"].as_str().unwrap_or(kind)
-            ),
+            "unavailable" | "accessor" => Ok(Value::Unavailable(Rc::new(
+                value["reason"].as_str().unwrap_or(kind).into(),
+            ))),
             _ => bail!("unsupported captured value kind {kind}"),
         }
     }
+}
+
+fn native_builtin(path: &str) -> Option<Builtin> {
+    Some(match path {
+        "String.fromCharCode" => Builtin::FromCharCode,
+        "Array.prototype.join" => Builtin::Join,
+        "Array.prototype.slice" => Builtin::Slice,
+        "Array.prototype.push" => Builtin::Push,
+        "Array.prototype.pop" => Builtin::Pop,
+        "Array.isArray" => Builtin::IsArray,
+        "String.prototype.charCodeAt" => Builtin::CharCodeAt,
+        "String.prototype.repeat" => Builtin::Repeat,
+        "Function.prototype.call" => Builtin::Call,
+        "Function.prototype.apply" => Builtin::Apply,
+        "Function.prototype.bind" => Builtin::Bind,
+        "Reflect.apply" => Builtin::ReflectApply,
+        "Reflect.construct" => Builtin::Construct,
+        "Math.pow" => Builtin::Pow,
+        "Math.min" => Builtin::Min,
+        "Math.max" => Builtin::Max,
+        "Math.floor" => Builtin::Floor,
+        "Array" => Builtin::Array,
+        "Array.from" => Builtin::From,
+        "Error" => Builtin::Error,
+        "RegExp" => Builtin::RegExp,
+        "Symbol" => Builtin::Symbol,
+        "Set" => Builtin::Set,
+        "Set.prototype.has" => Builtin::Has,
+        "Set.prototype.add" => Builtin::Add,
+        "Set.prototype.delete" => Builtin::Delete,
+        "Map" => Builtin::Map,
+        "Map.prototype.get" => Builtin::MapGet,
+        "Map.prototype.set" => Builtin::MapSet,
+        "Map.prototype.has" => Builtin::MapHas,
+        "Map.prototype.delete" => Builtin::MapDelete,
+        "Int32Array" => Builtin::Int32Array,
+        "Uint8Array" => Builtin::Uint8Array,
+        _ => return None,
+    })
 }
 
 fn enclosing_body<'ast>(
@@ -1313,12 +1710,13 @@ fn raw_index(capture: &Json, group: &str, role: &str) -> Result<u8> {
     byte(required_u64(value, "value")?, "raw register index")
 }
 
-fn validate_arguments(capture: &Json) -> Result<usize> {
+fn validate_arguments(capture: &Json, formals: usize) -> Result<(usize, Vec<Argument>)> {
     let arguments = required_array(&capture["arguments"], "values")?;
     ensure!(
         capture["arguments"]["length"].as_u64() == Some(arguments.len() as u64)
-            && (4..=8).contains(&arguments.len()),
-        "captured dispatch argument count is inconsistent or unsupported"
+            && (4..=8).contains(&arguments.len())
+            && arguments.len() == formals,
+        "captured dispatch arguments and formal parameter count disagree"
     );
     for (index, argument) in arguments.iter().enumerate() {
         ensure!(
@@ -1326,15 +1724,35 @@ fn validate_arguments(capture: &Json) -> Result<usize> {
             "captured dispatch argument slots are not contiguous"
         );
     }
-    for (slot, class) in [(0, "wu"), (1, "wF")] {
-        ensure!(
-            arguments[slot]["slot"] == slot && arguments[slot]["className"] == class,
-            "captured dispatch argument {slot} is not {class}"
-        );
-    }
+    let machines: Vec<usize> = arguments
+        .iter()
+        .enumerate()
+        .filter(|(_, argument)| argument["className"] == "wu")
+        .map(|(index, _)| index)
+        .collect();
+    let registers: Vec<usize> = arguments
+        .iter()
+        .enumerate()
+        .filter(|(_, argument)| argument["className"] == "wF")
+        .map(|(index, _)| index)
+        .collect();
     ensure!(
-        arguments[2]["subtype"] == "array" && arguments[2]["length"] == 1,
-        "captured dispatch guard is not Array(length=1)"
+        machines.len() == 1 && registers.len() == 1,
+        "captured dispatch does not have one machine and one register file"
+    );
+    let selector = capture["dispatch"]["selector"]
+        .as_u64()
+        .or_else(|| capture["selector"].as_u64());
+    let expected_guard = usize::from(selector.is_none());
+    let guards: Vec<usize> = arguments
+        .iter()
+        .enumerate()
+        .filter(|(_, argument)| argument["subtype"] == "array")
+        .map(|(index, _)| index)
+        .collect();
+    ensure!(
+        guards.len() == 1 && arguments[guards[0]]["length"].as_u64() == Some(expected_guard as u64),
+        "captured dispatch guard has the wrong length"
     );
     let programs: Vec<usize> = arguments
         .iter()
@@ -1350,7 +1768,40 @@ fn validate_arguments(capture: &Json) -> Result<usize> {
         programs.len() == 1,
         "captured dispatch does not have one Uint8Array program argument"
     );
-    Ok(programs[0])
+    let program = programs[0];
+    if let Some(selector) = selector {
+        ensure!(
+            selector <= u32::MAX as u64
+                && arguments
+                    .iter()
+                    .filter(|argument| {
+                        argument["type"] == "number" && argument["value"].as_u64() == Some(selector)
+                    })
+                    .count()
+                    == 1,
+            "captured selector value is missing or ambiguous"
+        );
+    }
+    let roles = arguments
+        .iter()
+        .enumerate()
+        .map(|(index, argument)| {
+            if index == machines[0] {
+                Argument::Machine
+            } else if index == registers[0] {
+                Argument::Registers
+            } else if index == program {
+                Argument::Program
+            } else if selector.is_some_and(|selector| {
+                argument["type"] == "number" && argument["value"].as_u64() == Some(selector)
+            }) {
+                Argument::Selector(selector.unwrap() as u32)
+            } else {
+                Argument::Other
+            }
+        })
+        .collect();
+    Ok((program, roles))
 }
 
 fn validate_slot_256(capture: &Json) -> Result<()> {
@@ -1387,7 +1838,9 @@ fn validate_slot_256(capture: &Json) -> Result<()> {
 
 fn validate_decoded_entry(capture: &Json) -> Result<()> {
     let registers = &capture["machine"]["registers"];
-    for (role, entry_field) in [("G", "pc"), ("I", "inputKey")] {
+    for (role, entry_field, expected_source) in
+        [("G", "pc", "pcGetter"), ("I", "inputKey", "keyGetter")]
+    {
         let raw = raw_index(capture, "registers", role)?;
         let matching: Vec<_> = required_array(&registers["decoded"], "values")?
             .iter()
@@ -1396,6 +1849,10 @@ fn validate_decoded_entry(capture: &Json) -> Result<()> {
         ensure!(
             matching.len() == 1,
             "captured pre-entry {role} has no unique decoded value"
+        );
+        ensure!(
+            registers["no_generic_reader"] != true || matching[0]["source"] == expected_source,
+            "captured pre-entry {role} does not use {expected_source} evidence"
         );
         ensure!(
             captured_number(&matching[0]["value"])?
@@ -1470,25 +1927,29 @@ fn required_f64(value: &Json, field: &str) -> Result<f64> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::{json, Value as Json};
+    use std::rc::Rc;
+
+    use serde_json::{Value as Json, json};
     use sha2::{Digest, Sha256};
 
     use super::super::CapturedDefinition;
-    use super::{location_offset, RawDecodedMap};
+    use super::{RawDecodedMap, location_offset};
     use crate::script::Source;
+    use crate::vm::Machine;
+    use crate::vm::extract::Argument as DispatchArgument;
     use crate::vm::output::{Constant, Effect, Term};
     use crate::vm::value::Value;
-    use crate::vm::Machine;
 
     const SOURCE: &str = r#"
 function factory() {
     var d6 = [];
+    var shared,uB;
     var captured = 2;
     class wF {}
     class wu {}
     function wU() {}
-    function um() {}
-    function uy() {}
+    function um(yL,ym){yL.v=ym;}
+    function uy(yL,ym){yL.A=ym;}
     function uW() {}
     function uM() {}
     function up() {}
@@ -1579,7 +2040,7 @@ function factory() {
                     "name": null,
                     "start_utf16": handler.0,
                     "end_utf16": handler.1,
-                    "raw_location": {"scriptId":"s","lineNumber":0,"columnNumber":handler_param},
+                    "raw_location": location(source, handler_param),
                 })
             })
             .collect();
@@ -1612,6 +2073,7 @@ function factory() {
         json!({
             "schema": "captured-ast-spans-v2",
             "script_id":"s",
+            "raw_sha256": hash(source),
             "decoded_sha256": hash(source),
             "roles": roles,
             "handlers": handlers,
@@ -1636,6 +2098,7 @@ function factory() {
         json!({
             "schema": "captured-session-v2",
             "captured": true,
+            "rawSha256": hash(source),
             "entry_phase":"wB_entry_before_decode",
             "dispatch_phase":"after_opcode_before_handler",
             "scriptId":"s",
@@ -1651,7 +2114,6 @@ function factory() {
                     field("ka", number(160)),
                     field("da", number(82)),
                     field("o", number(185)),
-                    field("Y", json!({"kind":"unavailable","className":"Window","reason":"host_or_class_object"})),
                     {"key":{"kind":"symbol","identity":"symbol#1"},"value":{"kind":"typed_array","identity":"object#2","objectId":"program","className":"Uint8Array"}},
                     {"key":{"kind":"symbol","identity":"symbol#2"},"value":{"kind":"object","identity":"object#3","className":"Object","fields":[field("answer", number(7))]}}
                 ],
@@ -1790,7 +2252,6 @@ function factory() {
         assert!(
             matches!(captured.session.fields.get("W"), Some(Value::Number(value)) if *value == 15.0)
         );
-        assert!(!captured.session.fields.contains_key("Y"));
         assert!(captured.session.program_key.is_some());
         assert_eq!(captured.session.symbol_fields.len(), 1);
 
@@ -1829,22 +2290,33 @@ function factory() {
 
     #[test]
     fn json_binder_accepts_a_continuation_program_argument() {
-        let source = Source::try_new_captured(SOURCE).unwrap();
+        let text = SOURCE.replace("function wB(yw,yL,yy,yM)", "function wB(yw,yL,yy,other,yM)");
+        let source = Source::try_new_captured(&text).unwrap();
         let program = [182];
-        let mut capture = capture(&program, &spans(SOURCE), SOURCE);
+        let mut capture = capture(&program, &spans(&text), &text);
         let arguments = capture["arguments"]["values"].as_array_mut().unwrap();
         arguments[3]["slot"] = json!(4);
         arguments.insert(3, json!({"slot":3,"type":"undefined"}));
         capture["arguments"]["length"] = json!(5);
 
-        CapturedDefinition::from_json(
+        let captured = CapturedDefinition::from_json(
             &source,
-            SOURCE,
+            &text,
             &capture,
-            &spans(SOURCE),
-            &function_spans(SOURCE),
+            &spans(&text),
+            &function_spans(&text),
         )
         .unwrap();
+        assert!(matches!(
+            &captured.definition.dispatch.arguments[..],
+            [
+                DispatchArgument::Machine,
+                DispatchArgument::Registers,
+                DispatchArgument::Other,
+                DispatchArgument::Other,
+                DispatchArgument::Program
+            ]
+        ));
     }
 
     #[test]
@@ -1917,11 +2389,13 @@ function factory() {
         )
         .unwrap();
 
-        assert!(captured
-            .session
-            .unavailable
-            .values()
-            .any(|reason| reason == "host_or_class_object"));
+        assert!(
+            captured
+                .session
+                .unavailable
+                .values()
+                .any(|reason| reason == "host_or_class_object")
+        );
         let instruction = Machine::from_captured(&captured, &program)
             .unwrap()
             .instruction(&program, 0, 0)
@@ -1965,11 +2439,17 @@ function factory() {
         );
     }
 
-    #[test]
-    fn json_binder_decodes_raw_h_d_without_a_generic_reader() {
-        let source = Source::try_new_captured(SOURCE).unwrap();
-        let program = [182];
-        let mut capture = capture(&program, &spans(SOURCE), SOURCE);
+    fn getter_descriptor(source: &str, name: &str) -> Json {
+        let function = span(source, &format!("function {name}("));
+        let parameter = function.0 + source[function.0..].find('(').unwrap();
+        json!({
+            "kind":"function","name":name,"native":false,
+            "functionLocation":location(source, parameter)
+        })
+    }
+
+    fn no_generic_capture(program: &[u8]) -> (Json, Json) {
+        let mut capture = capture(program, &spans(SOURCE), SOURCE);
         let cells = capture["machine"]["registers"]["cells"]["value"].clone();
         let mut values = Vec::new();
         let mut tags = Vec::new();
@@ -2001,10 +2481,8 @@ function factory() {
             "semantics":"Stored","genericReader":false,"getterSlots":{"pc":"G","key":"I"}
         });
         capture["machine"]["registers"]["decoded"]["reader"] = json!(null);
-        capture["machine"]["registers"]["decoded"]["pcGetter"] =
-            json!({"kind":"function","name":"tC"});
-        capture["machine"]["registers"]["decoded"]["keyGetter"] =
-            json!({"kind":"function","name":"tj"});
+        capture["machine"]["registers"]["decoded"]["pcGetter"] = getter_descriptor(SOURCE, "uW");
+        capture["machine"]["registers"]["decoded"]["keyGetter"] = getter_descriptor(SOURCE, "uM");
         capture["machine"]["registers"]["decoded"]["mode"] = json!("pc_key_getters_plus_raw_H_D");
         capture["machine"]["registers"]["decoded"]["values"] = json!(decoded);
         let mut mapped = spans(SOURCE);
@@ -2012,6 +2490,14 @@ function factory() {
             .as_object_mut()
             .unwrap()
             .remove("register_read");
+        (capture, mapped)
+    }
+
+    #[test]
+    fn json_binder_decodes_raw_h_d_without_a_generic_reader() {
+        let source = Source::try_new_captured(SOURCE).unwrap();
+        let program = [182];
+        let (capture, mapped) = no_generic_capture(&program);
 
         let captured = CapturedDefinition::from_json(
             &source,
@@ -2064,6 +2550,457 @@ function factory() {
     }
 
     #[test]
+    fn json_binder_stops_when_unavailable_register_is_read() {
+        let source = Source::try_new_captured(SOURCE).unwrap();
+        let program = [182];
+        let mut capture = capture(&program, &spans(SOURCE), SOURCE);
+        capture["machine"]["registers"]["decoded"]["values"][2]["value"] = json!({
+            "kind":"unavailable","className":"Window","reason":"host_or_class_object"
+        });
+        let captured = CapturedDefinition::from_json(
+            &source,
+            SOURCE,
+            &capture,
+            &spans(SOURCE),
+            &function_spans(SOURCE),
+        )
+        .unwrap();
+        let instruction = Machine::from_captured(&captured, &program)
+            .unwrap()
+            .instruction(&program, 0, 0)
+            .unwrap();
+        assert!(matches!(
+            &instruction.paths[0].exit,
+            crate::vm::Exit::Unfollowed { reason, .. } if reason.contains("unavailable")
+        ));
+    }
+
+    #[test]
+    fn json_binder_stops_when_unavailable_machine_field_is_read() {
+        let text = SOURCE.replace("+captured;}", "+captured+yw.Y;}");
+        let source = Source::try_new_captured(&text).unwrap();
+        let program = [182];
+        let mut capture = capture(&program, &spans(&text), &text);
+        capture["machine"]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "key":{"kind":"name","name":"Y"},
+                "value":{"kind":"unavailable","className":"Window","reason":"host_or_class_object"}
+            }));
+        let captured = CapturedDefinition::from_json(
+            &source,
+            &text,
+            &capture,
+            &spans(&text),
+            &function_spans(&text),
+        )
+        .unwrap();
+        let instruction = Machine::from_captured(&captured, &program)
+            .unwrap()
+            .instruction(&program, 0, 0)
+            .unwrap();
+        assert!(matches!(
+            &instruction.paths[0].exit,
+            crate::vm::Exit::Unfollowed { reason, .. } if reason.contains("unavailable")
+        ));
+    }
+
+    fn reject_tag_4(with_decoder: bool) {
+        let source = Source::try_new_captured(SOURCE).unwrap();
+        let program = [182];
+        let (mut capture, mut mapped) = no_generic_capture(&program);
+        let record = json!({"kind":"array","identity":"record","length":0,"items":[],"fields":[]});
+        capture["machine"]["registers"]["decoded"]["values"][17]["value"] = record.clone();
+        capture["machine"]["registers"]["decoded"]["values"][17]["tag"] = json!(-4);
+        capture["machine"]["registers"]["values"]["items"][17]["value"] = record;
+        capture["machine"]["registers"]["rawTags"]["values"][17]["value"] = json!(-4);
+        if with_decoder {
+            mapped["roles"].as_object_mut().unwrap().insert(
+                "record_decoder".into(),
+                role_span(SOURCE, "d3", "FunctionDeclaration", "function d3(", 99),
+            );
+        }
+        let error = expected_error(
+            CapturedDefinition::from_json(
+                &source,
+                SOURCE,
+                &capture,
+                &mapped,
+                &function_spans(SOURCE),
+            ),
+            "raw tag-4 records must fail closed",
+        );
+        assert!(error.to_string().contains("encrypted record"), "{error:#}");
+    }
+
+    #[test]
+    fn json_binder_rejects_tag_4_record_with_decoder() {
+        reject_tag_4(true);
+    }
+
+    #[test]
+    fn json_binder_rejects_tag_4_record_without_decoder() {
+        reject_tag_4(false);
+    }
+
+    #[test]
+    fn json_binder_rejects_wrong_pc_getter_identity() {
+        let source = Source::try_new_captured(SOURCE).unwrap();
+        let program = [182];
+        let (mut capture, mapped) = no_generic_capture(&program);
+        capture["machine"]["registers"]["decoded"]["pcGetter"] = getter_descriptor(SOURCE, "uM");
+        let error = expected_error(
+            CapturedDefinition::from_json(
+                &source,
+                SOURCE,
+                &capture,
+                &mapped,
+                &function_spans(SOURCE),
+            ),
+            "wrong PC getter identity must fail",
+        );
+        assert!(error.to_string().contains("pcGetter"), "{error:#}");
+    }
+
+    #[test]
+    fn json_binder_rejects_raw_pc_entry_instead_of_getter_evidence() {
+        let source = Source::try_new_captured(SOURCE).unwrap();
+        let program = [182];
+        let (mut capture, mapped) = no_generic_capture(&program);
+        capture["machine"]["registers"]["decoded"]["values"][246]["source"] = json!("raw_H_D");
+        let error = expected_error(
+            CapturedDefinition::from_json(
+                &source,
+                SOURCE,
+                &capture,
+                &mapped,
+                &function_spans(SOURCE),
+            ),
+            "raw PC instead of getter evidence must fail",
+        );
+        assert!(error.to_string().contains("pcGetter"), "{error:#}");
+    }
+
+    #[test]
+    fn json_binder_rejects_wrong_raw_source_hash() {
+        let source = Source::try_new_captured(SOURCE).unwrap();
+        let program = [182];
+        let mut mapped = spans(SOURCE);
+        mapped["raw_sha256"] = json!("00".repeat(32));
+        let error = expected_error(
+            CapturedDefinition::from_json(
+                &source,
+                SOURCE,
+                &capture(&program, &mapped, SOURCE),
+                &mapped,
+                &function_spans(SOURCE),
+            ),
+            "wrong raw source hash must fail",
+        );
+        assert!(error.to_string().contains("raw source"), "{error:#}");
+    }
+
+    #[test]
+    fn json_binder_rejects_foreign_handler_script_identity() {
+        let source = Source::try_new_captured(SOURCE).unwrap();
+        let program = [182];
+        let mut mapped = spans(SOURCE);
+        mapped["handlers"][0]["raw_location"]["scriptId"] = json!("other");
+        let mut capture = capture(&program, &mapped, SOURCE);
+        capture["table"]["functions"][0]["functionLocation"]["scriptId"] = json!("other");
+        let error = expected_error(
+            CapturedDefinition::from_json(
+                &source,
+                SOURCE,
+                &capture,
+                &mapped,
+                &function_spans(SOURCE),
+            ),
+            "foreign handler script identity must fail",
+        );
+        assert!(error.to_string().contains("script"), "{error:#}");
+    }
+
+    #[test]
+    fn json_binder_maps_only_proven_global_namespace_identity() {
+        let source = Source::try_new_captured(SOURCE).unwrap();
+        let program = [182];
+        let mut capture = capture(&program, &spans(SOURCE), SOURCE);
+        capture["machine"]["fields"].as_array_mut().unwrap().push(json!({
+            "key":{"kind":"name","name":"Y"},
+            "value":{"kind":"namespace","path":[],"identity":"window","proof":{"equals":"window"}}
+        }));
+        let captured = CapturedDefinition::from_json(
+            &source,
+            SOURCE,
+            &capture,
+            &spans(SOURCE),
+            &function_spans(SOURCE),
+        )
+        .unwrap();
+        assert!(matches!(
+            captured.session.fields.get("Y"),
+            Some(Value::Namespace(path)) if path.is_empty()
+        ));
+
+        capture["machine"]["fields"]
+            .as_array_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap()["value"]["proof"]["equals"] = json!("globalThis");
+        let error = expected_error(
+            CapturedDefinition::from_json(
+                &source,
+                SOURCE,
+                &capture,
+                &spans(SOURCE),
+                &function_spans(SOURCE),
+            ),
+            "mismatched namespace proof must fail",
+        );
+        assert!(format!("{error:#}").contains("namespace"), "{error:#}");
+    }
+
+    #[test]
+    fn json_binder_preserves_ub_functions_identity_and_nested_unavailable() {
+        let source = Source::try_new_captured(SOURCE).unwrap();
+        let program = [182];
+        let mut capture = capture(&program, &spans(SOURCE), SOURCE);
+        let shared = json!({
+            "kind":"object","identity":"shared","className":"Object",
+            "fields":[{"key":{"kind":"name","name":"answer"},"value":{"kind":"number","value":7}}]
+        });
+        let ub = json!({
+            "kind":"array","identity":"ub-array","length":4,"items":[
+                {"rawIndex":0,"value":{"kind":"object_reference","identity":"shared"}},
+                {"rawIndex":1,"value":{
+                    "kind":"function","native":true,"name":"fromCharCode",
+                    "identity":"String.fromCharCode","path":["String","fromCharCode"],
+                    "proof":{"equals":"String.fromCharCode"}
+                }},
+                {"rawIndex":2,"value":capture["table"]["functions"][0].clone()},
+                {"rawIndex":3,"value":{"kind":"unavailable","reason":"nested_value_unavailable"}}
+            ],"fields":[]
+        });
+        let fields = capture["closures"][0]["fields"].as_array_mut().unwrap();
+        fields.push(json!({"key":{"kind":"name","name":"uB"},"value":ub}));
+        fields.push(json!({"key":{"kind":"name","name":"shared"},"value":shared}));
+        let captured = CapturedDefinition::from_json(
+            &source,
+            SOURCE,
+            &capture,
+            &spans(SOURCE),
+            &function_spans(SOURCE),
+        )
+        .unwrap();
+        let script = captured.definition.script;
+        let value = |name| {
+            captured
+                .session
+                .bindings
+                .iter()
+                .find(|(binding, _)| script.name(**binding) == name)
+                .map(|(_, value)| value.clone())
+                .unwrap()
+        };
+        let Value::Array(elements) = value("uB") else {
+            panic!("uB is not an array")
+        };
+        let elements = elements.borrow();
+        let Value::Object(shared_object) = &elements[0] else {
+            panic!("forward reference was not resolved")
+        };
+        let Value::Object(shared_object_value) = value("shared") else {
+            panic!("shared object missing")
+        };
+        assert!(Rc::ptr_eq(shared_object, &shared_object_value));
+        assert!(matches!(
+            &elements[1],
+            Value::Function(callable)
+                if matches!(&**callable, crate::vm::value::Callable::Builtin(
+                    crate::vm::interpret::Builtin::FromCharCode
+                ))
+        ));
+        assert!(matches!(&elements[2], Value::Function(_)));
+        assert!(matches!(&elements[3], Value::Unavailable(reason) if reason.contains("nested_value_unavailable")));
+        capture["closures"][0]["fields"][1]["value"]["items"][1]["value"]["path"] =
+            json!(["String.fromCharCode"]);
+        let captured = CapturedDefinition::from_json(
+            &source,
+            SOURCE,
+            &capture,
+            &spans(SOURCE),
+            &function_spans(SOURCE),
+        )
+        .unwrap();
+        let script = captured.definition.script;
+        let (_, ub) = captured
+            .session
+            .bindings
+            .iter()
+            .find(|(binding, _)| script.name(**binding) == "uB")
+            .unwrap();
+        let Value::Array(elements) = ub else {
+            panic!("uB is not an array")
+        };
+        assert!(matches!(&elements.borrow()[1], Value::Unavailable(_)));
+    }
+
+    #[test]
+    fn json_binder_preserves_numeric_typed_array_items() {
+        let source = Source::try_new_captured(SOURCE).unwrap();
+        let program = [182];
+        let mut capture = capture(&program, &spans(SOURCE), SOURCE);
+        capture["machine"]["fields"].as_array_mut().unwrap().push(json!({
+            "key":{"kind":"symbol","identity":"symbol#cache"},
+            "value":{"kind":"object","identity":"cache","className":"Object","fields":[{
+                "key":{"kind":"name","name":"na"},
+                "value":{"kind":"typed_array","identity":"numbers","className":"Int32Array","length":2,
+                    "items":[{"rawIndex":0,"value":{"kind":"number","value":7}},{"rawIndex":1,"value":{"kind":"number","value":-2}}]
+                }
+            }]}
+        }));
+        let captured = CapturedDefinition::from_json(
+            &source,
+            SOURCE,
+            &capture,
+            &spans(SOURCE),
+            &function_spans(SOURCE),
+        )
+        .unwrap();
+        let (_, value) = &captured.session.symbol_fields[1];
+        let Value::Object(properties) = value else {
+            panic!("cache is not an object")
+        };
+        let Value::Array(elements) = &properties.borrow()[0].1 else {
+            panic!("typed array is not numeric items")
+        };
+        assert!(matches!(&elements.borrow()[..], [Value::Number(7.0), Value::Number(-2.0)]));
+    }
+
+    #[test]
+    fn json_binder_marks_unproven_typed_array_contents_unavailable() {
+        let source = Source::try_new_captured(SOURCE).unwrap();
+        let program = [182];
+        let mut capture = capture(&program, &spans(SOURCE), SOURCE);
+        capture["machine"]["fields"].as_array_mut().unwrap().push(json!({
+            "key":{"kind":"symbol","identity":"symbol#cache"},
+            "value":{"kind":"object","identity":"cache","className":"Object","fields":[{
+                "key":{"kind":"name","name":"na"},
+                "value":{"kind":"typed_array","identity":"numbers","className":"Int32Array","length":10190}
+            }]}
+        }));
+        let captured = CapturedDefinition::from_json(
+            &source,
+            SOURCE,
+            &capture,
+            &spans(SOURCE),
+            &function_spans(SOURCE),
+        )
+        .unwrap();
+        let (_, value) = &captured.session.symbol_fields[1];
+        let Value::Object(properties) = value else {
+            panic!("cache is not an object")
+        };
+        assert!(matches!(
+            &properties.borrow()[0].1,
+            Value::Unavailable(reason) if reason.contains("Int32Array")
+        ));
+    }
+
+    #[test]
+    fn json_binder_decodes_sm_selector_with_empty_cells() {
+        let text = SOURCE
+            .replace(
+                "    function wB(yw,yL,yy,yM) {",
+                r#"    function Sm(Xm,Sf,Tf,Xf,Yf) {
+        switch (Xm^_0x1a0fa2) {
+            case 320053115: {
+                var Sk,Xk,Yk,Sl,Tl;
+                for (Sk=[0],Xk=[0],Yk=0,Sl=0,Tl=255;Yk!==Xf.length;) {
+                    Xk[0]=Yf[Yk]^Yk;
+                    (Yk,d6[Xk[0]])(Sf);
+                }
+            }
+        }
+    }
+    function wB(yw,yL,yy,yM) {"#,
+            )
+            .replace("Xk[0]=Yf[Yk]^Yk;", "Xk[0]=Yf[Yk]^Yk;uy(Tf,2);")
+            .replace("+captured;}", "+captured;um(yw.i,5);}");
+        let source = Source::try_new_captured(&text).unwrap();
+        let program = [182];
+        let mut mapped = spans(&text);
+        mapped["roles"].as_object_mut().unwrap().insert(
+            "dispatch".into(),
+            role_span(&text, "Sm", "FunctionDeclaration", "function Sm(", 12),
+        );
+        let call = "(Yk,d6[Xk[0]])(Sf)";
+        let call_start = text.find(call).unwrap();
+        let mut capture = capture(&program, &mapped, &text);
+        capture["dispatch"]["start"] = json!(call_start);
+        capture["dispatch"]["end"] = json!(call_start + call.len());
+        capture["dispatch"]["case"] = json!(320053115_u32);
+        capture["dispatch"]["selector"] = json!(1691009240_u32);
+        capture["mask"] = json!(2010734499_u32);
+        capture["maskName"] = json!("_0x1a0fa2");
+        capture["entry"]["inputKey"] = json!(211);
+        capture["machine"]["registers"]["decoded"]["values"][0]["value"]["value"] = json!(211);
+        capture["arguments"] = json!({"length":5,"values":[
+            {"slot":0,"type":"number","value":1691009240},
+            {"slot":1,"type":"object","objectId":"machine","className":"wu"},
+            {"slot":2,"type":"object","objectId":"registers","className":"wF"},
+            {"slot":3,"type":"object","objectId":"guard","subtype":"array","length":0},
+            {"slot":4,"type":"object","objectId":"program","subtype":"typedarray","className":"Uint8Array","length":1}
+        ]});
+
+        let captured = CapturedDefinition::from_json(
+            &source,
+            &text,
+            &capture,
+            &mapped,
+            &function_spans(&text),
+        )
+        .unwrap();
+        assert!(matches!(
+            &captured.definition.dispatch.arguments[..],
+            [
+                DispatchArgument::Selector(1691009240),
+                DispatchArgument::Machine,
+                DispatchArgument::Registers,
+                DispatchArgument::Other,
+                DispatchArgument::Program
+            ]
+        ));
+        let instruction = Machine::from_captured(&captured, &program)
+            .unwrap()
+            .instruction(&program, 0, 211)
+            .unwrap();
+        assert_eq!(instruction.opcode, 182);
+        assert!(
+            matches!(
+                instruction.paths[0].exit,
+                crate::vm::Exit::Next { pc: 5, key: 2 }
+            ),
+            "{instruction:#?}"
+        );
+
+        capture["mask"] = json!(0);
+        let error = expected_error(
+            CapturedDefinition::from_json(
+                &source,
+                &text,
+                &capture,
+                &mapped,
+                &function_spans(&text),
+            ),
+            "selector mask mismatch must fail",
+        );
+        assert!(format!("{error:#}").contains("selector"), "{error:#}");
+    }
+
+    #[test]
     fn raw_locations_map_through_decoded_strings_and_utf16() {
         let raw = "var π=\"😀\";var x=a0(`eA==`);\nfunction f(ym){return ym}";
         let decoded = "var π=\"😀\";var x=\"x\";\nfunction f(ym){return ym}";
@@ -2086,7 +3023,7 @@ function factory() {
         assert_eq!(replacement.decoded_end - replacement.decoded_start, 3);
 
         assert_eq!(
-            map.decoded_offset(&raw_location, raw).unwrap(),
+            map.decoded_offset(&raw_location, raw, "s").unwrap(),
             decoded[..decoded_parameter].encode_utf16().count()
         );
     }
