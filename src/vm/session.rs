@@ -527,6 +527,141 @@ fn ast_function<'a>(
     }
 }
 
+/// Returns a variable's initializer only while its binding has no writes after initialization.
+fn immutable_declarator<'a>(
+    script: Script<'a>,
+    symbol: SymbolId,
+) -> Option<&'a oxc::ast::ast::VariableDeclarator<'a>> {
+    let declaration = script.scoping.symbol_declaration(symbol);
+    let AstKind::VariableDeclarator(declarator) = script.nodes.kind(declaration) else {
+        return None;
+    };
+    if script
+        .scoping
+        .get_resolved_references(symbol)
+        .any(|reference| reference.is_write())
+    {
+        return None;
+    }
+    declarator.init.as_ref()?;
+    Some(declarator)
+}
+
+/// Follows only immutable identifier aliases to an object literal, with a hard depth bound.
+fn immutable_object(
+    script: Script<'_>,
+    reference: &IdentifierReference<'_>,
+    depth: usize,
+) -> Option<SymbolId> {
+    if depth == 0 {
+        return None;
+    }
+    let symbol = script.symbol(reference)?;
+    let declarator = immutable_declarator(script, symbol)?;
+    match declarator.init.as_ref()?.without_parentheses() {
+        Expression::ObjectExpression(_) => Some(symbol),
+        Expression::Identifier(alias) => immutable_object(script, alias, depth - 1),
+        _ => None,
+    }
+}
+
+/// Resolves the exact `P(595839, f5, f6)` property alias used by `pi`'s `H3`. In particular,
+/// this neither evaluates the table nor accepts an arbitrary property-held function.
+fn scoped_h3_function<'a>(
+    script: Script<'a>,
+    expression: &'a Expression<'a>,
+) -> Option<&'a Function<'a>> {
+    let member = expression.as_member_expression()?;
+    let property = ast::member_str(member)?;
+    let Expression::Identifier(object) = member.object() else {
+        return None;
+    };
+    let table = immutable_object(script, object, 4)?;
+    let mut assignments = script.nodes.iter().filter_map(|node| {
+        let AstKind::AssignmentExpression(assignment) = node.kind() else {
+            return None;
+        };
+        if assignment.operator != AssignmentOperator::Assign
+            || assignment.span.start > expression.span().start
+        {
+            return None;
+        }
+        let target = assignment.left.as_member_expression()?;
+        let Expression::Identifier(target_object) = target.object() else {
+            return None;
+        };
+        if immutable_object(script, target_object, 4) != Some(table)
+            || ast::member_str(target) != Some(property)
+        {
+            return None;
+        }
+        Some(&assignment.right)
+    });
+    let target = assignments.next()?;
+    if assignments.next().is_some() {
+        return None;
+    }
+    let Expression::FunctionExpression(function) = target.without_parentheses() else {
+        return None;
+    };
+    if function.r#async || function.generator {
+        return None;
+    }
+    let parameters = extract::parameters(&function.params)?;
+    let [callable, value] = &parameters[..] else {
+        return None;
+    };
+    let body = function.body.as_deref()?;
+    if !body.directives.is_empty() {
+        return None;
+    }
+    let [Statement::ReturnStatement(returned)] = &body.statements[..] else {
+        return None;
+    };
+    let returned = returned.argument.as_ref()?;
+    let (callee, arguments) = ast::direct_call(returned.without_parentheses())?;
+    let callee = immutable_declarator(script, script.symbol(callee)?)?;
+    if !matches!(
+        callee.init.as_ref()?.without_parentheses(),
+        Expression::FunctionExpression(_)
+    ) {
+        return None;
+    }
+    let [prefix, forwarded_callable, forwarded_value] = arguments else {
+        return None;
+    };
+    if ast::number(ast::argument_expression(prefix)) != Some(595839.0)
+        || !script.refers_to(
+            ast::argument_expression(forwarded_callable),
+            callable.symbol_id(),
+        )
+        || !script.refers_to(
+            ast::argument_expression(forwarded_value),
+            value.symbol_id(),
+        )
+    {
+        return None;
+    }
+    Some(function)
+}
+
+/// Resolves a function value left undefined by interrupted setup. Direct immutable function
+/// expressions are safe lexical values; property aliases must satisfy [`scoped_h3_function`].
+pub(super) fn unresolved_function<'a>(
+    script: Script<'a>,
+    binding: Binding<'a>,
+) -> Option<&'a Function<'a>> {
+    let Binding::Symbol(symbol) = binding else {
+        return None;
+    };
+    let declarator = immutable_declarator(script, symbol)?;
+    let init = declarator.init.as_ref()?;
+    match init.without_parentheses() {
+        Expression::FunctionExpression(function) => Some(function),
+        expression => scoped_h3_function(script, expression),
+    }
+}
+
 /// Follows identifier-only object aliases such as `it = iG` to one terminal object symbol.
 fn terminal_object<'a>(
     script: Script<'a>,
@@ -1416,6 +1551,94 @@ mod tests {
             let constructed = constructed(source);
             assert_eq!(constructed.pc, None, "{source}");
             assert_eq!(constructed.key, None, "{source}");
+        }
+    }
+
+    fn scoped_h3_forwarding_result(source: &str) -> Option<f64> {
+        let parsed = Box::leak(Box::new(ParsedScript::parse("t", source).unwrap()));
+        let session = Session::empty(parsed.script());
+        let invoke = session.declared("invoke").body.as_deref().unwrap();
+        let [Statement::ReturnStatement(returned)] = &invoke.statements[..] else {
+            panic!("invoke must return its H3 call");
+        };
+        Run::method(&session)
+            .expression(returned.argument.as_ref().unwrap())
+            .ok()?
+            .number()
+    }
+
+    #[test]
+    fn scoped_h3_alias_executes_without_setup_evaluation() {
+        let result = scoped_h3_forwarding_result(
+            r#"
+                var other = {};
+                other["_0x42f6f1"] = function() { return 999; };
+                var is = {};
+                is["_0x42f6f1"] = function(f5, f6) {
+                    return P(595839, f5, f6);
+                };
+                var iO = is;
+                var H3 = iO["_0x42f6f1"];
+                var P = function(so, sS, sA) {
+                    switch (495 ^ so) {
+                        case 51809: return sS(sA);
+                        case 595600: return sS(sA);
+                        case 899369: return sS(sA);
+                    }
+                };
+                function Bj(value) { return value + 1; }
+                function invoke() { return H3(Bj, 41); }
+                function unrelated() {
+                    var ZD = {}, ZI = ZD, H3 = ZI["_0x42f6f1"];
+                    return H3(Bj, 999);
+                }
+            "#,
+        );
+        assert_eq!(result, Some(42.0));
+    }
+
+    #[test]
+    fn scoped_h3_alias_rejects_wrong_shapes() {
+        let source = r#"
+            var other = {};
+            other["_0x42f6f1"] = function() { return 999; };
+            var is = {};
+            is["_0x42f6f1"] = function(f5, f6) {
+                return P(595839, f5, f6);
+            };
+            var iO = is;
+            var H3 = iO["_0x42f6f1"];
+            var P = function(so, sS, sA) {
+                switch (495 ^ so) {
+                    case 51809: return sS(sA);
+                    case 595600: return sS(sA);
+                    case 899369: return sS(sA);
+                }
+            };
+            function Bj(value) { return value + 1; }
+            function invoke() { return H3(Bj, 41); }
+        "#;
+        for (before, after) in [
+            ("var iO = is;", "var iO = other;"),
+            (
+                "var H3 = iO[\"_0x42f6f1\"];",
+                "var H3 = iO[\"_0x5a4f\"];",
+            ),
+            ("P(595839, f5, f6)", "P(52110, f5, f6)"),
+            ("P(595839, f5, f6)", "P(595839, f6, f5)"),
+            ("return P(595839", "sideEffect(); return P(595839"),
+            (
+                "function Bj(value)",
+                "H3 = function() { return 7; }; function Bj(value)",
+            ),
+        ] {
+            let rejected = source.replace(before, after);
+            assert_ne!(source, rejected, "test replacement must apply: {before}");
+            assert_eq!(
+                scoped_h3_forwarding_result(&rejected),
+                None,
+                "invalid scoped H3 alias must remain uncallable: {before} -> {after}"
+            );
         }
     }
 }

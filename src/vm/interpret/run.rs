@@ -16,7 +16,7 @@ use super::frozen::{self, Frozen};
 use super::trace::Trace;
 use crate::js::ast::{Binding, Script};
 use crate::vm::output::{Constant, Effect, Exit, Path, Position, Term};
-use crate::vm::session::Session;
+use crate::vm::session::{self, Session};
 use crate::vm::value::{Callable, Env, Scope, Value};
 use crate::vm::{HashMap, convert, disassemble};
 
@@ -591,19 +591,38 @@ impl<'ast, 'session> Run<'ast, 'session> {
     /// enclosing the VM, reads as the global of its name, as an unresolved reference does.
     pub(super) fn lookup(&mut self, binding: Binding<'ast>) -> Evaluation<'ast, Value<'ast>> {
         if let Some(value) = self.frame().find(binding) {
+            if matches!(value, Value::Undefined)
+                && let Some(function) = self.unresolved_function(binding)
+            {
+                return Ok(function);
+            }
             return Ok(value);
         }
-        if let Some(value) = self.globals.get(&binding) {
-            return Ok(value.clone());
+        if let Some(value) = self.globals.get(&binding).cloned() {
+            if matches!(value, Value::Undefined)
+                && let Some(function) = self.unresolved_function(binding)
+            {
+                return Ok(function);
+            }
+            return Ok(value);
         }
         let name = self.session.script.name(binding);
-        if let Some(reason) = self.unavailable.get(&binding) {
+        if self.unavailable.contains_key(&binding) {
+            if let Some(function) = self.unresolved_function(binding) {
+                return Ok(function);
+            }
+            let reason = &self.unavailable[&binding];
             return Err(Stop::unsupported(&format!(
                 "{name}, whose setup stopped: {reason}"
             )));
         }
-        if let Some(value) = self.session.bindings.get(&binding) {
-            let value = self.isolate(value);
+        if let Some(value) = self.session.bindings.get(&binding).cloned() {
+            if matches!(value, Value::Undefined)
+                && let Some(function) = self.unresolved_function(binding)
+            {
+                return Ok(function);
+            }
+            let value = self.isolate(&value);
             self.set_global(binding, value.clone());
             return Ok(value);
         }
@@ -620,6 +639,9 @@ impl<'ast, 'session> Run<'ast, 'session> {
             });
             return Ok(value.clone());
         }
+        if let Some(function) = self.unresolved_function(binding) {
+            return Ok(function);
+        }
         Ok(match name {
             "undefined" => Value::Undefined,
             "NaN" => Value::Number(f64::NAN),
@@ -627,6 +649,24 @@ impl<'ast, 'session> Run<'ast, 'session> {
             "globalThis" | "self" | "window" => Value::Namespace(Rc::default()),
             name => builtin::member("", name),
         })
+    }
+
+    /// Materializes an immutable lexical function left unavailable by interrupted setup.
+    fn unresolved_function(&mut self, binding: Binding<'ast>) -> Option<Value<'ast>> {
+        let Binding::Symbol(symbol) = binding else {
+            return None;
+        };
+        let function = session::unresolved_function(self.session.script, binding)?;
+        let name = self.session.script.name(binding);
+        let mut values = self.session.function_values.borrow_mut();
+        let value = values.entry(symbol).or_insert_with(|| {
+            Value::function(Callable::Script {
+                name: Some(name),
+                function,
+                scope: None,
+            })
+        });
+        Some(value.clone())
     }
 
     /// Assigns `binding` in the nearest scope holding it, or else the session binding. Otherwise
