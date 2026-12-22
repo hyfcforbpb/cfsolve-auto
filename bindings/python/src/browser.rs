@@ -288,6 +288,7 @@ mod tests {
         let profile =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../profiles/safari-26-ios.json");
 
+        Python::initialize();
         Python::attach(|py| {
             let browser = PyBrowser {
                 inner: Arc::new(cfsolve::Browser::read(profile).unwrap()),
