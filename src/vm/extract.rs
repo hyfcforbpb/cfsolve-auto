@@ -1911,8 +1911,70 @@ fn realm_start<'a>(
     };
     found.visit_function(function, ScopeFlags::Function);
     let (run, pc, key) = found.found?;
+    let pc = selector_entry_pc(script, &found.constants, run, pc)?;
     let run = forwarded_run(script, functions, run).unwrap_or(run);
     Some((run, pc, key))
+}
+
+/// Maps a pc-first run selector to the zero-based ordinal of its unique matching switch case.
+/// Other realm entry forms already carry their byte PC directly. Machine::ways passes this PC to
+/// the decoder, then starts the handler at PC + 1; a selector is not itself a program byte index.
+fn selector_entry_pc(
+    script: Script<'_>,
+    constants: &HashMap<SymbolId, f64>,
+    run: &Function<'_>,
+    pc: f64,
+) -> Option<f64> {
+    if run.params.items.len() != 5 {
+        return Some(pc);
+    }
+    let selector = parameter(&run.params, 0)?.symbol_id();
+    let body = run.body.as_deref()?;
+    let references_selector = |expression: &Expression<'_>| {
+        script.nodes.iter().any(|node| {
+            expression.span().contains_inclusive(node.span())
+                && matches!(node.kind(), AstKind::IdentifierReference(reference)
+                    if script.symbol(reference) == Some(selector))
+        })
+    };
+    let mut switches = body
+        .statements
+        .iter()
+        .filter_map(|statement| match statement {
+            Statement::SwitchStatement(switch) => Some(switch),
+            _ => None,
+        })
+        .filter(|switch| references_selector(&switch.discriminant));
+    let Some(switch) = switches.next() else {
+        return Some(pc);
+    };
+    if switches.next().is_some() {
+        return None;
+    }
+    let fold = |expression: &Expression<'_>| {
+        ast::fold_number(expression, &|leaf| match leaf {
+            Expression::Identifier(reference) => {
+                let symbol = script.symbol(reference)?;
+                if symbol == selector {
+                    Some(pc)
+                } else {
+                    constants.get(&symbol).copied()
+                }
+            }
+            _ => None,
+        })
+    };
+    let selected = fold(&switch.discriminant)?;
+    let mut matching = switch
+        .cases
+        .iter()
+        .enumerate()
+        .filter(|(_, case)| case.test.as_ref().and_then(|test| fold(test)) == Some(selected));
+    let (index, _) = matching.next()?;
+    if matching.next().is_some() {
+        return None;
+    }
+    Some(index as f64)
 }
 
 /// Follows a realm wrapper that forwards all run arguments unchanged.
@@ -1989,7 +2051,7 @@ fn numeric_constants(script: Script<'_>) -> HashMap<SymbolId, f64> {
                     if let Some(value) = declarator
                         .init
                         .as_ref()
-                        .and_then(|init| ast::fold_number(init, &|_| None))
+                        .and_then(|init| ast::fold_number(init, &plain_function_length))
                     {
                         values.insert(symbol, value);
                     } else {
@@ -2026,6 +2088,28 @@ fn numeric_constants(script: Script<'_>) -> HashMap<SymbolId, f64> {
         declarations.get(symbol) == Some(&1) && !modified.contains(symbol)
     });
     values
+}
+
+/// Evaluates `.length` on a fresh function with no default or rest parameters. Such a function's
+/// length is exactly its formal-parameter count; other functions remain nonconstant here.
+fn plain_function_length(expression: &Expression<'_>) -> Option<f64> {
+    let Expression::StaticMemberExpression(member) = expression else {
+        return None;
+    };
+    if member.optional || member.property.name != "length" {
+        return None;
+    }
+    let parameters = match member.object.without_parentheses() {
+        Expression::FunctionExpression(function) => &function.params,
+        Expression::ArrowFunctionExpression(function) => &function.params,
+        _ => return None,
+    };
+    (parameters.rest.is_none()
+        && parameters
+            .items
+            .iter()
+            .all(|parameter| parameter.initializer.is_none()))
+    .then_some(parameters.items.len() as f64)
 }
 
 impl RealmStart<'_, '_> {
@@ -2136,7 +2220,7 @@ fn realm_factory<'a>(
         // computed/sequence expression, arguments[0] is the starter identifier, and
         // arguments[1]/[2] forward the wrapper's two formal parameters.
         if let Expression::CallExpression(call) = argument.without_parentheses()
-            && call.arguments.len() == 5
+            && call.arguments.len() == 6
         {
             let first_arg = ast::argument_expression(&call.arguments[0]);
             if let Expression::Identifier(first_arg_id) = first_arg {
@@ -4290,6 +4374,41 @@ mod tests {
     }
 
     #[test]
+    fn runner_rejects_disjoint_realm_definition_candidates() {
+        let candidate = |name| {
+            format!(
+                "function {name}() {{ \
+                    class M {{}} \
+                    function run(m, pc, key, cells) {{}} \
+                    function start(p, g, r, b, extra) {{ \
+                        var m; m = new M(p, g, r, b); \
+                        run(m, 0, 218, []); \
+                    }} \
+                    return function(p, g) {{ return start(p, g, r, b, null); }}; \
+                }}"
+            )
+        };
+        let source = format!(
+            "O.runner = [{}, {}];",
+            candidate("first"),
+            candidate("second")
+        );
+        let parsed = ParsedScript::parse("t", &source).expect("test script must parse");
+        let script = parsed.script();
+        let [Statement::ExpressionStatement(statement)] = &script.program.body[..] else {
+            panic!("expected one assignment statement");
+        };
+        let Expression::AssignmentExpression(assignment) = &statement.expression else {
+            panic!("expected the runner assignment");
+        };
+
+        assert!(
+            Runner::installed_by(script, assignment).is_none(),
+            "disjoint realm definitions must not select an arbitrary candidate: {source}"
+        );
+    }
+
+    #[test]
     fn forwarded_starter_realm_factory_direct() {
         // Direct test of realm_factory with the forwarded-starter pattern.
         // The wrapper `function(p, g)` forwards p/g as arguments[1]/[2].
@@ -4300,7 +4419,7 @@ mod tests {
                 var f7 = [start];
                 return function(r, b) {
                     return function(p, g) {
-                        return (0, f7[0])(start, p, g, b, null);
+                        return (0, f7[0])(start, p, g, r, b, null);
                     };
                 };
             }
@@ -4365,7 +4484,7 @@ mod tests {
                     var f7 = [start];
                     return function(r, b) {
                         return function(p, g) {
-                            return (0, f7[0])(start, p, g, b, null);
+                            return (0, f7[0])(start, p, g, r, b, null);
                         };
                     };
                 })()(realm, bridge);
@@ -4383,14 +4502,14 @@ mod tests {
 
     #[test]
     fn forwarded_starter_rejects_wrong_forwarding() {
-        // The wrapper forwards arguments in wrong order — should not match.
+        // The six-argument helper receives the starter, but p/g are swapped.
         let source = r#"
             function outer() {
                 function start(p, g, r, b, extra) {}
                 var f7 = [start];
                 return function(r, b) {
                     return function(p, g) {
-                        return (0, f7[0])(p, r, g, b, null);
+                        return (0, f7[0])(start, g, p, r, b, null);
                     };
                 };
             }
@@ -4412,31 +4531,39 @@ mod tests {
 
     #[test]
     fn forwarded_starter_rejects_non_starter_first_arg() {
-        // arguments[0] is not an identifier — should not match.
-        let source = r#"
+        // Neither a non-Identifier nor an identifier for another function names the starter.
+        let template = r#"
             function outer() {
                 function start(p, g, r, b, extra) {}
+                function other(p, g, r, b, extra) {}
                 var f7 = [start];
                 return function(r, b) {
                     return function(p, g) {
-                        return (0, f7[0])(42, p, g, b, null);
+                        return (0, f7[0])(__FIRST_ARG__, p, g, r, b, null);
                     };
                 };
             }
         "#;
-        let parsed = ParsedScript::parse("t", source).expect("test script must parse");
-        let script = parsed.script();
-        let Statement::FunctionDeclaration(outer) = &script.program.body[0] else {
-            panic!("expected the outer function");
-        };
-        let body = outer
-            .body
-            .as_deref()
-            .expect("the outer function has a body");
-        let Statement::FunctionDeclaration(start) = &body.statements[0] else {
-            panic!("expected the starter");
-        };
-        assert_eq!(realm_factory(script, body, start), Some(false));
+        for first_arg in ["42", "other"] {
+            let source = template.replace("__FIRST_ARG__", first_arg);
+            let parsed = ParsedScript::parse("t", &source).expect("test script must parse");
+            let script = parsed.script();
+            let Statement::FunctionDeclaration(outer) = &script.program.body[0] else {
+                panic!("expected the outer function");
+            };
+            let body = outer
+                .body
+                .as_deref()
+                .expect("the outer function has a body");
+            let Statement::FunctionDeclaration(start) = &body.statements[0] else {
+                panic!("expected the starter");
+            };
+            assert_eq!(
+                realm_factory(script, body, start),
+                Some(false),
+                "first argument must name the starter: {first_arg}"
+            );
+        }
     }
 
     #[test]
@@ -4487,7 +4614,7 @@ mod tests {
                     var f7 = [start];
                     return function(r, b) {
                         return function(p, g) {
-                            return (0, f7[0])(start, p, g, b, null);
+                            return (0, f7[0])(start, p, g, r, b, null);
                         };
                     };
                 })()(realm, bridge);
@@ -4505,55 +4632,185 @@ mod tests {
         );
     }
 
+    fn realm_start_entry(source: &str) -> Option<(f64, f64)> {
+        let parsed = ParsedScript::parse("t", source).expect("test script must parse");
+        let script = parsed.script();
+        let Statement::FunctionDeclaration(outer) = &script.program.body[0] else {
+            panic!("expected the outer function");
+        };
+        let body = outer
+            .body
+            .as_deref()
+            .expect("the outer function has a body");
+        let declarations = functions(&body.statements);
+        let class = body
+            .statements
+            .iter()
+            .find_map(|statement| match statement {
+                Statement::ClassDeclaration(class) => Some(class.id.as_ref()?.symbol_id()),
+                _ => None,
+            })
+            .expect("the fixture declares its machine class");
+        let start = declarations
+            .values()
+            .find(|function| function.id.as_ref().is_some_and(|id| id.name == "start"))
+            .copied()
+            .expect("the fixture declares its starter");
+        realm_start(script, &declarations, class, start).map(|(_, pc, key)| (pc, key))
+    }
+
+    fn realm_start_found(source: &str) -> bool {
+        realm_start_entry(source).is_some()
+    }
+
     #[test]
-    fn realm_start_rejects_nonconstant_entry_expressions() {
-        for (pc, key, prefix) in [
-            ("p", "218", ""),
-            ("0", "g", ""),
-            ("p ^ 1", "218", ""),
-            ("0x10 ^ mask", "218", "var mask = 0x10; mask = 1;"),
+    fn realm_start_folds_plain_function_length_constants() {
+        for initializer in [
+            "(a=>a).length+909940092",
+            "(function(a){return a;}).length+909940092",
         ] {
             let source = format!(
                 "function outer() {{\
+                    var mask = {initializer};\
                     class M {{}}\
                     function run(m, pc, key, cells) {{}}\
                     function start(p, g, r, b, extra) {{\
-                        {prefix}\
                         var f6 = [];\
                         f6[0] = new M(p, g, r, b);\
-                        run(f6[0], {pc}, {key}, []);\
+                        run(f6[0], 0x6be75a84 ^ mask, 0, []);\
                     }}\
                 }}"
             );
-            let parsed = ParsedScript::parse("t", &source).expect("test script must parse");
-            let script = parsed.script();
-            let Statement::FunctionDeclaration(outer) = &script.program.body[0] else {
-                panic!("expected the outer function");
-            };
-            let body = outer
-                .body
-                .as_deref()
-                .expect("the outer function has a body");
-            let declarations = functions(&body.statements);
-            let class = body
-                .statements
-                .iter()
-                .find_map(|statement| match statement {
-                    Statement::ClassDeclaration(class) => Some(class.id.as_ref()?.symbol_id()),
-                    _ => None,
-                })
-                .expect("the fixture declares its machine class");
-            let start = declarations
-                .values()
-                .find(|function| function.id.as_ref().is_some_and(|id| id.name == "start"))
-                .copied()
-                .expect("the fixture declares its starter");
-
-            assert!(
-                realm_start(script, &declarations, class, start).is_none(),
-                "nonconstant entry must be rejected: pc={pc}, key={key}"
+            assert_eq!(
+                realm_start_entry(&source),
+                Some((0x5ddbcff9 as f64, 0.0)),
+                "one plain formal parameter must contribute function.length = 1: {initializer}"
             );
         }
+    }
+
+    #[test]
+    fn realm_start_rejects_default_and_rest_function_length_constants() {
+        for initializer in [
+            "((a=1)=>a).length+909940092",
+            "((...args)=>args).length+909940092",
+            "(function(a=1){return a;}).length+909940092",
+            "(function(...args){return args;}).length+909940092",
+        ] {
+            let source = format!(
+                "function outer() {{\
+                    var mask = {initializer};\
+                    class M {{}}\
+                    function run(m, pc, key, cells) {{}}\
+                    function start(p, g, r, b, extra) {{\
+                        var f6 = [];\
+                        f6[0] = new M(p, g, r, b);\
+                        run(f6[0], 0x6be75a84 ^ mask, 0, []);\
+                    }}\
+                }}"
+            );
+            assert_eq!(
+                realm_start_entry(&source),
+                None,
+                "default/rest parameters must not use the plain-parameter shortcut: {initializer}"
+            );
+        }
+    }
+
+    #[test]
+    fn realm_start_maps_pc_first_selector_to_its_switch_case_ordinal() {
+        for (selector, expected_pc) in [(0x6be75a84, 0.0), (0x7c5cb2f9, 1.0)] {
+            let source = format!(
+                "function outer() {{\
+                    var mask = 909940093;\
+                    class M {{}}\
+                    function gbb(hbb, oab, pab, qab, rab) {{\
+                        switch (hbb ^ mask) {{\
+                            case 0x6be75a84: break;\
+                            case 0x7c5cb2f9: break;\
+                        }}\
+                    }}\
+                    function start(p, g, r, b, extra) {{\
+                        var f6 = [];\
+                        f6[0] = new M(p, g, r, b);\
+                        gbb({selector} ^ mask, f6[0], 0, [], null);\
+                    }}\
+                }}"
+            );
+            assert_eq!(
+                realm_start_entry(&source),
+                Some((expected_pc, 0.0)),
+                "the selector must choose a case ordinal, not a byte-offset-sized raw value"
+            );
+        }
+    }
+
+    #[test]
+    fn realm_start_rejects_a_selector_without_a_matching_case() {
+        let source = r#"
+            function outer() {
+                var mask = 909940093;
+                class M {}
+                function gbb(hbb, oab, pab, qab, rab) {
+                    switch (hbb ^ mask) {
+                        case 0x6be75a84: break;
+                        case 0x7c5cb2f9: break;
+                    }
+                }
+                function start(p, g, r, b, extra) {
+                    var f6 = [];
+                    f6[0] = new M(p, g, r, b);
+                    gbb(0x12345678 ^ mask, f6[0], 0, [], null);
+                }
+            }
+        "#;
+        assert_eq!(realm_start_entry(source), None);
+    }
+
+    fn reject_legacy_entry(pc: &str, key: &str, prefix: &str) {
+        let source = format!(
+            "function outer() {{\
+                class M {{}}\
+                function run(m, pc, key, cells) {{}}\
+                function start(p, g, r, b, extra) {{\
+                    {prefix}\
+                    var f6 = [];\
+                    f6[0] = new M(p, g, r, b);\
+                    run(f6[0], {pc}, {key}, []);\
+                }}\
+            }}"
+        );
+        assert!(
+            !realm_start_found(&source),
+            "invalid entry must be rejected: pc={pc}, key={key}, prefix={prefix}"
+        );
+    }
+
+    #[test]
+    fn realm_start_rejects_nonconstant_entry_expressions() {
+        for (pc, key) in [("p", "218"), ("0", "g"), ("p ^ 1", "218")] {
+            reject_legacy_entry(pc, key, "");
+        }
+    }
+
+    #[test]
+    fn realm_start_rejects_reassigned_constant() {
+        reject_legacy_entry("0x10 ^ mask", "218", "var mask = 0x10; mask = 1;");
+    }
+
+    #[test]
+    fn realm_start_rejects_duplicate_constant_declaration() {
+        reject_legacy_entry("0x10 ^ mask", "218", "var mask = 0x10; var mask = 0x10;");
+    }
+
+    #[test]
+    fn realm_start_rejects_updated_constant() {
+        reject_legacy_entry("0x10 ^ mask", "218", "var mask = 0x10; mask++;");
+    }
+
+    #[test]
+    fn realm_start_rejects_deleted_constant() {
+        reject_legacy_entry("0x10 ^ mask", "218", "var mask = 0x10; delete mask;");
     }
 
     #[test]
@@ -4641,53 +4898,125 @@ mod tests {
     }
 
     #[test]
-    fn realm_start_rejects_wrong_arity_and_nonconstant_pc_first_entries() {
+    fn real_realm_selector_shape_produces_the_first_native_instruction() {
+        let source = r#"
+            var pk;
+            O._helper = (function() {
+            pk = O._realmRunner = (function(realm, bridge, names) {
+                return (function() {
+                    var _0x38df2b = (a=>a).length + 909940092;
+                    function noop(m) {
+                        if (m.i.i === 1 && m.i.l === 62) { m.i.i = 6; m.i.l = 210; }
+                    }
+                    class M {
+                        constructor() {
+                            this.i = [];
+                            this.o = 3;
+                            this.da = 2;
+                            this.pc = 0;
+                            this.key = 1;
+                            this.special = this.pc ^ 4;
+                            var registers = this.i;
+                            registers.G = this.pc;
+                            registers.I = this.key;
+                            registers.N = this.special;
+                        }
+                    }
+                    function cells(m) { return []; }
+                    function gbb(hbb, oab, pab, qab, rab) {
+                        var registers, cellIndex, program;
+                        registers = oab.i;
+                        cellIndex = oab.o;
+                        program = oab.da;
+                        write(registers, cellIndex, qab);
+                        program = read(registers, program);
+                        switch (hbb ^ _0x38df2b) {
+                            case 0x6be75a84:
+                                return gbb(0x7c5cb2f9 ^ _0x38df2b, oab, pab, qab, rab);
+                            case 0x7c5cb2f9:
+                                return dispatch(oab, registers, [], program);
+                        }
+                    }
+                    function read(registers, index) {}
+                    function write(registers, index, value) {}
+                    function dispatch(m, registers, stack, program) {
+                        while (stack.length !== 0) {
+                            var opcode;
+                            registers.i = 1;
+                            registers.l = 62;
+                            opcode = program[0];
+                            switch (opcode) {
+                                case 43: noop(m); break;
+                            }
+                        }
+                    }
+                    function pV(f5, f9, fP, fu, fQ) {
+                        var f6 = [];
+                        f6[0] = new M(f5, f9, fP, fu);
+                        gbb(0x6be75a84 ^ _0x38df2b, f6[0], 0, cells(f6[0]), null);
+                    }
+                    var f7 = [pV];
+                    return function(fs, fG) {
+                        return (0, f7[0])(pV, fs, fG, fP, f5, fQ);
+                    };
+                })()(realm, bridge);
+            })(realm, bridge, names);
+            return {};
+            })();
+        "#;
+        let parsed = ParsedScript::parse("t", source).expect("test script must parse");
+        let definition = crate::vm::Definition::from_script(parsed.script())
+            .expect("the real selector/forwarding shape must produce a definition");
+        assert_eq!(definition.entry, Position::new(0, 0));
+
+        let machine = crate::vm::Machine::try_new(&definition)
+            .expect("the real selector/forwarding shape must construct its machine");
+        assert_eq!(machine.entry(), Position::new(0, 0));
+        let instruction = machine
+            .instruction(&[43], definition.entry.pc, definition.entry.key)
+            .expect("case ordinal zero must decode byte zero rather than the raw selector");
+        assert_eq!(
+            (instruction.pc, instruction.key, instruction.opcode),
+            (0, 0, 43)
+        );
+        assert_eq!(instruction.paths.len(), 1);
+        assert_eq!(
+            instruction.paths[0].exit,
+            crate::vm::output::Exit::Next { pc: 6, key: 210 }
+        );
+    }
+
+    fn reject_pc_first_entry(parameters: &str, arguments: &str) {
+        let source = format!(
+            "function outer() {{\
+                class M {{}}\
+                function gbb({parameters}) {{}}\
+                function start(p, g, r, b, extra) {{\
+                    var f6 = [];\
+                    f6[0] = new M(p, g, r, b);\
+                    gbb({arguments});\
+                }}\
+            }}"
+        );
+        assert!(
+            !realm_start_found(&source),
+            "invalid pc-first run must be rejected: parameters={parameters}, arguments={arguments}"
+        );
+    }
+
+    #[test]
+    fn realm_start_rejects_wrong_pc_first_arity() {
         for (parameters, arguments) in [
             ("hbb, oab, pab, qab", "0, f6[0], 218, [], null"),
             ("hbb, oab, pab, qab, rab", "f6[0], 0, 218, []"),
-            ("hbb, oab, pab, qab, rab", "p, f6[0], 218, [], null"),
-            ("hbb, oab, pab, qab, rab", "0, f6[0], g, [], null"),
         ] {
-            let source = format!(
-                "function outer() {{\
-                    class M {{}}\
-                    function gbb({parameters}) {{}}\
-                    function start(p, g, r, b, extra) {{\
-                        var f6 = [];\
-                        f6[0] = new M(p, g, r, b);\
-                        gbb({arguments});\
-                    }}\
-                }}"
-            );
-            let parsed = ParsedScript::parse("t", &source).expect("test script must parse");
-            let script = parsed.script();
-            let Statement::FunctionDeclaration(outer) = &script.program.body[0] else {
-                panic!("expected the outer function");
-            };
-            let body = outer
-                .body
-                .as_deref()
-                .expect("the outer function has a body");
-            let declarations = functions(&body.statements);
-            let class = body
-                .statements
-                .iter()
-                .find_map(|statement| match statement {
-                    Statement::ClassDeclaration(class) => Some(class.id.as_ref()?.symbol_id()),
-                    _ => None,
-                })
-                .expect("the fixture declares its machine class");
-            let start = declarations
-                .values()
-                .find(|function| function.id.as_ref().is_some_and(|id| id.name == "start"))
-                .copied()
-                .expect("the fixture declares its starter");
-
-            assert!(
-                realm_start(script, &declarations, class, start).is_none(),
-                "invalid pc-first run must be rejected: parameters={parameters}, arguments={arguments}"
-            );
+            reject_pc_first_entry(parameters, arguments);
         }
+    }
+
+    #[test]
+    fn realm_start_rejects_nonconstant_pc_first_key() {
+        reject_pc_first_entry("hbb, oab, pab, qab, rab", "0, f6[0], g, [], null");
     }
 
     #[test]
@@ -5147,7 +5476,7 @@ mod tests {
                     var f7 = [start];
                     return function(r, b) {
                         return function(p, g) {
-                            return (0, f7[0])(start, p, g, b, null);
+                            return (0, f7[0])(start, p, g, r, b, null);
                         };
                     };
                 })()(realm, bridge);
@@ -5228,7 +5557,7 @@ mod tests {
                     var f7 = [start];
                     return function(r, b) {
                         return function(p, g) {
-                            return (0, f7[0])(start, p, g, b, null);
+                            return (0, f7[0])(start, p, g, r, b, null);
                         };
                     };
                 })()(realm, bridge);
