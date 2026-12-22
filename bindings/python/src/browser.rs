@@ -326,7 +326,7 @@ mod tests {
             );
             assert_eq!(
                 response
-                    .getattr("body")
+                    .getattr("content")
                     .unwrap()
                     .extract::<Vec<u8>>()
                     .unwrap(),
