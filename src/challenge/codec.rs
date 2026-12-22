@@ -243,7 +243,7 @@ fn frame_key(seed: &[u8; SEED_LENGTH], padding: u8, secret: &[u8; KEY_LENGTH]) -
 /// Builds a frame containing the `fd 01` marker and version, a compression flag, and the
 /// serialized payload.
 fn frame(payload: &JsObject) -> Vec<u8> {
-    let json = format!(" {} ", js::stringify_object(payload)).into_bytes();
+    let json = format!("  {}  ", js::stringify_object(payload)).into_bytes();
     if json.len() >= COMPRESSION_THRESHOLD {
         let compressed = deflate(&json);
         if compressed.len() < json.len() {
@@ -487,6 +487,121 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.to_string().contains("16 MiB"), "{error:#}");
+    }
+
+    #[test]
+    fn native_live15_raw_envelope_matches_saved_orchestrator_with_fixed_seed() {
+        use std::{env, fs};
+
+        let Some(path) = env::var_os("CFSOLVE_LIVE15_CODEC_FIXTURE") else {
+            return;
+        };
+        let fixture: Value = serde_json::from_str(
+            &fs::read_to_string(&path).expect("the independent JavaScript fixture is readable"),
+        )
+        .expect("the independent JavaScript fixture parses");
+        let decode_hex = |text: &str| {
+            text.as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| {
+                    let digit = |byte: u8| (byte as char).to_digit(16).expect("a hex digit") as u8;
+                    digit(pair[0]) << 4 | digit(pair[1])
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = |stage: &str| decode_hex(fixture["stages"][stage]["hex"].as_str().unwrap());
+        let assert_stage = |stage: &str, actual: &[u8], expected: &[u8]| {
+            if actual != expected {
+                let index = actual
+                    .iter()
+                    .zip(expected)
+                    .position(|(actual, expected)| actual != expected)
+                    .unwrap_or(actual.len().min(expected.len()));
+                panic!(
+                    "first codec difference at {stage}, byte {index}: actual={} expected={} \
+                     (actual length {}, expected length {})",
+                    actual
+                        .get(index)
+                        .map_or_else(|| "EOF".into(), |byte| byte.to_string()),
+                    expected
+                        .get(index)
+                        .map_or_else(|| "EOF".into(), |byte| byte.to_string()),
+                    actual.len(),
+                    expected.len(),
+                );
+            }
+            eprintln!(
+                "{stage}: {} bytes, matches independent JavaScript",
+                actual.len()
+            );
+        };
+        let json_text = fixture["json_text"].as_str().unwrap();
+        assert_stage(
+            "JavaScript fixture JSON",
+            json_text.as_bytes(),
+            &expected("json_bytes"),
+        );
+        let payload: JsObject = serde_json::from_str(
+            json_text
+                .strip_prefix("  ")
+                .and_then(|json| json.strip_suffix("  "))
+                .expect("the JavaScript fixture uses two spaces on each side"),
+        )
+        .expect("the JavaScript payload parses");
+        let secret: [u8; KEY_LENGTH] = decode_hex(fixture["config"]["secret"].as_str().unwrap())
+            .try_into()
+            .expect("the fixture secret is 16 bytes");
+        let codec = Codec::try_new(
+            fixture["config"]["alphabet"].as_str().unwrap(),
+            BigUint::parse_bytes(
+                fixture["config"]["modulus"].as_str().unwrap().as_bytes(),
+                16,
+            )
+            .expect("the fixture modulus parses"),
+            secret,
+            fixture["config"]["seed_marker"].as_u64().unwrap() as u8,
+        )
+        .expect("the JavaScript codec configuration is valid");
+        let mut seed = [0x42; SEED_LENGTH];
+
+        let json = format!("  {}  ", js::stringify_object(&payload)).into_bytes();
+        assert_stage("space-wrapped JSON", &json, &expected("json_bytes"));
+        assert_stage("deflate", &deflate(&json), &expected("deflate"));
+        let plaintext = frame(&payload);
+        assert_stage("fd01 frame", &plaintext, &expected("frame"));
+        let padded_length = plaintext.len().next_multiple_of(BLOCK_LENGTH);
+        let padding = (padded_length - plaintext.len()) as u8;
+        assert_stage(
+            "padding",
+            &[padding],
+            &[fixture["stages"]["padding"]["value"].as_u64().unwrap() as u8],
+        );
+        let mut padded = plaintext;
+        padded.resize(padded_length, 0);
+        assert_stage("zero-padded frame", &padded, &expected("padded_frame"));
+        seed[0] = codec.seed_marker;
+        let key = frame_key(&seed, padding, &codec.secret);
+        assert_stage("selected key", &key, &expected("selected_key"));
+        assert_stage(
+            "wrapped seed",
+            &wrap_seed(&seed, &codec.modulus),
+            &expected("wrappedSeed"),
+        );
+        let mut encrypted = padded;
+        apply(&mut encrypted, &key, encrypt_block);
+        assert_stage("encrypted frame", &encrypted, &expected("encrypted_frame"));
+        let (base64, raw) = codec.formats(&payload, [0x42; SEED_LENGTH]);
+        assert_eq!(
+            engine(&codec.alphabet_text)
+                .unwrap()
+                .decode(base64)
+                .unwrap(),
+            raw,
+            "base64 and raw wire formats encode different envelope bytes"
+        );
+        assert_stage("final raw envelope", &raw, &expected("raw"));
     }
 
     #[test]
