@@ -86,7 +86,7 @@ fn template_parameters(arguments: &[Argument]) -> Option<String> {
                 program += 1;
                 "program".to_owned()
             }
-            Argument::Machine | Argument::Other => format!("unused{index}"),
+            Argument::Machine | Argument::Selector(_) | Argument::Other => format!("unused{index}"),
         });
     }
     (registers == 1 && program == 1).then(|| names.join(", "))
