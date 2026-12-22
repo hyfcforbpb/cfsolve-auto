@@ -4,7 +4,7 @@ use anyhow::{Result, anyhow};
 use self_cell::self_cell;
 
 use crate::js::ast::{ParsedScript, Script};
-use crate::vm::{Definition, Listing, Machine, Position};
+use crate::vm::{CapturedEntry, Definition, Listing, Machine, Position};
 
 /// The VM a script defines, or why recovery failed. Recovery runs with the parse because the
 /// definition borrows the tree; the error surfaces only when the VM is requested.
@@ -63,5 +63,63 @@ impl Source {
     pub fn disassemble_from_entry(&self, program: &[u8], entry: Position) -> Result<Listing> {
         self.machine()?
             .disassemble_from_entry(program, entry, &[], &[])
+    }
+
+    /// Validates a captured `(pc, key, opcode)` and uses its position as the initialization root.
+    /// Machine construction and all constructor/layout guards still run first.
+    pub fn disassemble_from_captured_entry(
+        &self,
+        program: &[u8],
+        entry: CapturedEntry,
+    ) -> Result<Listing> {
+        self.machine()?
+            .disassemble_from_captured_entry(program, entry, &[], &[])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn captured_entry_does_not_bypass_missing_constructor_layout() {
+        let source = Source::try_new(
+            "function f(O) { \
+               class M { constructor() { \
+                 this.R = [0, 0, 0]; \
+                 this.mask = 0; this.pcField = 0; this.keyField = 1; \
+                 this.programField = 2; this.cellsField = 3; this.P = 2; this.C = 3; \
+               } } \
+               var IY = [(m) => { m.answer = 23; }]; \
+               function run(m, pc, key, cells) { \
+                 var regs, index, program; \
+                 regs = m.R; index = m.P; \
+                 write(regs, m.C, cells); \
+                 program = read(regs, index); \
+                 dispatch(m, regs, program); \
+               } \
+               function dispatch(m, regs, program) { \
+                 for (;;) { (0, IY[program])(m); } \
+               } \
+               function read(regs, index) { return regs[index]; } \
+               function write(regs, index, value) { regs[index] = value; } \
+               O.vlJM8 = function(p) { return run(new M(p), 0, 238, []); }; \
+             }",
+        )
+        .unwrap();
+        let entry = CapturedEntry {
+            position: Position::new(0, 238),
+            opcode: 0,
+        };
+
+        let error = source
+            .disassemble_from_captured_entry(&[0], entry)
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("constructor sets no program counter register")
+        );
     }
 }

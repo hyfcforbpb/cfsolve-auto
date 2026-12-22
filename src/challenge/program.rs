@@ -131,6 +131,24 @@ impl<'source> PreparedSession<'source> {
     /// Extracts the program from `source` fetched at `iframe_url`. Missing or ambiguous
     /// components are errors.
     pub fn try_new(source: &'source Source, iframe_url: &Url) -> Result<Self> {
+        Self::try_new_with_optional_entry(source, iframe_url, None)
+    }
+
+    /// Extracts the program using an atomic captured initialization root. Capture validation or
+    /// installation failures are returned directly; this never retries the static entry.
+    pub fn try_new_with_entry(
+        source: &'source Source,
+        iframe_url: &Url,
+        entry: vm::CapturedEntry,
+    ) -> Result<Self> {
+        Self::try_new_with_optional_entry(source, iframe_url, Some(entry))
+    }
+
+    fn try_new_with_optional_entry(
+        source: &'source Source,
+        iframe_url: &Url,
+        entry: Option<vm::CapturedEntry>,
+    ) -> Result<Self> {
         use base64::Engine;
 
         let script = source.script();
@@ -180,7 +198,12 @@ impl<'source> PreparedSession<'source> {
             .decode(initial_program.trim())
             .context("decoding the initial VM program")?;
         // The program installs the key transform as `window[name] = factory(secret)`.
-        let installed = installed::read(source, &initial_program, &root.key_transform)?;
+        let installed = match entry {
+            Some(entry) => {
+                installed::read_from_entry(source, &initial_program, &root.key_transform, entry)?
+            }
+            None => installed::read(source, &initial_program, &root.key_transform)?,
+        };
         let built = installed.built.get(&root.key_transform).with_context(|| {
             format!(
                 "the initial VM program does not build the key transform {} [{}]",
@@ -871,5 +894,126 @@ mod tests {
                 "unexpected character in shape text: {ch}"
             );
         }
+    }
+
+    fn captured_entry_session_source() -> String {
+        let mut source = r#"window._cf_chl_opt = { cType: 'managed', token: 'abc123' };
+xhr.setRequestHeader('cf-chl', window._cf_chl_opt.token);
+xhr.open('POST', '/cdn-cgi/challenge-platform/h/g/fo/build/abc123');
+function f(O) {
+    class M { constructor() {
+        var regs = this.R;
+        this.mask = 0; this.pcField = 0; this.keyField = 1;
+        this.programField = 2; this.cellsField = 3; this.P = 2; this.C = 3;
+        regs.D = this.pcField; regs.F = this.keyField;
+    } }
+    var IY = [
+        (m) => { m.R[m.pcField] = NaN; },
+        (m) => {
+            m.factorySource = eval("function _0123456789abcdef01234567(seed) { return function(input) { var output = new Uint8Array(32); for (var i = 0; i < input.length; i++) output[i] = input[i] ^ 0x5a; return output; }; }");
+            m.R[7] = m.window.window;
+        },
+        (m) => {
+            m.R[7].keyTransform = m.R[7]._0123456789abcdef01234567("AAAAAAAAAAAAAAAA");
+            m.R[m.pcField] = NaN;
+        }
+    ];
+    function run(m, pc, key, cells) {
+        var regs, index, program;
+        regs = m.R; index = m.P;
+        write(regs, m.C, cells);
+        program = read(regs, index);
+        dispatch(m, regs, program);
+    }
+    function dispatch(m, regs, program) {
+        var opcode;
+        for (;;) {
+            opcode = program[regs[m.pcField]] ^ regs[m.keyField];
+            (0, IY[opcode])(m);
+        }
+    }
+    function read(regs, index) { return regs[index]; }
+    function write(regs, index, value) { regs[index] = value; }
+    O.vlJM8 = function(p) { return run(new M(p), 0, 0, []); };
+}
+f(window);
+vlJM8("AAEC");
+(function() {
+    var alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+"#
+        .to_owned();
+        let modulus = format!("0x8{}", "0".repeat(255));
+        source.push_str(&format!("    modulus = BigInt('{modulus}');\n"));
+        source.push_str(
+            r#"    var seed = new Uint8Array(128);
+    crypto.getRandomValues(seed);
+    seed[0] = 3;
+    var encode = function(payload = keyTransform()) { return payload; };
+    var vm = { factory: {} };
+    vm.factory[1] = function() { return {}; };
+    vm.factory[6] = function(o, k, v) { o[k] = v; };
+    function put(o, k, v) { return vm.factory[6](o, k, v); }
+    var payload = vm.factory[1]();
+"#,
+        );
+        for index in 0..21 {
+            let value = if index == 0 {
+                "window._cf_chl_opt.cType".to_owned()
+            } else {
+                index.to_string()
+            };
+            source.push_str(&format!("    put(payload, 'f{index}', {value});\n"));
+        }
+        source.push_str(
+            r#"    xhr.send(encode(payload));
+    seed[0] = 0;
+})();"#,
+        );
+        source
+    }
+
+    #[test]
+    fn prepared_session_captured_entry_selects_captured_installation_root() {
+        let source = Source::try_new(&captured_entry_session_source()).unwrap();
+        let url = Url::parse("https://challenges.cloudflare.com/").unwrap();
+        let static_error = PreparedSession::try_new(&source, &url)
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            static_error
+                .to_string()
+                .contains("does not build the key transform"),
+            "{static_error:#}"
+        );
+
+        let entry = crate::vm::CapturedEntry {
+            position: crate::vm::Position::new(1, 0),
+            opcode: 1,
+        };
+        let prepared = PreparedSession::try_new_with_entry(&source, &url, entry).unwrap();
+
+        assert_eq!(prepared.program.codec.secret, [0x5a; KEY_LENGTH]);
+        assert_eq!(prepared.program.installed.diagnostics.entry_pc, 1);
+        assert_eq!(prepared.program.installed.diagnostics.entry_key, 0);
+        assert_eq!(prepared.program.installed.diagnostics.entry_opcode, 1);
+    }
+
+    #[test]
+    fn prepared_session_captured_entry_rejects_wrong_key_without_static_fallback() {
+        let source = Source::try_new(&captured_entry_session_source()).unwrap();
+        let url = Url::parse("https://challenges.cloudflare.com/").unwrap();
+        let entry = crate::vm::CapturedEntry {
+            position: crate::vm::Position::new(1, 1),
+            opcode: 1,
+        };
+
+        let error = PreparedSession::try_new_with_entry(&source, &url, entry)
+            .map(|_| ())
+            .unwrap_err();
+
+        assert!(
+            error.to_string().contains("captured entry opcode"),
+            "{error:#}"
+        );
     }
 }

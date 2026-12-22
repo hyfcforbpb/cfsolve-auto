@@ -29,7 +29,8 @@ pub(crate) use extract::{calls_runner, runner_name, runner_shape_summary};
 pub(crate) use interpret::key_factory;
 pub use machine::{Definition, Machine};
 pub use output::{
-    Cause, Constant, Effect, Exit, Failure, Hidden, Instruction, Listing, Path, Position, Term,
+    CapturedEntry, Cause, Constant, Effect, Exit, Failure, Hidden, Instruction, Listing, Path,
+    Position, Term,
 };
 
 /// FxHash maps and sets for the VM's small keys.

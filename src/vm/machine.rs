@@ -195,6 +195,56 @@ mod tests {
     use crate::js::ast::ParsedScript;
     use oxc::ast::ast::Expression;
 
+    const CAPTURED_ENTRY_SOURCE: &str = "function f(O) { \
+           class M { constructor() { \
+             this.R = [0, 0, 0]; var regs = this.R; \
+             this.mask = 0; this.pcField = 0; this.keyField = 1; \
+             this.programField = 2; this.cellsField = 3; this.P = 2; this.C = 3; \
+             regs.D = this.pcField; regs.F = this.keyField; \
+           } } \
+           var IY = [(m) => { m.answer = 23; }]; \
+           function run(m, pc, key, cells) { \
+             var regs, index, program; \
+             regs = m.R; index = m.P; \
+             write(regs, m.C, cells); \
+             program = read(regs, index); \
+             dispatch(m, regs, program); \
+           } \
+           function dispatch(m, regs, program) { \
+             for (;;) { (0, IY[program])(m); } \
+           } \
+           function read(regs, index) { return regs[index]; } \
+           function write(regs, index, value) { regs[index] = value; } \
+           O.vlJM8 = function(p) { return run(new M(p), 0, 238, []); }; \
+         }";
+
+    const DECODED_CAPTURED_ENTRY_SOURCE: &str = "function f(O) { \
+           class M { constructor() { \
+             this.R = [0, 0, 0]; var regs = this.R; \
+             this.mask = 0; this.pcField = 0; this.keyField = 1; \
+             this.programField = 2; this.cellsField = 3; this.P = 2; this.C = 3; \
+             regs.D = this.pcField; regs.F = this.keyField; \
+           } } \
+           var IY = [(m) => { m.answer = 23; }, (m) => { m.other = 24; }]; \
+           function run(m, pc, key, cells) { \
+             var regs, index, program; \
+             regs = m.R; index = m.P; \
+             write(regs, m.C, cells); \
+             program = read(regs, index); \
+             dispatch(m, regs, program); \
+           } \
+           function dispatch(m, regs, program) { \
+             var opcode; \
+             for (;;) { \
+               opcode = program[regs[m.pcField]] ^ regs[m.keyField]; \
+               (0, IY[opcode])(m); \
+             } \
+           } \
+           function read(regs, index) { return regs[index]; } \
+           function write(regs, index, value) { regs[index] = value; } \
+           O.vlJM8 = function(p) { return run(new M(p), 0, 0, []); }; \
+         }";
+
     #[test]
     fn definition_accepts_pr_style_arrow_array_dispatch() {
         let parsed = ParsedScript::parse(
@@ -268,32 +318,7 @@ mod tests {
 
     #[test]
     fn captured_entry_replaces_the_static_initialization_root() {
-        let parsed = ParsedScript::parse(
-            "t",
-            "function f(O) { \
-               class M { constructor() { \
-                 this.R = [0, 0, 0]; var regs = this.R; \
-                 this.mask = 0; this.pcField = 0; this.keyField = 1; \
-                 this.programField = 2; this.cellsField = 3; this.P = 2; this.C = 3; \
-                 regs.D = this.pcField; regs.F = this.keyField; \
-               } } \
-               var IY = [(m) => { m.answer = 23; }]; \
-               function run(m, pc, key, cells) { \
-                 var regs, index, program; \
-                 regs = m.R; index = m.P; \
-                 write(regs, m.C, cells); \
-                 program = read(regs, index); \
-                 dispatch(m, regs, program); \
-               } \
-               function dispatch(m, regs, program) { \
-                 for (;;) { (0, IY[program])(m); } \
-               } \
-               function read(regs, index) { return regs[index]; } \
-               function write(regs, index, value) { regs[index] = value; } \
-               O.vlJM8 = function(p) { return run(new M(p), 0, 238, []); }; \
-             }",
-        )
-        .unwrap();
+        let parsed = ParsedScript::parse("t", CAPTURED_ENTRY_SOURCE).unwrap();
         let definition = Definition::from_script(parsed.script()).unwrap();
         let machine = Machine::try_new(&definition).unwrap();
         let start = machine.entry();
@@ -314,5 +339,58 @@ mod tests {
             .find(|failure| failure.pc == start.pc)
             .expect("the static entry should also be attempted");
         assert_eq!(static_failure.key, start.key);
+    }
+
+    #[test]
+    fn captured_entry_decodes_with_its_position_and_matching_opcode() {
+        let parsed = ParsedScript::parse("t", DECODED_CAPTURED_ENTRY_SOURCE).unwrap();
+        let definition = Definition::from_script(parsed.script()).unwrap();
+        let machine = Machine::try_new(&definition).unwrap();
+        let entry = crate::vm::CapturedEntry {
+            position: Position::new(0, 0),
+            opcode: 0,
+        };
+
+        let listing = machine
+            .disassemble_from_captured_entry(&[0], entry, &[], &[])
+            .unwrap();
+
+        assert_eq!(listing.functions.first(), Some(&entry.position));
+        let instruction = listing.instructions.get(&0).unwrap();
+        assert_eq!((instruction.key, instruction.opcode), (0, 0));
+    }
+
+    #[test]
+    fn captured_entry_rejects_a_wrong_opcode_before_disassembly() {
+        let parsed = ParsedScript::parse("t", DECODED_CAPTURED_ENTRY_SOURCE).unwrap();
+        let definition = Definition::from_script(parsed.script()).unwrap();
+        let machine = Machine::try_new(&definition).unwrap();
+        let entry = crate::vm::CapturedEntry {
+            position: Position::new(0, 0),
+            opcode: 1,
+        };
+
+        let error = machine
+            .disassemble_from_captured_entry(&[0], entry, &[], &[])
+            .unwrap_err();
+
+        assert!(error.to_string().contains("captured entry opcode"));
+    }
+
+    #[test]
+    fn captured_entry_rejects_a_conflicting_key_at_the_static_pc() {
+        let parsed = ParsedScript::parse("t", DECODED_CAPTURED_ENTRY_SOURCE).unwrap();
+        let definition = Definition::from_script(parsed.script()).unwrap();
+        let machine = Machine::try_new(&definition).unwrap();
+        let entry = crate::vm::CapturedEntry {
+            position: Position::new(0, 1),
+            opcode: 1,
+        };
+
+        let error = machine
+            .disassemble_from_captured_entry(&[0], entry, &[], &[])
+            .unwrap_err();
+
+        assert!(error.to_string().contains("reached under keys"));
     }
 }

@@ -12,19 +12,41 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::convert::Infallible;
 use std::ops::ControlFlow;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use indexmap::IndexSet;
 use oxc::syntax::operator::BinaryOperator;
 use rustc_hash::FxBuildHasher;
 
 use super::interpret::Way;
 use super::machine::{Loaded, Machine};
-use super::output::{Constant, Effect, Exit, Hidden, Instruction, Listing, Path, Position, Term};
+use super::output::{
+    CapturedEntry, Constant, Effect, Exit, Hidden, Instruction, Listing, Path, Position, Term,
+};
 use super::value::Value;
 use super::{HashMap, convert, dataflow, encoded_strings, packed_names};
 use crate::{candidates, profiling};
 
 impl Machine<'_> {
+    /// Validates an atomic captured entry, then disassembles with its position as the
+    /// initialization root. No static-entry retry hides a capture/decode mismatch.
+    pub fn disassemble_from_captured_entry(
+        &self,
+        program: &[u8],
+        entry: CapturedEntry,
+        entries: &[Position],
+        strings: &[&str],
+    ) -> Result<Listing> {
+        let Position { pc, key } = entry.position;
+        let instruction = self.instruction(program, pc, key)?;
+        ensure!(
+            instruction.opcode == entry.opcode,
+            "captured entry opcode {} does not match decoded opcode {} at pc {pc} under key {key}",
+            entry.opcode,
+            instruction.opcode,
+        );
+        self.disassemble_from_entry(program, entry.position, entries, strings)
+    }
+
     /// Follows entry paths, created functions, and installed exception handlers.
     pub fn disassemble(&self, program: &[u8]) -> Result<Listing> {
         self.disassemble_from(program, &[self.entry()], &[])

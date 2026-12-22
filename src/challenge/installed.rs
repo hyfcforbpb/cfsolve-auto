@@ -18,7 +18,7 @@ use crate::listing::fold::{Frame, Known};
 use crate::listing::query;
 use crate::script::Source;
 use crate::vm::key_factory::{KeyFactoryError, ProbeEvidence};
-use crate::vm::{self, Cause, Constant, Effect, Exit, Listing, Position, Term};
+use crate::vm::{self, CapturedEntry, Cause, Constant, Effect, Exit, Listing, Term};
 
 mod audit;
 
@@ -428,9 +428,9 @@ pub fn read_from_entry(
     source: &Source,
     program: &[u8],
     target_name: &str,
-    entry: Position,
+    entry: CapturedEntry,
 ) -> Result<Installed> {
-    let listing = source.disassemble_from_entry(program, entry)?;
+    let listing = source.disassemble_from_captured_entry(program, entry)?;
     read_listing(&listing, target_name, &Options::new(), program)
 }
 

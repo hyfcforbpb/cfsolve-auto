@@ -209,6 +209,13 @@ impl Position {
     }
 }
 
+/// An atomically captured initialization root and the opcode observed at that root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CapturedEntry {
+    pub position: Position,
+    pub opcode: u8,
+}
+
 impl Display for Position {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "{}:{}", self.pc, self.key)
