@@ -527,24 +527,49 @@ fn ast_function<'a>(
     }
 }
 
-/// Returns a variable's initializer only while its binding has no writes after initialization.
-fn immutable_declarator<'a>(
+/// Returns a binding's initializer, or the right side of its only ordinary assignment when the
+/// declaration has no initializer. A second write of any kind makes the binding ineligible.
+fn immutable_value<'a>(
     script: Script<'a>,
     symbol: SymbolId,
-) -> Option<&'a oxc::ast::ast::VariableDeclarator<'a>> {
+) -> Option<&'a Expression<'a>> {
     let declaration = script.scoping.symbol_declaration(symbol);
     let AstKind::VariableDeclarator(declarator) = script.nodes.kind(declaration) else {
         return None;
     };
-    if script
+    if let Some(init) = &declarator.init {
+        if script
+            .scoping
+            .get_resolved_references(symbol)
+            .any(|reference| reference.is_write())
+        {
+            return None;
+        }
+        return Some(init);
+    }
+    let mut writes = script
         .scoping
         .get_resolved_references(symbol)
-        .any(|reference| reference.is_write())
+        .filter(|reference| reference.is_write());
+    let write = writes.next()?;
+    if writes.next().is_some() {
+        return None;
+    }
+    let node = script.nodes.get_node(write.node_id());
+    let AstKind::AssignmentExpression(assignment) = script.nodes.parent_node(node.id()).kind()
+    else {
+        return None;
+    };
+    if assignment.operator != AssignmentOperator::Assign
+        || !matches!(
+            &assignment.left,
+            AssignmentTarget::AssignmentTargetIdentifier(name)
+                if script.symbol(name) == Some(symbol)
+        )
     {
         return None;
     }
-    declarator.init.as_ref()?;
-    Some(declarator)
+    Some(&assignment.right)
 }
 
 /// Follows only immutable identifier aliases to an object literal, with a hard depth bound.
@@ -557,8 +582,7 @@ fn immutable_object(
         return None;
     }
     let symbol = script.symbol(reference)?;
-    let declarator = immutable_declarator(script, symbol)?;
-    match declarator.init.as_ref()?.without_parentheses() {
+    match immutable_value(script, symbol)?.without_parentheses() {
         Expression::ObjectExpression(_) => Some(symbol),
         Expression::Identifier(alias) => immutable_object(script, alias, depth - 1),
         _ => None,
@@ -620,9 +644,9 @@ fn scoped_h3_function<'a>(
     };
     let returned = returned.argument.as_ref()?;
     let (callee, arguments) = ast::direct_call(returned.without_parentheses())?;
-    let callee = immutable_declarator(script, script.symbol(callee)?)?;
+    let callee = immutable_value(script, script.symbol(callee)?)?;
     if !matches!(
-        callee.init.as_ref()?.without_parentheses(),
+        callee.without_parentheses(),
         Expression::FunctionExpression(_)
     ) {
         return None;
@@ -654,8 +678,7 @@ pub(super) fn unresolved_function<'a>(
     let Binding::Symbol(symbol) = binding else {
         return None;
     };
-    let declarator = immutable_declarator(script, symbol)?;
-    let init = declarator.init.as_ref()?;
+    let init = immutable_value(script, symbol)?;
     match init.without_parentheses() {
         Expression::FunctionExpression(function) => Some(function),
         expression => scoped_h3_function(script, expression),
@@ -1573,13 +1596,14 @@ mod tests {
             r#"
                 var other = {};
                 other["_0x42f6f1"] = function() { return 999; };
-                var is = {};
+                var is, iO, H3, P;
+                is = {};
                 is["_0x42f6f1"] = function(f5, f6) {
                     return P(595839, f5, f6);
                 };
-                var iO = is;
-                var H3 = iO["_0x42f6f1"];
-                var P = function(so, sS, sA) {
+                iO = is;
+                H3 = iO["_0x42f6f1"];
+                P = function(so, sS, sA) {
                     switch (495 ^ so) {
                         case 51809: return sS(sA);
                         case 595600: return sS(sA);
@@ -1602,13 +1626,14 @@ mod tests {
         let source = r#"
             var other = {};
             other["_0x42f6f1"] = function() { return 999; };
-            var is = {};
+            var is, iO, H3, P;
+            is = {};
             is["_0x42f6f1"] = function(f5, f6) {
                 return P(595839, f5, f6);
             };
-            var iO = is;
-            var H3 = iO["_0x42f6f1"];
-            var P = function(so, sS, sA) {
+            iO = is;
+            H3 = iO["_0x42f6f1"];
+            P = function(so, sS, sA) {
                 switch (495 ^ so) {
                     case 51809: return sS(sA);
                     case 595600: return sS(sA);
@@ -1619,10 +1644,10 @@ mod tests {
             function invoke() { return H3(Bj, 41); }
         "#;
         for (before, after) in [
-            ("var iO = is;", "var iO = other;"),
+            ("iO = is;", "iO = other;"),
             (
-                "var H3 = iO[\"_0x42f6f1\"];",
-                "var H3 = iO[\"_0x5a4f\"];",
+                "H3 = iO[\"_0x42f6f1\"];",
+                "H3 = iO[\"_0x5a4f\"];",
             ),
             ("P(595839, f5, f6)", "P(52110, f5, f6)"),
             ("P(595839, f5, f6)", "P(595839, f6, f5)"),
