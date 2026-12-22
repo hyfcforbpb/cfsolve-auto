@@ -261,6 +261,20 @@ impl Browser {
             .map_err(Error::classify)
     }
 
+    /// Performs a GET in a fresh native session with this browser's profile and `options`.
+    /// Each call has a new empty cookie jar; no clearance is required or injected. Redirects
+    /// retain the initial URL's origin and the usual cleared-GET body and redirect bounds.
+    pub async fn get_cleared_unauthenticated(
+        &self,
+        url: &Url,
+        options: &Options,
+    ) -> Result<crate::http::GetResponse, Error> {
+        let client = self.client(options)?;
+        crate::http::get(&client, url)
+            .await
+            .map_err(Error::classify)
+    }
+
     /// Maintenance-only egress observation in the exact session that received `clearance`.
     /// Returns only a validated IP address, never the probe response body.
     #[doc(hidden)]
@@ -547,6 +561,62 @@ mod tests {
                 b_cookies.iter().any(|cookie| cookie.name() == name),
                 "B retains its {name} cookie"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_cleared_get_starts_each_call_with_an_empty_cookie_jar() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut heads = Vec::new();
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = socket.read(&mut chunk).await.unwrap();
+                    assert!(read > 0, "request ended before its headers");
+                    request.extend_from_slice(&chunk[..read]);
+                }
+                heads.push(String::from_utf8(request).unwrap());
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nSet-Cookie: cf_clearance=must-not-leak; Path=/\r\nSet-Cookie: session=must-not-leak; Path=/\r\nContent-Length: 5\r\nConnection: close\r\n\r\nplain",
+                    )
+                    .await
+                    .unwrap();
+            }
+            heads
+        });
+        let url = Url::parse(&format!("http://{address}/negative-control")).unwrap();
+
+        for _ in 0..2 {
+            let response = Browser::safari()
+                .get_cleared_unauthenticated(&url, &Options::default())
+                .await
+                .unwrap();
+            assert_eq!(response.status, StatusCode::OK);
+            assert_eq!(response.body, b"plain");
+        }
+
+        let heads = server.await.unwrap();
+        let user_agents = heads
+            .iter()
+            .map(|head| {
+                head.lines()
+                    .find(|line| line.to_ascii_lowercase().starts_with("user-agent:"))
+                    .map(str::to_owned)
+                    .expect("the browser profile supplies its User-Agent")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(user_agents[0], user_agents[1]);
+        for head in &heads {
+            let head = head.to_ascii_lowercase();
+            assert!(!head.contains("\r\ncookie:"), "{head}");
+            assert!(!head.contains("cf_clearance"), "{head}");
         }
     }
 

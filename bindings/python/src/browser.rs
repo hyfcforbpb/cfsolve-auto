@@ -191,6 +191,24 @@ impl PyBrowser {
         )
     }
 
+    /// Performs a bounded GET with a fresh cookie jar and no clearance cookie.
+    #[pyo3(signature = (url, options=None))]
+    pub fn get_cleared_unauthenticated<'py>(
+        &self,
+        py: Python<'py>,
+        url: &str,
+        options: Option<&PyOptions>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let target = parse_url(url)?;
+        let opts = to_rust_options(py, options);
+        let browser = Arc::clone(&self.inner);
+        spawn_async(
+            py,
+            async move { browser.get_cleared_unauthenticated(&target, &opts).await },
+            |py, response| Py::new(py, to_py_get_response(response)).map(Py::into_any),
+        )
+    }
+
     /// Maintenance-only egress probe in the exact native clearance session.
     #[doc(hidden)]
     #[pyo3(signature = (url, clearance))]
@@ -236,4 +254,77 @@ pub(crate) fn parse_json<T: serde::de::DeserializeOwned>(
         .map_err(|err| ConfigError::new_err(format!("invalid {label} json: {err}")))?;
     serde_json::from_str(&text)
         .map_err(|err| ConfigError::new_err(format!("invalid {label} json: {err}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    use super::*;
+
+    #[test]
+    fn python_unauthenticated_cleared_get_returns_a_response_without_cookies() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = stream.read(&mut chunk).unwrap();
+                assert!(read > 0, "request ended before its headers");
+                request.extend_from_slice(&chunk[..read]);
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nSet-Cookie: cf_clearance=must-not-leak; Path=/\r\nContent-Length: 5\r\nConnection: close\r\n\r\nplain",
+                )
+                .unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        let url = format!("http://{address}/negative-control");
+        let profile =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../profiles/safari-26-ios.json");
+
+        Python::attach(|py| {
+            let browser = PyBrowser {
+                inner: Arc::new(cfsolve::Browser::read(profile).unwrap()),
+            };
+            let asyncio = py.import("asyncio").unwrap();
+            let event_loop = asyncio.call_method0("new_event_loop").unwrap();
+            asyncio
+                .call_method1("set_event_loop", (&event_loop,))
+                .unwrap();
+            let awaitable = browser.get_cleared_unauthenticated(py, &url, None).unwrap();
+            let response = event_loop
+                .call_method1("run_until_complete", (awaitable,))
+                .unwrap();
+            assert_eq!(
+                response
+                    .getattr("status")
+                    .unwrap()
+                    .extract::<u16>()
+                    .unwrap(),
+                200
+            );
+            assert_eq!(
+                response
+                    .getattr("body")
+                    .unwrap()
+                    .extract::<Vec<u8>>()
+                    .unwrap(),
+                b"plain"
+            );
+            event_loop.call_method0("close").unwrap();
+            asyncio
+                .call_method1("set_event_loop", (py.None(),))
+                .unwrap();
+        });
+
+        let head = server.join().unwrap().to_ascii_lowercase();
+        assert!(!head.contains("\r\ncookie:"), "{head}");
+        assert!(!head.contains("cf_clearance"), "{head}");
+    }
 }

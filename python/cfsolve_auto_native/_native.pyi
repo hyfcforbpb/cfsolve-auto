@@ -208,6 +208,11 @@ class Browser:
         url: str,
         clearance: Clearance,
     ) -> asyncio.Future[GetResponse]: ...
+    def get_cleared_unauthenticated(
+        self,
+        url: str,
+        options: Options | None = None,
+    ) -> asyncio.Future[GetResponse]: ...
     # Maintenance only: probe through the retained clearance client; returns an IP string.
     def has_jsd_clean_frame(self) -> bool: ...
     def probe_egress(
