@@ -5,20 +5,20 @@ from tools.profile_lab import differential_verdict as dv
 SNAPSHOT = {
     "artifact": {"sha256": "ab" * 32, "program_decoded_bytes": 40877},
     "program_table_base64": "AAAA",
-    "gbb_entry": {"qab": 218},
+    "gbb_entry": {"pab_initial": 0, "qab": 218},
     "first_opcode": 43,
     "first_dispatch": "pi",
 }
 
 
-def _success(entry_key: int = 218, opcode: int = 43) -> dict:
+def _success(entry_key: int = 0, opcode: int = 43) -> dict:
     return {
         "source_sha256": "ab" * 32,
         "program_bytes": 40877,
         "program_fnv1a64": "97aa8bacfe79b20e",
         "entry_pc": 12345,
         "entry_key": entry_key,
-        "entry_key_matches_snapshot": entry_key == 218,
+        "entry_key_matches_snapshot": entry_key == 0,
         "expected_first_opcode": 43,
         "requested_instructions": 1,
         "decoded_instructions": 1,
@@ -42,15 +42,15 @@ def test_match() -> None:
     summary = dv.verdict(_success(), SNAPSHOT)
     assert summary["verdict"] == "MATCH"
     assert summary["native_first_opcode"] == 43
-    assert summary["entry_key"] == 218
+    assert summary["entry_key"] == 0
     assert summary["first_dispatch"] == "pi"
 
 
 def test_entry_divergence() -> None:
-    summary = dv.verdict(_success(entry_key=99), SNAPSHOT)
+    summary = dv.verdict(_success(entry_key=218), SNAPSHOT)
     assert summary["verdict"] == "ENTRY_DIVERGENCE"
-    assert summary["entry_key"] == 99
-    assert summary["expected_entry_key"] == 218
+    assert summary["entry_key"] == 218
+    assert summary["expected_entry_key"] == 0
 
 
 def test_opcode_divergence() -> None:
@@ -116,13 +116,24 @@ def test_snapshot_non_int_first_opcode_is_invalid() -> None:
     assert dv.verdict(_success(), bad_bool)["verdict"] == "SNAPSHOT_INVALID"
 
 
-def test_snapshot_missing_qab_is_invalid() -> None:
+def test_snapshot_missing_or_invalid_pab_initial_is_invalid() -> None:
     bad = dict(SNAPSHOT, gbb_entry={})
     assert dv.verdict(_success(), bad)["verdict"] == "SNAPSHOT_INVALID"
     bad2 = dict(SNAPSHOT, gbb_entry=None)
     assert dv.verdict(_success(), bad2)["verdict"] == "SNAPSHOT_INVALID"
-    bad3 = dict(SNAPSHOT, gbb_entry={"qab": "218"})
+    bad3 = dict(SNAPSHOT, gbb_entry={"pab_initial": "0", "qab": 218})
     assert dv.verdict(_success(), bad3)["verdict"] == "SNAPSHOT_INVALID"
+    legacy = dict(SNAPSHOT, gbb_entry={"qab": 0})
+    assert dv.verdict(_success(), legacy)["verdict"] == "SNAPSHOT_INVALID"
+    bad_bool = dict(SNAPSHOT, gbb_entry={"pab_initial": True, "qab": 218})
+    assert dv.verdict(_success(), bad_bool)["verdict"] == "SNAPSHOT_INVALID"
+
+
+def test_snapshot_qab_is_optional_metadata_not_the_entry_key() -> None:
+    without_qab = dict(SNAPSHOT, gbb_entry={"pab_initial": 0})
+    assert dv.verdict(_success(), without_qab)["verdict"] == "MATCH"
+    different_cells = dict(SNAPSHOT, gbb_entry={"pab_initial": 0, "qab": 999})
+    assert dv.verdict(_success(), different_cells)["verdict"] == "MATCH"
 
 
 def test_snapshot_not_an_object_is_invalid() -> None:
@@ -132,7 +143,7 @@ def test_snapshot_not_an_object_is_invalid() -> None:
 def test_malformed_snapshot_never_matches_even_with_perfect_native() -> None:
     # native agrees on every value, but a broken oracle must not ground a match
     bad = dict(SNAPSHOT, first_opcode=None)
-    assert dv.verdict(_success(entry_key=218, opcode=43), bad)["verdict"] == "SNAPSHOT_INVALID"
+    assert dv.verdict(_success(entry_key=0, opcode=43), bad)["verdict"] == "SNAPSHOT_INVALID"
 
 
 # --- malformed native result -> NATIVE_INVALID, never MATCH ---

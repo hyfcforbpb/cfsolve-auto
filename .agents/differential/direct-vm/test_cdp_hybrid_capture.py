@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests for the hybrid GBB + CDP Debugger capture module.
 
-Tests the GBB extraction (program bytes + qab from probe traces) and the
+Tests the GBB extraction (program bytes + initial pab/qab metadata) and the
 hybrid snapshot validation. CDP Debugger opcode capture is tested separately
 with synthetic CDP transports.
 """
@@ -37,20 +37,20 @@ class TestExtractQabFromCaller:
         assert extract_gab_from_caller(caller) == 73
 
     def test_named_key_param(self):
-        """Named 'key' parameter is recognized."""
+        """Named 'key' describes pab, not qab/cells metadata."""
         caller = {
             "args": [1, 42, "object"],
             "paramNames": ["pc", "key", "machine"],
         }
-        assert extract_gab_from_caller(caller) == 42
+        assert extract_gab_from_caller(caller) is None
 
     def test_named_dispatchKey_param(self):
-        """Named 'dispatchKey' parameter is recognized."""
+        """Named 'dispatchKey' describes pab, not qab/cells metadata."""
         caller = {
             "args": [1, 99, "object"],
             "paramNames": ["pc", "dispatchKey", "machine"],
         }
-        assert extract_gab_from_caller(caller) == 99
+        assert extract_gab_from_caller(caller) is None
 
     def test_invalid_named_qab_fails_closed(self):
         """Invalid named qab (>255) fails closed, no fallback."""
@@ -68,11 +68,11 @@ class TestExtractQabFromCaller:
         assert extract_gab_from_caller(caller) == 73
 
     def test_shape_fallback_3_args(self):
-        """Shape fallback: args[1] for 3-arg callers."""
+        """Three-arg helper shapes are not the five-argument GBB signature."""
         caller = {
             "args": [1, 217, {"base64": "ESIzRA==", "length": 4}],
         }
-        assert extract_gab_from_caller(caller) == 217
+        assert extract_gab_from_caller(caller) is None
 
     def test_qab_out_of_range_rejected(self):
         """qab > 255 is rejected."""
@@ -194,6 +194,7 @@ class TestExtractGbbState:
     def test_valid_gbb_trace(self):
         """Valid GBB trace with program bytes and qab."""
         trace = {
+            "gbb": [{"pab": 0, "qab": 73}],
             "events": [
                 {"t": "entry", "name": "startVM", "args": ["object", "object"]},
                 {"t": "caller", "name": "runVM", "args": [1, "object", {"type": "[object Uint8Array]", "length": 4, "base64": "ESIzRA=="}, 73, "object"]},
@@ -204,12 +205,14 @@ class TestExtractGbbState:
         assert result["valid"] is True
         assert result["program_bytes_base64"] == "ESIzRA=="
         assert result["program_length"] == 4
+        assert result["pab_initial"] == 0
         assert result["numeric_key"] == 73
         assert result["source"] == "gbb"
 
     def test_gbb_with_machine_da_fallback(self):
         """GBB falls back to machine.da when caller args have no program bytes."""
         trace = {
+            "gbb": [{"pab": 0, "qab": 218}],
             "events": [
                 {"t": "entry", "name": "startVM", "args": ["object", "object"]},
                 {"t": "caller", "name": "runVM", "args": [1, "object", 0, 218, "object"]},
@@ -249,6 +252,7 @@ class TestHybridSnapshot:
         snapshot = HybridSnapshot(
             program_bytes_base64="ESIzRA==",
             program_length=4,
+            pab_initial=0,
             numeric_key=73,
             opcode=0,
             table_name="handlers",
@@ -258,6 +262,7 @@ class TestHybridSnapshot:
         summary = snapshot.summary()
         assert summary["complete"] is True
         assert summary["has_program_bytes"] is True
+        assert summary["has_pab_initial"] is True
         assert summary["has_numeric_key"] is True
         assert summary["has_opcode"] is True
         assert summary["source"] == "hybrid"
@@ -265,35 +270,48 @@ class TestHybridSnapshot:
     def test_missing_program_bytes_incomplete(self):
         """Missing program bytes makes snapshot incomplete."""
         snapshot = HybridSnapshot(
+            pab_initial=0,
             numeric_key=73,
             opcode=0,
         )
         assert snapshot.is_complete() is False
 
-    def test_missing_numeric_key_incomplete(self):
-        """Missing numeric key makes snapshot incomplete."""
+    def test_missing_pab_initial_incomplete(self):
+        """Missing initial pab makes snapshot incomplete even with qab metadata."""
         snapshot = HybridSnapshot(
             program_bytes_base64="ESIzRA==",
             program_length=4,
             opcode=0,
         )
         assert snapshot.is_complete() is False
+
+    def test_missing_numeric_key_is_optional(self):
+        """Cells metadata is optional when the real initial pab is present."""
+        snapshot = HybridSnapshot(
+            program_bytes_base64="ESIzRA==",
+            program_length=4,
+            pab_initial=0,
+            opcode=0,
+        )
+        assert snapshot.is_complete() is True
 
     def test_missing_opcode_incomplete(self):
         """Missing opcode makes snapshot incomplete."""
         snapshot = HybridSnapshot(
             program_bytes_base64="ESIzRA==",
             program_length=4,
+            pab_initial=0,
             numeric_key=73,
         )
         assert snapshot.is_complete() is False
 
-    def test_numeric_key_out_of_range_incomplete(self):
-        """Numeric key out of range makes snapshot incomplete."""
+    def test_pab_initial_out_of_range_incomplete(self):
+        """Initial pab out of range makes snapshot incomplete."""
         snapshot = HybridSnapshot(
             program_bytes_base64="ESIzRA==",
             program_length=4,
-            numeric_key=999,
+            pab_initial=999,
+            numeric_key=73,
             opcode=0,
         )
         assert snapshot.is_complete() is False
@@ -303,6 +321,7 @@ class TestHybridSnapshot:
         snapshot = HybridSnapshot(
             program_bytes_base64="ESIzRA==",
             program_length=4,
+            pab_initial=0,
             numeric_key=73,
             opcode=0,
             source="hybrid",
@@ -315,6 +334,7 @@ class TestHybridSnapshot:
         snapshot = HybridSnapshot(
             program_bytes_base64="ESIzRA==",
             program_length=4,
+            pab_initial=0,
             numeric_key=73,
             opcode=0,
         )

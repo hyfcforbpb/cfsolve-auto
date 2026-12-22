@@ -51,7 +51,13 @@ where
 
 #[derive(Debug, Deserialize)]
 struct Entry {
-    qab: u8,
+    pab_initial: u8,
+    #[allow(dead_code)]
+    qab: Option<u8>,
+}
+
+fn entry_key_matches(entry: &Entry, position: Position) -> bool {
+    position.key == entry.pab_initial
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -288,7 +294,7 @@ fn replay() -> std::result::Result<ReplaySummary, (Stage, FailureSummary)> {
     let source = Source::try_new(&script_text).map_err(|_| simple_failure(Stage::SourceParse))?;
     let machine = source.machine().map_err(machine_failure)?;
     let entry = machine.entry();
-    if entry.key != snapshot.gbb_entry.qab {
+    if !entry_key_matches(&snapshot.gbb_entry, entry) {
         return Err(simple_failure(Stage::EntryKey));
     }
     if let Some(prefix) = &prefix
@@ -862,6 +868,20 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_entry_uses_pab_initial_instead_of_qab() {
+        let entry: Entry = serde_json::from_str(r#"{"pab_initial":0,"qab":218}"#)
+            .expect("real snapshot entry metadata");
+        assert_eq!(entry.pab_initial, 0);
+        assert_eq!(entry.qab, Some(218));
+        assert!(entry_key_matches(&entry, Position::new(1, 0)));
+        assert!(!entry_key_matches(&entry, Position::new(1, 218)));
+        assert!(serde_json::from_str::<Entry>(r#"{"qab":0}"#).is_err());
+        let without_qab: Entry =
+            serde_json::from_str(r#"{"pab_initial":0}"#).expect("qab is optional metadata");
+        assert_eq!(without_qab.qab, None);
+    }
+
+    #[test]
     fn artifact_validation_rejects_wrong_source_length_and_fingerprint() {
         let snapshot = synthetic_snapshot();
         assert_eq!(
@@ -960,9 +980,9 @@ mod tests {
               "source_sha256":"00",
               "program_fnv1a64":"cbf29ce484222325",
               "program_decoded_bytes":1,
-              "entry":{"pc":1,"key":218},
+              "entry":{"pc":1,"key":0},
               "steps":[
-                {"seq":0,"pc":1,"dispatch_key":218,"opcode":43,"next_pc":6,"next_key":210},
+                {"seq":0,"pc":1,"dispatch_key":0,"opcode":43,"next_pc":6,"next_key":210},
                 {"seq":1,"pc":6,"dispatch_key":210,"opcode":55,"next_pc":11,"next_key":54}
               ]
             }"#,
@@ -990,7 +1010,7 @@ mod tests {
     fn prefix_identity_requires_matching_artifact_and_entry() {
         let snapshot = synthetic_snapshot();
         let prefix = synthetic_prefix();
-        let entry = Position::new(1, 218);
+        let entry = Position::new(1, 0);
         assert!(prefix_identity_matches(&prefix, &snapshot, entry));
         let mut wrong = synthetic_prefix();
         wrong.program_fnv1a64 = 0;
@@ -998,24 +1018,29 @@ mod tests {
         assert!(!prefix_identity_matches(
             &prefix,
             &snapshot,
-            Position::new(2, 218)
+            Position::new(2, 0)
+        ));
+        assert!(!prefix_identity_matches(
+            &prefix,
+            &snapshot,
+            Position::new(1, 218)
         ));
     }
 
     #[test]
     fn prefix_match_executes_every_native_handler() {
         let mut machine = SyntheticMachine::new(vec![
-            synthetic_instruction(1, 218, 43, 6, 210),
+            synthetic_instruction(1, 0, 43, 6, 210),
             synthetic_instruction(6, 210, 55, 11, 54),
         ]);
         let outcome = replay_prefix(
             &mut machine,
             &[0],
             &synthetic_prefix(),
-            Position::new(1, 218),
+            Position::new(1, 0),
             1,
         );
-        assert_eq!(machine.calls, vec![(1, 218), (6, 210)]);
+        assert_eq!(machine.calls, vec![(1, 0), (6, 210)]);
         assert_eq!(outcome.matched, 2);
         assert!(outcome.fallback.is_none());
         assert_eq!(outcome.instructions.len(), 2);
@@ -1026,17 +1051,17 @@ mod tests {
     #[test]
     fn prefix_opcode_mismatch_falls_back_without_skipping_handler() {
         let mut machine = SyntheticMachine::new(vec![
-            synthetic_instruction(1, 218, 99, 6, 210),
-            synthetic_instruction(1, 218, 43, 6, 210),
+            synthetic_instruction(1, 0, 99, 6, 210),
+            synthetic_instruction(1, 0, 43, 6, 210),
         ]);
         let outcome = replay_prefix(
             &mut machine,
             &[0],
             &synthetic_prefix(),
-            Position::new(1, 218),
+            Position::new(1, 0),
             1,
         );
-        assert_eq!(machine.calls, vec![(1, 218), (1, 218)]);
+        assert_eq!(machine.calls, vec![(1, 0), (1, 0)]);
         assert_eq!(outcome.matched, 0);
         let fallback = outcome.fallback.as_ref().expect("normal VM fallback");
         assert_eq!(fallback.reason, "prefix_opcode");
@@ -1050,17 +1075,17 @@ mod tests {
     #[test]
     fn prefix_continuation_mismatch_falls_back_from_same_position() {
         let mut machine = SyntheticMachine::new(vec![
-            synthetic_instruction(1, 218, 43, 7, 210),
-            synthetic_instruction(1, 218, 43, 6, 210),
+            synthetic_instruction(1, 0, 43, 7, 210),
+            synthetic_instruction(1, 0, 43, 6, 210),
         ]);
         let outcome = replay_prefix(
             &mut machine,
             &[0],
             &synthetic_prefix(),
-            Position::new(1, 218),
+            Position::new(1, 0),
             1,
         );
-        assert_eq!(machine.calls, vec![(1, 218), (1, 218)]);
+        assert_eq!(machine.calls, vec![(1, 0), (1, 0)]);
         assert_eq!(outcome.fallback.unwrap().reason, "prefix_continuation");
     }
 
@@ -1069,20 +1094,20 @@ mod tests {
         let mut machine = SyntheticMachine::new(vec![
             Instruction {
                 pc: 1,
-                key: 218,
+                key: 0,
                 opcode: 43,
                 paths: vec![],
             },
-            synthetic_instruction(1, 218, 43, 6, 210),
+            synthetic_instruction(1, 0, 43, 6, 210),
         ]);
         let outcome = replay_prefix(
             &mut machine,
             &[0],
             &synthetic_prefix(),
-            Position::new(1, 218),
+            Position::new(1, 0),
             1,
         );
-        assert_eq!(machine.calls, vec![(1, 218), (1, 218)]);
+        assert_eq!(machine.calls, vec![(1, 0), (1, 0)]);
         assert_eq!(outcome.fallback.unwrap().reason, "prefix_branch");
     }
 
@@ -1091,16 +1116,16 @@ mod tests {
         let mut prefix = synthetic_prefix();
         prefix.steps[0].pc = 2;
         let mut machine =
-            SyntheticMachine::new(vec![synthetic_instruction(1, 218, 43, 6, 210)]);
-        let outcome = replay_prefix(&mut machine, &[0], &prefix, Position::new(1, 218), 1);
-        assert_eq!(machine.calls, vec![(1, 218)]);
+            SyntheticMachine::new(vec![synthetic_instruction(1, 0, 43, 6, 210)]);
+        let outcome = replay_prefix(&mut machine, &[0], &prefix, Position::new(1, 0), 1);
+        assert_eq!(machine.calls, vec![(1, 0)]);
         assert_eq!(outcome.fallback.unwrap().reason, "prefix_guard");
     }
 
     #[test]
     fn mid_prefix_mismatch_stops_prefix_and_runs_normal_vm() {
         let mut machine = SyntheticMachine::new(vec![
-            synthetic_instruction(1, 218, 43, 6, 210),
+            synthetic_instruction(1, 0, 43, 6, 210),
             synthetic_instruction(6, 210, 99, 11, 54),
             synthetic_instruction(6, 210, 55, 11, 54),
         ]);
@@ -1108,10 +1133,10 @@ mod tests {
             &mut machine,
             &[0],
             &synthetic_prefix(),
-            Position::new(1, 218),
+            Position::new(1, 0),
             1,
         );
-        assert_eq!(machine.calls, vec![(1, 218), (6, 210), (6, 210)]);
+        assert_eq!(machine.calls, vec![(1, 0), (6, 210), (6, 210)]);
         assert_eq!(outcome.matched, 1);
         assert_eq!(outcome.instructions.len(), 1);
         let fallback = outcome.fallback.as_ref().unwrap();
@@ -1124,16 +1149,16 @@ mod tests {
 
     #[test]
     fn prefix_instruction_failure_retries_normal_vm_and_preserves_reason() {
-        let mut machine = SyntheticMachine::new(vec![synthetic_instruction(1, 218, 43, 6, 210)]);
+        let mut machine = SyntheticMachine::new(vec![synthetic_instruction(1, 0, 43, 6, 210)]);
         machine.fail_next = true;
         let outcome = replay_prefix(
             &mut machine,
             &[0],
             &synthetic_prefix(),
-            Position::new(1, 218),
+            Position::new(1, 0),
             1,
         );
-        assert_eq!(machine.calls, vec![(1, 218), (1, 218)]);
+        assert_eq!(machine.calls, vec![(1, 0), (1, 0)]);
         assert_eq!(outcome.matched, 0);
         let fallback = outcome.fallback.as_ref().unwrap();
         assert_eq!(fallback.reason, "prefix_instruction");
@@ -1149,7 +1174,7 @@ mod tests {
             &mut machine,
             &[0],
             &synthetic_prefix(),
-            Position::new(1, 218),
+            Position::new(1, 0),
             1,
         );
         assert_eq!(outcome.status(), "fallback_failure");
@@ -1175,7 +1200,10 @@ mod tests {
                 program_fnv1a64: 0xaf63bd4c8601b7df,
             },
             program_table_base64: "AA==".into(),
-            gbb_entry: Entry { qab: 218 },
+            gbb_entry: Entry {
+                pab_initial: 0,
+                qab: Some(218),
+            },
             first_opcode: 43,
         }
     }
@@ -1186,13 +1214,13 @@ mod tests {
             source_sha256: synthetic_snapshot().artifact.sha256,
             program_fnv1a64: 0xaf63bd4c8601b7df,
             program_decoded_bytes: 1,
-            entry: PrefixEntry { pc: 1, key: 218 },
+            entry: PrefixEntry { pc: 1, key: 0 },
             steps: vec![
                 PrefixStep {
                     seq: 0,
                     r#loop: None,
                     pc: 1,
-                    dispatch_key: 218,
+                    dispatch_key: 0,
                     opcode: 43,
                     next_pc: 6,
                     next_key: 210,

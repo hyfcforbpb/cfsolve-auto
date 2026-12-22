@@ -16,7 +16,8 @@ Both inputs are validated before any comparison. A structurally malformed
 input never yields ``MATCH``:
 
 * ``SNAPSHOT_INVALID``   — the snapshot is missing a valid ``first_opcode`` int
-  or ``gbb_entry.qab`` int, or the payload section has the wrong schema.
+  or ``gbb_entry.pab_initial`` int, or the payload section has the wrong schema.
+  ``gbb_entry.qab`` is optional cells metadata and is never the entry key.
 * ``NATIVE_INVALID``     — the native result is neither a well-formed
   ``FailureSummary`` (a non-empty string ``stage``) nor a well-formed
   ``ReplaySummary`` (int ``entry_pc``/``entry_key`` and a non-empty
@@ -26,7 +27,7 @@ input never yields ``MATCH``:
 Verdicts:
 
 * ``MATCH``                — native entry key and first opcode both agree with Chrome.
-* ``ENTRY_DIVERGENCE``     — native entry key differs from the snapshot's ``gbb_entry.qab``.
+* ``ENTRY_DIVERGENCE``     — native entry key differs from ``gbb_entry.pab_initial``.
 * ``OPCODE_DIVERGENCE``    — entry key agrees but the first native opcode differs.
 * ``PAYLOAD_MATCH``        — entry+opcode match and payload field shapes agree.
 * ``PAYLOAD_DIVERGENCE:<field-index>`` — first payload field mismatch at ``field-index``.
@@ -71,8 +72,8 @@ def _snapshot_problem(snapshot: dict[str, Any]) -> str | None:
     if not _is_int(snapshot.get("first_opcode")):
         return "snapshot.first_opcode must be an int"
     gbb = snapshot.get("gbb_entry")
-    if not isinstance(gbb, dict) or not _is_int(gbb.get("qab")):
-        return "snapshot.gbb_entry.qab must be an int"
+    if not isinstance(gbb, dict) or not _is_int(gbb.get("pab_initial")):
+        return "snapshot.gbb_entry.pab_initial must be an int"
     # Validate optional payload section.
     payload = snapshot.get("payload")
     if payload is not None:
@@ -225,7 +226,7 @@ def verdict(native_result: dict[str, Any], snapshot: dict[str, Any]) -> dict[str
         return {"verdict": "SNAPSHOT_INVALID", "reason": snapshot_problem}
 
     expected_opcode = snapshot["first_opcode"]
-    expected_entry_key = snapshot["gbb_entry"]["qab"]
+    expected_entry_key = snapshot["gbb_entry"]["pab_initial"]
     first_dispatch = snapshot.get("first_dispatch")
 
     base: dict[str, Any] = {

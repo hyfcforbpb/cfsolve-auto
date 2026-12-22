@@ -31,6 +31,12 @@ def _field(snapshot: Any, name: str) -> Any:
     return value
 
 
+def _optional_field(snapshot: Any, name: str) -> Any:
+    if isinstance(snapshot, dict):
+        return snapshot.get(name)
+    return getattr(snapshot, name, None)
+
+
 def _byte(value: Any, name: str) -> int:
     if type(value) is not int or not 0 <= value <= 255:
         raise HybridProjectionError(f"{name} must be an integer in 0..255")
@@ -57,8 +63,16 @@ def project(snapshot: Any, *, source_sha256: str) -> dict[str, Any]:
     if not any(program):
         raise HybridProjectionError("typed-array program must not be all zero")
 
-    qab = _byte(_field(snapshot, "numeric_key"), "qab")
+    pab_initial = _byte(_field(snapshot, "pab_initial"), "pab_initial")
+    qab = _optional_field(snapshot, "qab")
+    if qab is None:
+        # Corrected hybrid captures historically called the cells argument
+        # numeric_key. Preserve it as metadata, never as the native entry key.
+        qab = _optional_field(snapshot, "numeric_key")
     opcode = _byte(_field(snapshot, "opcode"), "opcode")
+    gbb_entry: dict[str, int] = {"pab_initial": pab_initial}
+    if qab is not None:
+        gbb_entry["qab"] = _byte(qab, "qab")
     return {
         "artifact": {
             "sha256": source_sha256,
@@ -66,7 +80,7 @@ def project(snapshot: Any, *, source_sha256: str) -> dict[str, Any]:
             "program_fnv1a64": f"{fnv1a64(program):016x}",
         },
         "program_table_base64": program_b64,
-        "gbb_entry": {"qab": qab},
+        "gbb_entry": gbb_entry,
         "first_opcode": opcode,
     }
 
@@ -85,7 +99,7 @@ def main() -> int:
         "output": str(args.output),
         "program_decoded_bytes": snapshot["artifact"]["program_decoded_bytes"],
         "program_fnv1a64": snapshot["artifact"]["program_fnv1a64"],
-        "entry_key": snapshot["gbb_entry"]["qab"],
+        "entry_key": snapshot["gbb_entry"]["pab_initial"],
         "first_opcode": snapshot["first_opcode"],
         "source_sha256": snapshot["artifact"]["sha256"],
     }))

@@ -36,7 +36,7 @@ def test_project_produces_native_replay_snapshot_shape() -> None:
     snapshot = projector.project(_raw(), source_sha256=SHA)
     assert snapshot["artifact"]["sha256"] == SHA
     assert snapshot["artifact"]["program_decoded_bytes"] == 1024
-    assert snapshot["gbb_entry"]["qab"] == 218
+    assert snapshot["gbb_entry"] == {"pab_initial": 0, "qab": 218}
     assert snapshot["first_opcode"] == 43
     assert snapshot["first_dispatch"] == "pi"
     # round-trips to the exact program bytes
@@ -104,6 +104,29 @@ def test_project_rejects_empty_gbb() -> None:
     raw["state"]["gbb"] = []
     with pytest.raises(projector.ProjectionError):
         projector.project(raw, source_sha256=SHA)
+
+
+def test_project_requires_pab_even_when_qab_looks_like_an_entry_key() -> None:
+    raw = _raw()
+    del raw["state"]["gbb"][0]["pab"]
+    raw["state"]["gbb"][0]["qab"] = 0
+    with pytest.raises(projector.ProjectionError, match="pab"):
+        projector.project(raw, source_sha256=SHA)
+
+
+@pytest.mark.parametrize("pab", [None, True, "0"])
+def test_project_rejects_non_integer_pab(pab: object) -> None:
+    raw = _raw()
+    raw["state"]["gbb"][0]["pab"] = pab
+    with pytest.raises(projector.ProjectionError, match="pab"):
+        projector.project(raw, source_sha256=SHA)
+
+
+def test_project_treats_qab_as_optional_metadata() -> None:
+    raw = _raw()
+    del raw["state"]["gbb"][0]["qab"]
+    snapshot = projector.project(raw, source_sha256=SHA)
+    assert snapshot["gbb_entry"] == {"pab_initial": 0}
 
 
 def test_project_rejects_null_pi_dispatch() -> None:

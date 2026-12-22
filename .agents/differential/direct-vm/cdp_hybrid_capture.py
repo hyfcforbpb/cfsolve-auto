@@ -2,15 +2,15 @@
 """cdp_hybrid_capture.py — Hybrid GBB + CDP Debugger dispatch capture.
 
 Replaces fragile runtime-identify caller heuristics with a hybrid approach:
-1. GBB (from probe instrumentation) provides program bytes and qab
+1. GBB (from probe instrumentation) provides program bytes and raw pab
 2. CDP Debugger provides the actual opcode from the dispatch index expression
 3. Falls back to direct machine object properties only if GBB lacks valid fields
 4. Fails closed if neither source has valid fields
 
 This removes runtime-identify caller heuristics entirely. The CDP Debugger
 provides the opcode directly from the dispatch index expression at the real
-call site, while GBB provides program bytes and qab from the entry/caller
-arguments (which are already captured correctly by probe-instrument.cjs).
+call site, while program bytes come from probe callers and initial pab/qab
+come from the actual recordGBB state attached by cdp_state.py.
 
 Authorized target only: https://challenge.buytea.xyz/resources/js-protected
 Fail-closed bounded output: no raw logs, only counts/booleans/hash on stdout.
@@ -59,7 +59,8 @@ class HybridSnapshot:
     Fields:
         program_bytes_base64: Base64-encoded program bytes (from GBB or machine)
         program_length: Length of program bytes
-        numeric_key: The qab/dispatch key (0-255, from GBB or machine)
+        pab_initial: The raw pab dispatch key (0-255, from GBB)
+        numeric_key: Optional qab/cells metadata, never the dispatch key
         opcode: The dispatch opcode (from CDP Debugger index expression)
         table_name: The handler table name
         source: Which source provided the fields ("gbb" | "machine" | "hybrid")
@@ -67,6 +68,7 @@ class HybridSnapshot:
 
     program_bytes_base64: str | None = None
     program_length: int = 0
+    pab_initial: int | None = None
     numeric_key: int | None = None
     opcode: int | None = None
     table_name: str | None = None
@@ -78,8 +80,8 @@ class HybridSnapshot:
             self.program_bytes_base64 is not None
             and len(self.program_bytes_base64) > 0
             and self.program_length > 0
-            and self.numeric_key is not None
-            and 0 <= self.numeric_key <= 255
+            and type(self.pab_initial) is int
+            and 0 <= self.pab_initial <= 255
             and self.opcode is not None
         )
 
@@ -88,6 +90,7 @@ class HybridSnapshot:
         state_bytes = json.dumps({
             "program_bytes_base64": self.program_bytes_base64,
             "program_length": self.program_length,
+            "pab_initial": self.pab_initial,
             "numeric_key": self.numeric_key,
             "opcode": self.opcode,
             "table_name": self.table_name,
@@ -99,6 +102,8 @@ class HybridSnapshot:
             "complete": self.is_complete(),
             "has_program_bytes": self.program_bytes_base64 is not None and len(self.program_bytes_base64 or "") > 0,
             "program_length": self.program_length,
+            "has_pab_initial": self.pab_initial is not None,
+            "pab_initial_valid": type(self.pab_initial) is int and 0 <= self.pab_initial <= 255,
             "has_numeric_key": self.numeric_key is not None,
             "numeric_key_valid": self.numeric_key is not None and 0 <= self.numeric_key <= 255,
             "has_opcode": self.opcode is not None,
@@ -114,11 +119,10 @@ class HybridSnapshot:
 # ---------------------------------------------------------------------------
 
 def extract_gab_from_caller(caller_event: dict[str, Any]) -> int | None:
-    """Extract qab from a GBB caller event's arguments.
+    """Extract optional qab/cells metadata, never the native dispatch key.
 
-    Uses the same logic as runtime-identify.cjs extractQab():
-    - Named-param preference (qab/key/dispatchKey/keyReg)
-    - Shape fallback: args[3] for 4+ args, args[1] for 3 args
+    - Named-param preference for qab only (key/dispatchKey name pab instead)
+    - Shape fallback: args[3], the cells argument in the five-argument GBB signature
     - 0-255 range validation, fail closed on invalid named param
     """
     if not caller_event or not caller_event.get("args"):
@@ -130,7 +134,7 @@ def extract_gab_from_caller(caller_event: dict[str, Any]) -> int | None:
         for i, name in enumerate(param_names):
             if i >= len(args):
                 break
-            if name in ("qab", "key", "dispatchKey", "keyReg"):
+            if name == "qab":
                 v = args[i]
                 if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 255:
                     return int(v)
@@ -140,10 +144,6 @@ def extract_gab_from_caller(caller_event: dict[str, Any]) -> int | None:
     if len(args) > 3 and isinstance(args[3], (int, float)) and not isinstance(args[3], bool):
         if 0 <= args[3] <= 255:
             return int(args[3])
-    elif len(args) == 3 and isinstance(args[1], (int, float)) and not isinstance(args[1], bool):
-        if 0 <= args[1] <= 255:
-            return int(args[1])
-
     return None
 
 
@@ -195,25 +195,32 @@ def pick_program_from_args(args: list[Any], handler_b64: str | None = None) -> d
 
 
 def extract_gbb_state(trace: dict[str, Any]) -> dict[str, Any]:
-    """Extract program bytes and qab from GBB (probe trace) events.
+    """Extract program bytes and raw pab from GBB (probe trace) events.
 
     Returns a dict with:
         - program_bytes_base64: Base64-encoded program bytes
         - program_length: Length of program bytes
-        - numeric_key: The qab value (0-255)
+        - pab_initial: The raw pab dispatch key (0-255)
+        - numeric_key: Optional qab/cells metadata
         - source: "gbb"
     """
     events = trace.get("events", [])
     caller_events = [e for e in events if e.get("t") == "caller"]
     call_events = [e for e in events if e.get("t") == "call"]
+    gbb_records = trace.get("gbb")
+    best_gbb = gbb_records[0] if isinstance(gbb_records, list) and gbb_records else None
+    best_pab = best_gbb.get("pab") if isinstance(best_gbb, dict) else None
+    if type(best_pab) is not int or not 0 <= best_pab <= 255:
+        best_pab = None
+    best_qab = best_gbb.get("qab") if isinstance(best_gbb, dict) else None
+    if type(best_qab) is not int or not 0 <= best_qab <= 255:
+        best_qab = None
 
-    # Find the best caller event with valid program bytes and qab
+    # Find caller program bytes; initial pab/qab come only from recordGBB.
     best_caller = None
     best_program = None
-    best_qab = None
 
     for caller in caller_events:
-        qab = extract_gab_from_caller(caller)
         args = caller.get("args", [])
         # Get handler table base64 for exclusion
         handler_b64 = None
@@ -223,10 +230,9 @@ def extract_gbb_state(trace: dict[str, Any]) -> dict[str, Any]:
                 handler_b64 = tb["base64"]
                 break
         program = pick_program_from_args(args, handler_b64)
-        if qab is not None and program:
+        if program:
             best_caller = caller
             best_program = program
-            best_qab = qab
             break
 
     if not best_caller:
@@ -237,12 +243,6 @@ def extract_gbb_state(trace: dict[str, Any]) -> dict[str, Any]:
                 da = machine["da"]
                 if is_valid_program_bytes(da):
                     best_program = da
-                    # Try to find qab from the same call's caller
-                    for caller in caller_events:
-                        qab = extract_gab_from_caller(caller)
-                        if qab is not None:
-                            best_qab = qab
-                            break
                     break
 
     if not best_program:
@@ -250,9 +250,10 @@ def extract_gbb_state(trace: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "source": "gbb",
-        "valid": best_qab is not None,
+        "valid": best_pab is not None,
         "program_bytes_base64": best_program.get("base64"),
         "program_length": best_program.get("length", 0),
+        "pab_initial": best_pab,
         "numeric_key": best_qab,
     }
 
@@ -440,7 +441,7 @@ def hybrid_capture(
 ) -> HybridSnapshot:
     """Produce a complete dispatch snapshot from hybrid GBB + CDP Debugger.
 
-    1. Extract program bytes and qab from GBB (probe trace)
+    1. Extract program bytes and raw pab from GBB (probe trace)
     2. Capture opcode from CDP Debugger (dispatch index expression)
     3. Fall back to machine object properties if GBB lacks valid fields
     4. Fail closed if neither source has valid fields
@@ -464,6 +465,7 @@ def hybrid_capture(
     if gbb_state.get("valid"):
         snapshot.program_bytes_base64 = gbb_state.get("program_bytes_base64")
         snapshot.program_length = gbb_state.get("program_length", 0)
+        snapshot.pab_initial = gbb_state.get("pab_initial")
         snapshot.numeric_key = gbb_state.get("numeric_key")
         snapshot.source = "gbb"
     else:
@@ -490,8 +492,8 @@ def hybrid_capture(
         missing = []
         if not snapshot.program_bytes_base64:
             missing.append("program_bytes")
-        if snapshot.numeric_key is None:
-            missing.append("numeric_key")
+        if snapshot.pab_initial is None:
+            missing.append("pab_initial")
         if snapshot.opcode is None:
             missing.append("opcode")
         raise HybridCaptureError(
@@ -563,6 +565,7 @@ def main() -> int:
     snapshot_dict = {
         "program_bytes_base64": snapshot.program_bytes_base64,
         "program_length": snapshot.program_length,
+        "pab_initial": snapshot.pab_initial,
         "numeric_key": snapshot.numeric_key,
         "opcode": snapshot.opcode,
         "table_name": snapshot.table_name,

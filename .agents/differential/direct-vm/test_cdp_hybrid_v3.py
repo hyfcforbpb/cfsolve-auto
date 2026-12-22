@@ -31,6 +31,7 @@ from cdp_hybrid_v3 import (
 
 def _trace_with_selected_dispatch() -> dict:
     return {
+        "gbb": [{"pab": 0, "qab": 190}],
         "events": [
             {"t": "caller", "name": "tV", "site": 198599, "args": [
                 "object", {"type": "[object Uint8Array]", "length": 40888, "base64": "OkPs9lPtkLA="},
@@ -151,6 +152,7 @@ class TestFindRealGbbEntry:
     def test_finds_tV_entry(self):
         """Finds the real tV entry with 40888-byte program and qab=190."""
         trace = {
+            "gbb": [{"pab": 0, "qab": 190}],
             "events": [
                 {"t": "entry", "name": "startVM", "args": ["object", "object"]},
                 {"t": "caller", "name": "tV", "site": 198599, "args": [
@@ -170,6 +172,7 @@ class TestFindRealGbbEntry:
         result = find_real_gbb_entry(trace)
         assert result["valid"] is True
         assert result["program_length"] == 40888
+        assert result["pab_initial"] == 0
         assert result["numeric_key"] == 190
         assert result["gbb_caller_name"] == "tV"
         assert result["gbb_site"] == 198599
@@ -214,7 +217,7 @@ class TestFindRealGbbEntry:
         assert result["valid"] is False
 
     def test_single_dispatch_with_pc_and_key_samples_is_valid(self):
-        trace = {"events": [_trace_with_selected_dispatch()["events"][2], _trace_with_selected_dispatch()["events"][3]]}
+        trace = {"gbb": _trace_with_selected_dispatch()["gbb"], "events": [_trace_with_selected_dispatch()["events"][2], _trace_with_selected_dispatch()["events"][3]]}
         result = find_real_gbb_entry(trace)
         assert result["valid"] is True
         assert result["pc_transitions"] == [133]
@@ -242,7 +245,7 @@ class TestFindRealGbbEntry:
         assert result["opcode_site"] == 101
 
     def test_nested_caller_path_binds_outer_gbb_to_inner_dispatch(self):
-        trace = {"events": [
+        trace = {"gbb": [{"pab": 0, "qab": 190}], "events": [
             {"t": "caller", "name": "tV", "site": 198599, "args": [
                 "object", {"type": "[object Uint8Array]", "length": 40888, "base64": "OkPs9lPtkLA="},
                 90, 38791, 190, False,
@@ -255,14 +258,12 @@ class TestFindRealGbbEntry:
         assert result["gbb_caller_name"] == "tV"
         assert result["opcode"] == 81
 
-    def test_no_valid_qab_dispatch_pair_fails_closed(self):
+    def test_missing_initial_gbb_pab_fails_closed(self):
         trace = _trace_with_selected_dispatch()
-        for event in trace["events"]:
-            if event["t"] == "caller":
-                event["args"][4] = 999
+        del trace["gbb"]
         result = find_real_gbb_entry(trace)
         assert result["valid"] is False
-        assert result["reason"] == "no_valid_gbb_dispatch_pair"
+        assert result["reason"] == "no_valid_initial_gbb_pab"
 
 
 class TestOfflineCorrectedCapture:
@@ -273,7 +274,7 @@ class TestOfflineCorrectedCapture:
         assert snapshot.has_pc_transitions() is True
 
     def test_single_dispatch_capture_needs_no_cdp(self):
-        trace = {"events": [_trace_with_selected_dispatch()["events"][2], _trace_with_selected_dispatch()["events"][3]]}
+        trace = {"gbb": _trace_with_selected_dispatch()["gbb"], "events": [_trace_with_selected_dispatch()["events"][2], _trace_with_selected_dispatch()["events"][3]]}
         snapshot = corrected_hybrid_capture(trace, "no source dispatch is needed")
         assert snapshot.opcode == 81
 
@@ -361,6 +362,7 @@ class TestCorrectedSnapshot:
         snapshot = CorrectedSnapshot(
             program_bytes_base64="OkPs9lPtkLA=",
             program_length=40888,
+            pab_initial=0,
             numeric_key=190,
             opcode=206,
             table_name="wH",
@@ -379,6 +381,7 @@ class TestCorrectedSnapshot:
         snapshot = CorrectedSnapshot(
             program_bytes_base64="XzcxYmE0YmEyYzg2NDk4",
             program_length=25,
+            pab_initial=0,
             numeric_key=0,
             opcode=85,
         )
@@ -389,6 +392,7 @@ class TestCorrectedSnapshot:
         snapshot = CorrectedSnapshot(
             program_bytes_base64="OkPs9lPtkLA=",
             program_length=40888,
+            pab_initial=0,
             numeric_key=190,
         )
         assert snapshot.is_complete() is False
@@ -398,6 +402,7 @@ class TestCorrectedSnapshot:
         snapshot = CorrectedSnapshot(
             program_bytes_base64="OkPs9lPtkLA=",
             program_length=40888,
+            pab_initial=0,
             numeric_key=190,
             opcode=206,
             source="hybrid",
@@ -410,6 +415,7 @@ class TestCorrectedSnapshot:
         snapshot = CorrectedSnapshot(
             program_bytes_base64="OkPs9lPtkLA=",
             program_length=40888,
+            pab_initial=0,
             numeric_key=190,
             opcode=206,
         )
@@ -422,6 +428,7 @@ class TestCorrectedSnapshot:
         snapshot = CorrectedSnapshot(
             program_bytes_base64="OkPs9lPtkLA=",
             program_length=40888,
+            pab_initial=0,
             numeric_key=190,
             opcode=206,
             pc_transitions=[90],

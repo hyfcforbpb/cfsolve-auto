@@ -12,7 +12,7 @@ The real GBB entry is tV (site=198599) with:
   - arg[1]: Uint8Array(40888) program bytes
   - arg[2]: PC (changes across dispatches)
   - arg[3]: key (changes across dispatches)
-  - arg[4]: qab=190 (fixed)
+  - arg[4]: legacy qab metadata (not the initial dispatch key)
 
 wH dispatch uses literal constant indices in the orchestrator source:
   (prefix, wH[206])(machine) — opcode 206 is a source constant
@@ -52,6 +52,7 @@ class CorrectedSnapshot:
 
     program_bytes_base64: str | None = None
     program_length: int = 0
+    pab_initial: int | None = None
     numeric_key: int | None = None
     opcode: int | None = None
     table_name: str | None = None
@@ -67,8 +68,8 @@ class CorrectedSnapshot:
             self.program_bytes_base64 is not None
             and len(self.program_bytes_base64) > 0
             and self.program_length > 100  # Real program is large
-            and self.numeric_key is not None
-            and 0 <= self.numeric_key <= 255
+            and type(self.pab_initial) is int
+            and 0 <= self.pab_initial <= 255
             and self.opcode is not None
             and self.gbb_caller_name is not None
         )
@@ -82,6 +83,7 @@ class CorrectedSnapshot:
     def summary(self) -> dict[str, Any]:
         state_bytes = json.dumps({
             "program_length": self.program_length,
+            "pab_initial": self.pab_initial,
             "numeric_key": self.numeric_key,
             "opcode": self.opcode,
             "table_name": self.table_name,
@@ -94,6 +96,8 @@ class CorrectedSnapshot:
             "complete": self.is_complete(),
             "has_program_bytes": self.program_bytes_base64 is not None and len(self.program_bytes_base64 or "") > 0,
             "program_length": self.program_length,
+            "has_pab_initial": self.pab_initial is not None,
+            "pab_initial_valid": type(self.pab_initial) is int and 0 <= self.pab_initial <= 255,
             "has_numeric_key": self.numeric_key is not None,
             "numeric_key_valid": self.numeric_key is not None and 0 <= self.numeric_key <= 255,
             "has_opcode": self.opcode is not None,
@@ -160,7 +164,7 @@ def pick_typed_program_from_args(args: list[Any], handler_b64: str | None = None
 
 
 def extract_gab_from_caller(caller_event: dict[str, Any]) -> int | None:
-    """Extract qab from a GBB caller event's arguments."""
+    """Extract optional qab/cells metadata, never the native dispatch key."""
     if not caller_event or not caller_event.get("args"):
         return None
     args = caller_event["args"]
@@ -170,7 +174,7 @@ def extract_gab_from_caller(caller_event: dict[str, Any]) -> int | None:
         for i, name in enumerate(param_names):
             if i >= len(args):
                 break
-            if name in ("qab", "key", "dispatchKey", "keyReg"):
+            if name == "qab":
                 v = args[i]
                 if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 255:
                     return int(v)
@@ -179,10 +183,6 @@ def extract_gab_from_caller(caller_event: dict[str, Any]) -> int | None:
     if len(args) > 3 and isinstance(args[3], (int, float)) and not isinstance(args[3], bool):
         if 0 <= args[3] <= 255:
             return int(args[3])
-    elif len(args) == 3 and isinstance(args[1], (int, float)) and not isinstance(args[1], bool):
-        if 0 <= args[1] <= 255:
-            return int(args[1])
-
     return None
 
 
@@ -192,12 +192,20 @@ def find_real_gbb_entry(trace: dict[str, Any]) -> dict[str, Any]:
     The real GBB entry:
     1. Is a caller event whose name appears in the wH dispatch callers
     2. Has large typed-array program bytes (>100 bytes) in its arguments
-    3. Has qab (0-255) in its arguments
+    3. Comes with actual recordGBB state containing integer pab; qab is optional
     4. Has PC/key evidence and a subsequent matching dispatch observation
     """
     events = trace.get("events", [])
     callers = [e for e in events if e.get("t") == "caller"]
     calls = [e for e in events if e.get("t") == "call"]
+    gbb_records = trace.get("gbb")
+    best_gbb = gbb_records[0] if isinstance(gbb_records, list) and gbb_records else None
+    pab_initial = best_gbb.get("pab") if isinstance(best_gbb, dict) else None
+    if type(pab_initial) is not int or not 0 <= pab_initial <= 255:
+        return {"valid": False, "reason": "no_valid_initial_gbb_pab"}
+    qab = best_gbb.get("qab")
+    if type(qab) is not int or not 0 <= qab <= 255:
+        qab = None
 
     # Find the real dispatch table (most calls with variable opcodes and function elements)
     by_table = {}
@@ -228,7 +236,7 @@ def find_real_gbb_entry(trace: dict[str, Any]) -> dict[str, Any]:
 
     table_callers = set().union(*(caller_names(c) for c in by_table[best_table]))
 
-    # A large trailing invocation is not evidence unless it has a valid qab and
+    # A large trailing invocation is not evidence unless it has a valid pab and
     # a subsequent dispatch. Select the earliest complete pair in trace order.
     selected = None
     for event_index, candidate in enumerate(events):
@@ -246,13 +254,6 @@ def find_real_gbb_entry(trace: dict[str, Any]) -> dict[str, Any]:
         ), None)
         if program is None:
             continue
-        qab = None
-        if len(args) > 4 and type(args[4]) is int and 0 <= args[4] <= 255:
-            qab = args[4]
-        elif len(args) <= 4:
-            qab = extract_gab_from_caller(candidate)
-        if qab is None:
-            continue
         gbb_name = candidate.get("name")
         dispatch = next((
             event for event in events[event_index + 1:]
@@ -261,13 +262,13 @@ def find_real_gbb_entry(trace: dict[str, Any]) -> dict[str, Any]:
             and gbb_name in caller_names(event)
         ), None)
         if dispatch is not None:
-            selected = (candidate, program, qab, dispatch)
+            selected = (candidate, program, dispatch)
             break
 
     if selected is None:
         return {"valid": False, "reason": "no_valid_gbb_dispatch_pair"}
 
-    best_gbb, program, qab, dispatch = selected
+    best_caller, program, dispatch = selected
     program_b64 = program["base64"]
     program_len = program["length"]
     pc_values = []
@@ -275,8 +276,8 @@ def find_real_gbb_entry(trace: dict[str, Any]) -> dict[str, Any]:
 
     # Retain all observations for diagnostics; the opcode remains bound to the
     # selected invocation's nearest subsequent matching dispatch above.
-    gbb_name = best_gbb.get("name", "")
-    gbb_site = best_gbb.get("site", 0)
+    gbb_name = best_caller.get("name", "")
+    gbb_site = best_caller.get("site", 0)
     for c in callers:
         if c.get("name") == gbb_name and c.get("site") == gbb_site:
             c_args = c.get("args", [])
@@ -289,9 +290,10 @@ def find_real_gbb_entry(trace: dict[str, Any]) -> dict[str, Any]:
         opcode = None
 
     return {
-        "valid": program_b64 is not None and qab is not None,
+        "valid": program_b64 is not None,
         "program_bytes_base64": program_b64,
         "program_length": program_len,
+        "pab_initial": pab_initial,
         "numeric_key": qab,
         "gbb_caller_name": gbb_name,
         "gbb_site": gbb_site,
@@ -524,7 +526,7 @@ def corrected_hybrid_capture(
 ) -> CorrectedSnapshot:
     """Produce a corrected dispatch snapshot from hybrid GBB + CDP Debugger.
 
-    1. Find the REAL GBB entry (tV) with large typed-array program bytes and qab
+    1. Find the REAL GBB entry with typed-array program bytes and raw pab
     2. Use the observed opcode at the selected GBB's subsequent dispatch
     3. Validate presence of PC/key evidence
     4. Fail closed if any validation fails
@@ -538,6 +540,7 @@ def corrected_hybrid_capture(
 
     snapshot.program_bytes_base64 = gbb.get("program_bytes_base64")
     snapshot.program_length = gbb.get("program_length", 0)
+    snapshot.pab_initial = gbb.get("pab_initial")
     snapshot.numeric_key = gbb.get("numeric_key")
     snapshot.gbb_caller_name = gbb.get("gbb_caller_name")
     snapshot.gbb_site = gbb.get("gbb_site")
@@ -554,8 +557,8 @@ def corrected_hybrid_capture(
             "reason": "program_length < 100 looks like a decoy/helper",
         })
 
-    if snapshot.numeric_key is None or not (0 <= snapshot.numeric_key <= 255):
-        raise HybridV3Error("invalid_numeric_key", {"key": snapshot.numeric_key})
+    if type(snapshot.pab_initial) is not int or not (0 <= snapshot.pab_initial <= 255):
+        raise HybridV3Error("invalid_pab_initial", {"key": snapshot.pab_initial})
 
     if not snapshot.has_pc_transitions():
         raise HybridV3Error("no_pc_evidence", {
@@ -593,8 +596,8 @@ def corrected_hybrid_capture(
         missing = []
         if not snapshot.program_bytes_base64:
             missing.append("program_bytes")
-        if snapshot.numeric_key is None:
-            missing.append("numeric_key")
+        if snapshot.pab_initial is None:
+            missing.append("pab_initial")
         if snapshot.opcode is None:
             missing.append("opcode")
         raise HybridV3Error("incomplete_snapshot", {"missing": missing})
@@ -647,6 +650,7 @@ def main() -> int:
     snapshot_dict = {
         "program_bytes_base64": snapshot.program_bytes_base64,
         "program_length": snapshot.program_length,
+        "pab_initial": snapshot.pab_initial,
         "numeric_key": snapshot.numeric_key,
         "opcode": snapshot.opcode,
         "table_name": snapshot.table_name,

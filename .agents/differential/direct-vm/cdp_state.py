@@ -33,6 +33,15 @@ INSTRUMENTED = HERE / "out" / "script.aststate.js"
 BROWSER_BUNDLE = HERE / "out" / "browser-bundle.js"
 
 
+def _attach_initial_gbb(probe_trace, state):
+    """Attach actual recordGBB provenance without reinterpreting probe caller args."""
+    if isinstance(probe_trace, dict) and isinstance(state, dict):
+        gbb = state.get("gbb")
+        if isinstance(gbb, list):
+            probe_trace["gbb"] = gbb
+    return probe_trace
+
+
 def http_json(path: str):
     import http.client
 
@@ -215,6 +224,7 @@ def main():
     probe_value = probe_drain.get("result", {}).get("value")
     probe_trace = json.loads(probe_value) if probe_value else None
     if probe_trace and probe_trace.get("events"):
+        probe_trace = _attach_initial_gbb(probe_trace, state)
         (OUT_DIR / "probe-trace.json").write_text(json.dumps(probe_trace), encoding="utf-8")
 
     # Legacy static state remains available for local payload diagnostics only.

@@ -154,3 +154,21 @@ def test_cdp_state_never_forwards_console_values() -> None:
     assert "Runtime.consoleAPICalled" not in source
     assert "console_logs" not in source
     assert 'arg.get("description"' not in source
+
+
+def test_cdp_state_attaches_initial_gbb_provenance_to_probe_trace() -> None:
+    import importlib.util
+
+    path = REPO_ROOT / ".agents" / "differential" / "direct-vm" / "cdp_state.py"
+    spec = importlib.util.spec_from_file_location("cdp_state_for_seed_tests", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    attach = getattr(module, "_attach_initial_gbb", None)
+    assert attach is not None
+    trace = attach(
+        {"events": [{"t": "caller", "args": ["object", "program", 90, 38791]}]},
+        {"gbb": [{"pab": 0, "qab": 218}]},
+    )
+    assert trace["gbb"] == [{"pab": 0, "qab": 218}]
+    assert trace["events"][0]["args"][2] == 90

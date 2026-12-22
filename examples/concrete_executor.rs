@@ -53,7 +53,13 @@ where
 
 #[derive(Debug, Deserialize)]
 struct Entry {
-    qab: u8,
+    pab_initial: u8,
+    #[allow(dead_code)]
+    qab: Option<u8>,
+}
+
+fn entry_key_matches(entry: &Entry, position: Position) -> bool {
+    position.key == entry.pab_initial
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -170,7 +176,7 @@ fn execute() -> std::result::Result<ExecutionSummary, (Stage, FailureSummary)> {
         .machine()
         .map_err(|error| machine_failure(&snapshot, error))?;
     let entry = machine.entry();
-    if entry.key != snapshot.gbb_entry.qab {
+    if !entry_key_matches(&snapshot.gbb_entry, entry) {
         return Err(simple_failure(Stage::EntryKey));
     }
 
@@ -595,6 +601,17 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_entry_uses_pab_initial_instead_of_qab() {
+        let entry: Entry = serde_json::from_str(r#"{"pab_initial":0,"qab":218}"#)
+            .expect("real snapshot entry metadata");
+        assert_eq!(entry.pab_initial, 0);
+        assert_eq!(entry.qab, Some(218));
+        assert!(entry_key_matches(&entry, Position::new(1, 0)));
+        assert!(!entry_key_matches(&entry, Position::new(1, 218)));
+        assert!(serde_json::from_str::<Entry>(r#"{"qab":0}"#).is_err());
+    }
+
+    #[test]
     fn artifact_validation_rejects_wrong_source_length_and_fingerprint() {
         let snapshot = synthetic_snapshot();
         assert_eq!(
@@ -845,7 +862,10 @@ mod tests {
                 program_fnv1a64: 0xaf63bd4c8601b7df,
             },
             program_table_base64: "AA==".into(),
-            gbb_entry: Entry { qab: 218 },
+            gbb_entry: Entry {
+                pab_initial: 0,
+                qab: Some(218),
+            },
             first_opcode: 43,
         }
     }

@@ -116,7 +116,7 @@ def _success_native() -> dict:
         "program_bytes": 40877,
         "program_fnv1a64": "97aa8bacfe79b20e",
         "entry_pc": 12345,
-        "entry_key": 218,
+        "entry_key": 0,
         "entry_key_matches_snapshot": True,
         "expected_first_opcode": 43,
         "requested_instructions": 1,
@@ -125,7 +125,7 @@ def _success_native() -> dict:
             {
                 "index": 0,
                 "pc": 12345,
-                "key": 218,
+                "key": 0,
                 "opcode": 43,
                 "opcode_matches_chrome": True,
                 "path_count": 1,
@@ -142,7 +142,7 @@ def _chrome_snapshot() -> dict:
     return {
         "artifact": {"sha256": "ab" * 32, "program_decoded_bytes": 40877},
         "program_table_base64": "AAAA",
-        "gbb_entry": {"qab": 218},
+        "gbb_entry": {"pab_initial": 0, "qab": 218},
         "first_opcode": 43,
         "first_dispatch": "pi",
     }

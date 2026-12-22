@@ -16,7 +16,7 @@ Snapshot shape required by ``native_replay.rs``::
         "program_fnv1a64": <16-hex-digit FNV-1a64 of the decoded program>
       },
       "program_table_base64": <base64 of the decoded VM program>,
-      "gbb_entry": {"qab": <int entry key>},
+      "gbb_entry": {"pab_initial": <int entry key>, "qab": <optional cells metadata>},
       "first_opcode": <int>
     }
 
@@ -98,13 +98,20 @@ def project(raw: dict[str, Any], *, source_sha256: str) -> dict[str, Any]:
         )
     program_fingerprint = fnv1a64(program)
 
-    # entry key: the first gbb entry's qab (218 for BuyTea).
+    # gbb(hbb, oab, pab, qab, rab): pab is the dispatch key (0 in the
+    # saved snapshot); qab is the cells argument (218), retained only as metadata.
     gbb = _require(state, "gbb", "state")
     if not isinstance(gbb, list) or not gbb:
         raise ProjectionError("state.gbb must be a non-empty list")
-    qab = _require(gbb[0], "qab", "state.gbb[0]")
-    if not isinstance(qab, int):
-        raise ProjectionError("state.gbb[0].qab must be an int")
+    pab_initial = _require(gbb[0], "pab", "state.gbb[0]")
+    if type(pab_initial) is not int:
+        raise ProjectionError("state.gbb[0].pab must be an int")
+    gbb_entry: dict[str, int] = {"pab_initial": pab_initial}
+    qab = gbb[0].get("qab")
+    if qab is not None:
+        if type(qab) is not int:
+            raise ProjectionError("state.gbb[0].qab must be an int when present")
+        gbb_entry["qab"] = qab
 
     # first opcode + dispatch: the first pi dispatch record.
     pi_dispatch = _require(state, "piDispatch", "state")
@@ -121,7 +128,7 @@ def project(raw: dict[str, Any], *, source_sha256: str) -> dict[str, Any]:
             "program_fnv1a64": f"{program_fingerprint:016x}",
         },
         "program_table_base64": program_b64,
-        "gbb_entry": {"qab": qab},
+        "gbb_entry": gbb_entry,
         "first_opcode": first_opcode,
         "first_dispatch": "pi",
     }
@@ -147,7 +154,7 @@ def main() -> int:
         "output": str(args.output),
         "program_decoded_bytes": snapshot["artifact"]["program_decoded_bytes"],
         "program_fnv1a64": snapshot["artifact"]["program_fnv1a64"],
-        "entry_key": snapshot["gbb_entry"]["qab"],
+        "entry_key": snapshot["gbb_entry"]["pab_initial"],
         "first_opcode": snapshot["first_opcode"],
         "first_dispatch": snapshot["first_dispatch"],
         "source_sha256": snapshot["artifact"]["sha256"],
