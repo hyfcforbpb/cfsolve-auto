@@ -10,9 +10,9 @@ use oxc::ast::ast::{
     Argument as CallArgument, ArrayExpression, ArrayExpressionElement, ArrowFunctionBody,
     ArrowFunctionExpression, AssignmentExpression, AssignmentTarget, BindingIdentifier,
     BindingPattern, CallExpression, Class, ClassElement, DoWhileStatement, Expression,
-    ForStatement, FormalParameters, Function, FunctionBody, IdentifierReference, IfStatement,
-    MemberExpression, MethodDefinitionKind, NewExpression, ReturnStatement, SimpleAssignmentTarget,
-    Statement,
+    ForStatement, ForStatementInit, FormalParameters, Function, FunctionBody, IdentifierReference,
+    IfStatement, MemberExpression, MethodDefinitionKind, NewExpression, ReturnStatement,
+    SimpleAssignmentTarget, Statement,
     SwitchStatement, UnaryExpression, UpdateExpression, WhileStatement,
 };
 use oxc::ast_visit::{Visit, walk};
@@ -203,19 +203,30 @@ pub(super) fn constructor<'a>(class: &'a Class<'a>) -> Result<&'a [Statement<'a>
         .context("the VM class has no constructor")
 }
 
+/// A register index read from a machine field, optionally XORed with a proven constant.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum RegisterIndex {
+    Field(String),
+    Xor { field: String, xor: u8 },
+}
+
 /// What a local of the run function holds.
 #[derive(Clone)]
 enum Source {
     Parameter(usize),
     /// `<machine>.<name>`.
     Field(String),
+    /// A computed register index based on a machine field.
+    Index(RegisterIndex),
     /// Register read as `<read>(<registers>, <index>)`. Both the register file and index come
-    /// from fields.
+    /// from fields or field-derived constants.
     Register {
         registers: String,
-        index: String,
+        index: RegisterIndex,
         read: SymbolId,
     },
+    /// A local zero-argument function or arrow, resolved only when its body is one direct call.
+    Alias(Span),
 }
 
 /// Register layout and state setup recovered from the run function.
@@ -226,7 +237,7 @@ pub(super) struct RunFunction<'ast> {
     pub registers: String,
     /// Fields containing the cells and program register indices.
     pub cells: String,
-    pub program: String,
+    pub program: RegisterIndex,
     pub accessors: Accessors<'ast>,
     pub dispatch: DispatchLoop<'ast>,
 }
@@ -279,6 +290,344 @@ struct Locals<'a> {
     sources: HashMap<Binding<'a>, Source>,
 }
 
+/// Visits run-body expression statements in source order through control-flow containers. Nested
+/// functions have their own locals and are deliberately not traversed.
+fn run_number(
+    script: Script<'_>,
+    constants: &HashMap<SymbolId, f64>,
+    expression: &Expression<'_>,
+) -> Option<f64> {
+    ast::fold_number(expression, &|leaf| match leaf {
+        Expression::Identifier(reference) => script
+            .symbol(reference)
+            .and_then(|symbol| constants.get(&symbol))
+            .copied(),
+        _ => None,
+    })
+    .filter(|number| number.is_finite())
+}
+
+fn ordered_run_switch<'a>(
+    script: Script<'a>,
+    init: Option<&ForStatementInit<'a>>,
+    switch: &'a SwitchStatement<'a>,
+    selector: &IdentifierReference<'a>,
+    visitor: &mut impl FnMut(&'a Expression<'a>),
+) -> Result<()> {
+    let selector = script.symbol(selector).context("selector is not local")?;
+    let mut constants = numeric_constants(script);
+    let mut initial = None;
+    let mut found_initial = false;
+    let mut record = |symbol, expression: &Expression<'a>| -> Result<()> {
+        let value = run_number(script, &constants, expression);
+        if let Some(value) = value {
+            constants.insert(symbol, value);
+        }
+        if symbol == selector {
+            ensure!(!found_initial, "ambiguous selector initial value");
+            found_initial = true;
+            initial = Some(value.context("nonconstant selector initial value")?);
+        }
+        Ok(())
+    };
+    match init.context("unknown selector initial value")? {
+        ForStatementInit::VariableDeclaration(declaration) => {
+            for declarator in &declaration.declarations {
+                let BindingPattern::BindingIdentifier(name) = &declarator.id else {
+                    continue;
+                };
+                if let Some(init) = &declarator.init {
+                    record(name.symbol_id(), init)?;
+                }
+            }
+        }
+        init => {
+            let expression = init.as_expression().context("unknown selector initial value")?;
+            let expressions: Vec<_> = match expression.without_parentheses() {
+                Expression::SequenceExpression(sequence) => sequence.expressions.iter().collect(),
+                expression => vec![expression],
+            };
+            for expression in expressions {
+                if let Expression::AssignmentExpression(assignment) = expression
+                    && let AssignmentTarget::AssignmentTargetIdentifier(name) = &assignment.left
+                {
+                    let symbol = script.symbol(name).context("selector assignment is global")?;
+                    record(symbol, &assignment.right)?;
+                }
+            }
+        }
+    }
+    ensure!(found_initial, "unknown selector initial value");
+    let mut current = initial.expect("the selector initial was recorded");
+
+    let mut cases = Vec::with_capacity(switch.cases.len());
+    for case in &switch.cases {
+        let test = case.test.as_ref().context("selector default case")?;
+        let label = run_number(script, &constants, test).context("nonconstant selector case")?;
+        ensure!(
+            !cases.iter().any(|(other, _)| *other == label),
+            "ambiguous selector case"
+        );
+        cases.push((label, case));
+    }
+    let mut visited = Vec::with_capacity(cases.len());
+    let mut ordered = Vec::with_capacity(cases.len());
+    loop {
+        ensure!(!visited.contains(&current), "selector cycle");
+        let Some((_, case)) = cases.iter().find(|(label, _)| *label == current) else {
+            ensure!(!ordered.is_empty(), "unknown selector initial value");
+            ensure!(ordered.len() == cases.len(), "unvisited selector cases");
+            break;
+        };
+        visited.push(current);
+        ordered.push(*case);
+        current = case_transition(script, &constants, selector, &case.consequent)?;
+        ensure!(ordered.len() <= cases.len(), "selector cycle");
+    }
+    for case in ordered {
+        run_expressions(script, &case.consequent, visitor)?;
+    }
+    Ok(())
+}
+
+fn case_transition(
+    script: Script<'_>,
+    constants: &HashMap<SymbolId, f64>,
+    selector: SymbolId,
+    statements: &[Statement<'_>],
+) -> Result<f64> {
+    statements_transition(script, constants, selector, statements)?
+        .context("nonconstant selector transition")
+}
+
+fn statements_transition(
+    script: Script<'_>,
+    constants: &HashMap<SymbolId, f64>,
+    selector: SymbolId,
+    statements: &[Statement<'_>],
+) -> Result<Option<f64>> {
+    let mut next = None;
+    for statement in statements {
+        if let Some(value) = statement_transition(script, constants, selector, statement)? {
+            next = Some(value);
+        }
+    }
+    Ok(next)
+}
+
+fn statement_transition(
+    script: Script<'_>,
+    constants: &HashMap<SymbolId, f64>,
+    selector: SymbolId,
+    statement: &Statement<'_>,
+) -> Result<Option<f64>> {
+    match statement {
+        Statement::ExpressionStatement(statement) => {
+            expression_transition(script, constants, selector, &statement.expression)
+        }
+        Statement::BlockStatement(block) => {
+            statements_transition(script, constants, selector, &block.body)
+        }
+        Statement::IfStatement(branch) => {
+            let consequent = statement_transition(script, constants, selector, &branch.consequent)?;
+            let alternate = branch
+                .alternate
+                .as_ref()
+                .map(|statement| statement_transition(script, constants, selector, statement))
+                .transpose()?;
+            match (consequent, alternate) {
+                (Some(next), Some(Some(other))) if next == other => Ok(Some(next)),
+                (None, None) | (None, Some(None)) => Ok(None),
+                _ => bail!("ambiguous selector transition"),
+            }
+        }
+        Statement::TryStatement(attempt) => {
+            let block = statements_transition(script, constants, selector, &attempt.block.body)?;
+            let handler = attempt
+                .handler
+                .as_ref()
+                .map(|handler| statements_transition(script, constants, selector, &handler.body.body))
+                .transpose()?;
+            if let Some(finalizer) = &attempt.finalizer
+                && let Some(next) =
+                    statements_transition(script, constants, selector, &finalizer.body)?
+            {
+                return Ok(Some(next));
+            }
+            match (block, handler) {
+                (next, None) => Ok(next),
+                (Some(next), Some(Some(other))) if next == other => Ok(Some(next)),
+                (None, Some(None)) => Ok(None),
+                _ => bail!("ambiguous selector transition"),
+            }
+        }
+        Statement::ForStatement(looping) => {
+            ensure!(
+                statement_transition(script, constants, selector, &looping.body)?.is_none(),
+                "ambiguous selector transition"
+            );
+            Ok(None)
+        }
+        Statement::WhileStatement(looping) => {
+            ensure!(
+                statement_transition(script, constants, selector, &looping.body)?.is_none(),
+                "ambiguous selector transition"
+            );
+            Ok(None)
+        }
+        Statement::DoWhileStatement(looping) => {
+            ensure!(
+                statement_transition(script, constants, selector, &looping.body)?.is_none(),
+                "ambiguous selector transition"
+            );
+            Ok(None)
+        }
+        Statement::SwitchStatement(_) => bail!("ambiguous selector transition"),
+        _ => Ok(None),
+    }
+}
+
+fn expression_transition(
+    script: Script<'_>,
+    constants: &HashMap<SymbolId, f64>,
+    selector: SymbolId,
+    expression: &Expression<'_>,
+) -> Result<Option<f64>> {
+    match expression.without_parentheses() {
+        Expression::AssignmentExpression(assignment) => {
+            if let AssignmentTarget::AssignmentTargetIdentifier(name) = &assignment.left
+                && script.symbol(name) == Some(selector)
+            {
+                ensure!(
+                    assignment.operator == AssignmentOperator::Assign,
+                    "nonconstant selector transition"
+                );
+                return constant_tail(script, constants, &assignment.right).map(Some);
+            }
+            if assignment.operator == AssignmentOperator::Assign {
+                expression_transition(script, constants, selector, &assignment.right)
+            } else {
+                Ok(None)
+            }
+        }
+        Expression::SequenceExpression(sequence) => {
+            let mut next = None;
+            for expression in &sequence.expressions {
+                if let Some(value) = expression_transition(script, constants, selector, expression)?
+                {
+                    next = Some(value);
+                }
+            }
+            Ok(next)
+        }
+        Expression::UpdateExpression(update) => {
+            if let SimpleAssignmentTarget::AssignmentTargetIdentifier(name) = &update.argument
+                && script.symbol(name) == Some(selector)
+            {
+                bail!("nonconstant selector transition")
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
+fn constant_tail(
+    script: Script<'_>,
+    constants: &HashMap<SymbolId, f64>,
+    expression: &Expression<'_>,
+) -> Result<f64> {
+    let expression = expression.without_parentheses();
+    if let Expression::SequenceExpression(sequence) = expression {
+        let last = sequence.expressions.last().context("empty selector transition")?;
+        return constant_tail(script, constants, last);
+    }
+    run_number(script, constants, expression).context("nonconstant selector transition")
+}
+
+fn run_expressions<'a>(
+    script: Script<'a>,
+    statements: &'a [Statement<'a>],
+    visitor: &mut impl FnMut(&'a Expression<'a>),
+) -> Result<()> {
+    for statement in statements {
+        run_expression_statement(script, statement, visitor)?;
+    }
+    Ok(())
+}
+
+fn run_expression<'a>(
+    expression: &'a Expression<'a>,
+    visitor: &mut impl FnMut(&'a Expression<'a>),
+) {
+    match expression {
+        Expression::SequenceExpression(sequence) => {
+            for expression in &sequence.expressions {
+                visitor(expression);
+            }
+        }
+        Expression::ParenthesizedExpression(parenthesized) => {
+            run_expression(&parenthesized.expression, visitor);
+        }
+        Expression::AssignmentExpression(assignment) => {
+            run_expression(&assignment.right, visitor);
+            visitor(expression);
+        }
+        expression => visitor(expression),
+    }
+}
+
+fn run_expression_statement<'a>(
+    script: Script<'a>,
+    statement: &'a Statement<'a>,
+    visitor: &mut impl FnMut(&'a Expression<'a>),
+) -> Result<()> {
+    match statement {
+        Statement::ExpressionStatement(statement) => run_expression(&statement.expression, visitor),
+        Statement::BlockStatement(block) => run_expressions(script, &block.body, visitor)?,
+        Statement::SwitchStatement(switch) => {
+            for case in &switch.cases {
+                run_expressions(script, &case.consequent, visitor)?;
+            }
+        }
+        Statement::TryStatement(attempt) => {
+            run_expressions(script, &attempt.block.body, visitor)?;
+            if let Some(handler) = &attempt.handler {
+                run_expressions(script, &handler.body.body, visitor)?;
+            }
+            if let Some(finalizer) = &attempt.finalizer {
+                run_expressions(script, &finalizer.body, visitor)?;
+            }
+        }
+        Statement::IfStatement(branch) => {
+            run_expression_statement(script, &branch.consequent, visitor)?;
+            if let Some(alternate) = &branch.alternate {
+                run_expression_statement(script, alternate, visitor)?;
+            }
+        }
+        Statement::ForStatement(looping) => {
+            if let Some(expression) = looping.init.as_ref().and_then(|init| init.as_expression()) {
+                run_expression(expression, visitor);
+            }
+            if let Statement::SwitchStatement(switch) = &looping.body
+                && let Expression::Identifier(selector) = switch.discriminant.without_parentheses()
+            {
+                ordered_run_switch(script, looping.init.as_ref(), switch, selector, visitor)?;
+            } else {
+                run_expression_statement(script, &looping.body, visitor)?;
+            }
+        }
+        Statement::WhileStatement(looping) => {
+            run_expression_statement(script, &looping.body, visitor)?
+        }
+        Statement::DoWhileStatement(looping) => {
+            run_expression_statement(script, &looping.body, visitor)?
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Tracks assignments in `run(machine, pc, key, cells)` or the realm's pc-first five-parameter
 /// form, including copies of register fields and indices, program counter and key setup, storing
 /// the cells argument in its register, reading the program register, and calling dispatch loops.
@@ -293,6 +642,12 @@ pub(super) fn run_function<'a>(
         .as_deref()
         .context("the run function has no body")?;
     let machine_index = usize::from(run.params.items.len() == 5);
+    let cells_parameter = run
+        .params
+        .items
+        .len()
+        .checked_sub(1)
+        .context("the run function takes no cells")?;
     let machine = parameter(&run.params, machine_index)
         .context("the run function takes no machine")?
         .symbol_id();
@@ -310,53 +665,56 @@ pub(super) fn run_function<'a>(
     };
     let mut cells = None;
     let mut loaded = Vec::new();
-    for statement in &body.statements {
-        let Statement::ExpressionStatement(statement) = statement else {
-            continue;
-        };
-        let expressions: Vec<&Expression<'a>> = match &statement.expression {
-            Expression::SequenceExpression(sequence) => sequence.expressions.iter().collect(),
-            expression => vec![expression],
-        };
-        for expression in expressions {
-            if let Some((write, arguments)) = locals.call(expression)
-                && let [
-                    Some(Source::Field(registers)),
-                    Some(Source::Field(index)),
-                    Some(Source::Parameter(3)),
-                ] = &arguments[..]
-            {
-                cells = Some((registers.clone(), index.clone(), write));
-                continue;
-            }
-            let Expression::AssignmentExpression(assignment) = expression else {
-                continue;
-            };
-            let AssignmentTarget::AssignmentTargetIdentifier(name) = &assignment.left else {
-                continue;
-            };
-            let value = match assignment.operator {
-                AssignmentOperator::Assign => locals.source(&assignment.right),
-                _ => None,
-            };
-            if let Some(Source::Register {
-                registers,
-                index,
-                read,
-            }) = &value
-            {
-                loaded.push((registers.clone(), index.clone(), *read));
-            }
-            let binding = script.binding(name);
-            match value {
-                Some(value) => locals.sources.insert(binding, value),
-                None => locals.sources.remove(&binding),
-            };
+    let mut visit = |expression: &Expression<'a>| {
+        if let Some((write, arguments)) = locals.call(expression)
+            && let [
+                Some(Source::Field(registers)),
+                Some(Source::Field(index)),
+                Some(Source::Parameter(parameter)),
+            ] = &arguments[..]
+            && *parameter == cells_parameter
+        {
+            cells = Some((registers.clone(), index.clone(), write));
+            return;
         }
-    }
+        let Expression::AssignmentExpression(assignment) = expression else {
+            return;
+        };
+        let AssignmentTarget::AssignmentTargetIdentifier(name) = &assignment.left else {
+            return;
+        };
+        let value = match assignment.operator {
+            AssignmentOperator::Assign => locals.source(&assignment.right),
+            _ => None,
+        };
+        if let Some(Source::Register {
+            registers,
+            index,
+            read,
+        }) = &value
+        {
+            loaded.push((registers.clone(), index.clone(), *read));
+        }
+        let binding = script.binding(name);
+        match value {
+            Some(value) => locals.sources.insert(binding, value),
+            None => locals.sources.remove(&binding),
+        };
+    };
+    run_expressions(script, &body.statements, &mut visit)?;
+    loaded.extend(locals.sources.values().filter_map(|value| match value {
+        Source::Register {
+            registers,
+            index,
+            read,
+        } => Some((registers.clone(), index.clone(), *read)),
+        _ => None,
+    }));
     let (registers, cells, write) =
         cells.context("the run function writes its cells argument to no register")?;
-    loaded.retain(|(file, index, _)| *file == registers && *index != cells);
+    loaded.retain(|(file, index, _)| {
+        *file == registers && !matches!(index, RegisterIndex::Field(field) if field == &cells)
+    });
     loaded.sort();
     loaded.dedup();
     let [(_, program, read)] = &loaded[..] else {
@@ -865,6 +1223,22 @@ pub(crate) fn indexed_dispatch<'a>(
     has_assignment.then_some(found)
 }
 
+fn local_dispatch_index(script: Script<'_>, expression: &Expression<'_>) -> bool {
+    match expression {
+        Expression::Identifier(index) => script.symbol(index).is_some(),
+        Expression::ComputedMemberExpression(member) => {
+            let Expression::Identifier(object) = member.object.without_parentheses() else {
+                return false;
+            };
+            let Expression::NumericLiteral(index) = member.expression.without_parentheses() else {
+                return false;
+            };
+            script.symbol(object).is_some() && matches!(index.value, 0.0 | 1.0)
+        }
+        _ => false,
+    }
+}
+
 fn indexed_call<'a>(
     script: Script<'a>,
     call: &'a CallExpression<'a>,
@@ -887,10 +1261,7 @@ fn indexed_call<'a>(
     let Expression::Identifier(array) = &member.object else {
         return None;
     };
-    let Expression::Identifier(index) = &member.expression else {
-        return None;
-    };
-    if script.symbol(array).is_none() || script.symbol(index).is_none() {
+    if script.symbol(array).is_none() || !local_dispatch_index(script, &member.expression) {
         return None;
     }
     let [argument] = &call.arguments[..] else {
@@ -911,28 +1282,353 @@ fn indexed_call<'a>(
 impl<'a> Locals<'a> {
     /// Resolves `<callee>(<arguments>)` for a callee the script declares, including the values
     /// of the arguments.
-    fn call(&self, expression: &Expression<'a>) -> Option<(SymbolId, Vec<Option<Source>>)> {
+    fn call(&mut self, expression: &Expression<'a>) -> Option<(SymbolId, Vec<Option<Source>>)> {
         let (callee, arguments) = ast::direct_call(expression)?;
-        let arguments = arguments
-            .iter()
-            .map(|argument| self.source(ast::argument_expression(argument)))
-            .collect();
-        Some((self.script.symbol(callee)?, arguments))
+        if arguments.is_empty()
+            && let Some(Source::Alias(span)) =
+                self.sources.get(&self.script.binding(callee)).cloned()
+        {
+            if let Some((callee, arguments)) = self.alias_call(span) {
+                let mut values = Vec::with_capacity(arguments.len());
+                for argument in arguments {
+                    values.push(self.source(ast::argument_expression(argument)));
+                }
+                return Some((self.script.symbol(callee)?, values));
+            }
+            let expression = self.alias_expression(span)?;
+            if let Some(Source::Register {
+                registers,
+                index,
+                read,
+            }) = self.field_copies(expression)
+            {
+                return Some((
+                    read,
+                    vec![Some(Source::Field(registers)), Some(Source::Index(index))],
+                ));
+            }
+            return None;
+        }
+        let mut values = Vec::with_capacity(arguments.len());
+        for argument in arguments {
+            values.push(self.source(ast::argument_expression(argument)));
+        }
+        Some((self.script.symbol(callee)?, values))
     }
 
-    fn source(&self, expression: &Expression<'a>) -> Option<Source> {
-        match expression {
-            Expression::Identifier(name) => self.sources.get(&self.script.binding(name)).cloned(),
-            Expression::ParenthesizedExpression(paren) => self.source(&paren.expression),
-            Expression::CallExpression(_) => {
-                let (read, arguments) = self.call(expression)?;
-                let [Some(Source::Field(registers)), Some(Source::Field(index))] = &arguments[..]
+    /// Resolves a local alias without evaluating or recursively visiting its function body.
+    fn alias_call(
+        &self,
+        span: Span,
+    ) -> Option<(&'a IdentifierReference<'a>, &'a [CallArgument<'a>])> {
+        ast::direct_call(self.alias_expression(span)?.without_parentheses())
+    }
+
+    /// Returns the sole expression of a zero-parameter local alias. Larger bodies are not
+    /// candidates for either direct-call resolution or machine-field copy recovery.
+    fn alias_expression(&self, span: Span) -> Option<&'a Expression<'a>> {
+        fn body_expression<'a>(body: &'a FunctionBody<'a>) -> Option<&'a Expression<'a>> {
+            if !body.directives.is_empty() {
+                return None;
+            }
+            let [statement] = &body.statements[..] else {
+                return None;
+            };
+            match statement {
+                Statement::ExpressionStatement(statement) => Some(&statement.expression),
+                Statement::ReturnStatement(statement) => statement.argument.as_ref(),
+                _ => None,
+            }
+        }
+        self.script.nodes.iter().find_map(|node| match node.kind() {
+            AstKind::Function(function)
+                if function.span == span
+                    && function.params.rest.is_none()
+                    && function.params.items.is_empty() =>
+            {
+                body_expression(function.body.as_deref()?)
+            }
+            AstKind::ArrowFunctionExpression(function)
+                if function.span == span
+                    && function.params.rest.is_none()
+                    && function.params.items.is_empty() =>
+            {
+                match &function.body {
+                    ArrowFunctionBody::FunctionBody(body) => body_expression(body),
+                    body => body.as_expression(),
+                }
+            }
+            _ => None,
+        })
+    }
+
+    /// Resolves an immutable local function value, rejecting reassigned helpers.
+    fn immutable_function(&self, symbol: SymbolId) -> Option<&'a Function<'a>> {
+        let declaration = self.script.scoping.symbol_declaration(symbol);
+        match self.script.nodes.kind(declaration) {
+            AstKind::Function(function) => (!self
+                .script
+                .scoping
+                .get_resolved_references(symbol)
+                .any(|reference| reference.is_write()))
+            .then_some(function),
+            AstKind::VariableDeclarator(declarator) => {
+                if let Some(init) = &declarator.init {
+                    if self
+                        .script
+                        .scoping
+                        .get_resolved_references(symbol)
+                        .any(|reference| reference.is_write())
+                    {
+                        return None;
+                    }
+                    return match init.without_parentheses() {
+                        Expression::FunctionExpression(function) => Some(function),
+                        _ => None,
+                    };
+                }
+                let mut writes = self
+                    .script
+                    .scoping
+                    .get_resolved_references(symbol)
+                    .filter(|reference| reference.is_write());
+                let write = writes.next()?;
+                if writes.next().is_some() {
+                    return None;
+                }
+                let node = self.script.nodes.get_node(write.node_id());
+                let AstKind::AssignmentExpression(assignment) =
+                    self.script.nodes.parent_node(node.id()).kind()
                 else {
                     return None;
                 };
+                match assignment.right.without_parentheses() {
+                    Expression::FunctionExpression(function) => Some(function),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Proves the exact four-parameter pure forwarding wrapper used for a register read. Every
+    /// switch case returns the same callee and captured argument; no other call shape is accepted.
+    fn is_pure_read_wrapper(&self, symbol: SymbolId) -> bool {
+        let Some(function) = self.immutable_function(symbol) else {
+            return false;
+        };
+        let Some(parameters) = parameters(&function.params) else {
+            return false;
+        };
+        let [selector, callee, registers, captured] = &parameters[..] else {
+            return false;
+        };
+        let Some(body) = function.body.as_deref() else {
+            return false;
+        };
+        let [Statement::VariableDeclaration(declaration), Statement::SwitchStatement(switch)] =
+            &body.statements[..]
+        else {
+            return false;
+        };
+        let [declarator] = &declaration.declarations[..] else {
+            return false;
+        };
+        let BindingPattern::BindingIdentifier(local) = &declarator.id else {
+            return false;
+        };
+        if declarator.init.is_some() {
+            return false;
+        }
+        let local = local.symbol_id();
+        let array_read = |expression: &Expression<'_>, index| {
+            let Some(member) = expression.as_member_expression() else {
+                return false;
+            };
+            let MemberExpression::ComputedMemberExpression(member) = member else {
+                return false;
+            };
+            self.script.refers_to(&member.object, local)
+                && ast::fold_number(&member.expression, &|_| None) == Some(index)
+        };
+        let Expression::SequenceExpression(sequence) = switch.discriminant.without_parentheses()
+        else {
+            return false;
+        };
+        let [assignment, discriminant] = &sequence.expressions[..] else {
+            return false;
+        };
+        let Expression::AssignmentExpression(assignment) = assignment else {
+            return false;
+        };
+        if !matches!(&assignment.left, AssignmentTarget::AssignmentTargetIdentifier(name)
+            if self.script.symbol(name) == Some(local))
+        {
+            return false;
+        }
+        let Expression::ArrayExpression(array) = &assignment.right else {
+            return false;
+        };
+        let [first, second] = &array.elements[..] else {
+            return false;
+        };
+        if !first.as_expression().is_some_and(|expression| {
+            self.script.refers_to(expression, selector.symbol_id())
+        }) || !second.as_expression().is_some_and(|expression| {
+            self.script.refers_to(expression, captured.symbol_id())
+        }) {
+            return false;
+        }
+        let Expression::BinaryExpression(discriminant) = discriminant else {
+            return false;
+        };
+        if discriminant.operator != BinaryOperator::BitwiseXOR
+            || ast::number(&discriminant.left) != Some(495.0)
+            || !array_read(&discriminant.right, 0.0)
+        {
+            return false;
+        }
+        let expected = [51809.0, 595600.0, 899369.0];
+        if switch.cases.len() != expected.len() {
+            return false;
+        }
+        switch.cases.iter().zip(expected).all(|(case, opcode)| {
+            let Some(test) = &case.test else {
+                return false;
+            };
+            if ast::number(test) != Some(opcode) {
+                return false;
+            }
+            let [Statement::ReturnStatement(returned)] = &case.consequent[..] else {
+                return false;
+            };
+            let Some(returned) = &returned.argument else {
+                return false;
+            };
+            let Some((function, arguments)) = ast::direct_call(returned.without_parentheses())
+            else {
+                return false;
+            };
+            let [register, index] = arguments else {
+                return false;
+            };
+            self.script.symbol(function) == Some(callee.symbol_id())
+                && self.script.refers_to(
+                    ast::argument_expression(register),
+                    registers.symbol_id(),
+                )
+                && array_read(ast::argument_expression(index), 1.0)
+        })
+    }
+
+    /// Reads a register through the proven `e(899270, read, registers, index)` forwarder.
+    fn register_index(source: Source) -> Option<RegisterIndex> {
+        match source {
+            Source::Field(field) => Some(RegisterIndex::Field(field)),
+            Source::Index(index) => Some(index),
+            _ => None,
+        }
+    }
+
+    fn register_read_wrapper(&mut self, expression: &Expression<'a>) -> Option<Source> {
+        let (wrapper, arguments) = ast::direct_call(expression)?;
+        let [prefix, reader, registers, index] = arguments else {
+            return None;
+        };
+        if ast::number(ast::argument_expression(prefix)) != Some(899270.0) {
+            return None;
+        }
+        let wrapper = self.script.symbol(wrapper)?;
+        if !self.is_pure_read_wrapper(wrapper) {
+            return None;
+        }
+        let Expression::Identifier(reader) = ast::argument_expression(reader) else {
+            return None;
+        };
+        let reader = self.script.symbol(reader)?;
+        self.immutable_function(reader)?;
+        let register_source = self.source(ast::argument_expression(registers));
+        let index_source = self.source(ast::argument_expression(index));
+        let Some(Source::Field(registers)) = register_source else {
+            return None;
+        };
+        let index = Self::register_index(index_source?)?;
+        Some(Source::Register {
+            registers,
+            index,
+            read: reader,
+        })
+    }
+
+    /// Processes machine-field copies, sequences, and their outer assignments. Only the proven
+    /// register-read wrapper is resolved; other calls and expressions are not traversed.
+    fn field_copies(&mut self, expression: &Expression<'a>) -> Option<Source> {
+        match expression.without_parentheses() {
+            Expression::AssignmentExpression(assignment)
+                if assignment.operator == AssignmentOperator::Assign =>
+            {
+                let value = self.field_copies(&assignment.right);
+                if let AssignmentTarget::AssignmentTargetIdentifier(name) = &assignment.left {
+                    let binding = self.script.binding(name);
+                    match &value {
+                        Some(value) => self.sources.insert(binding, value.clone()),
+                        None => self.sources.remove(&binding),
+                    };
+                }
+                value
+            }
+            Expression::SequenceExpression(sequence) => {
+                let mut value = None;
+                for expression in &sequence.expressions {
+                    value = self.field_copies(expression);
+                }
+                value
+            }
+            Expression::CallExpression(_) => self.register_read_wrapper(expression),
+            Expression::BinaryExpression(binary) if binary.operator == BinaryOperator::BitwiseXOR => {
+                let Some(Source::Field(field)) = self.source(&binary.left) else {
+                    return None;
+                };
+                let constants = numeric_constants(self.script);
+                let value = ast::fold_number(&binary.right, &|leaf| match leaf {
+                    Expression::Identifier(reference) => self
+                        .script
+                        .symbol(reference)
+                        .and_then(|symbol| constants.get(&symbol))
+                        .copied(),
+                    _ => None,
+                })?;
+                Some(Source::Index(RegisterIndex::Xor {
+                    field,
+                    xor: convert::byte(value)?,
+                }))
+            }
+            expression => {
+                let member = expression.as_member_expression()?;
+                let field = ast::member_str(member)?;
+                self.script
+                    .refers_to(member.object(), self.machine)
+                    .then(|| Source::Field(field.to_owned()))
+            }
+        }
+    }
+
+    fn source(&mut self, expression: &Expression<'a>) -> Option<Source> {
+        match expression {
+            Expression::Identifier(name) => self.sources.get(&self.script.binding(name)).cloned(),
+            Expression::ParenthesizedExpression(paren) => self.source(&paren.expression),
+            Expression::FunctionExpression(function) => Some(Source::Alias(function.span)),
+            Expression::ArrowFunctionExpression(function) => Some(Source::Alias(function.span)),
+            Expression::CallExpression(_) => {
+                let (read, arguments) = self.call(expression)?;
+                let [Some(Source::Field(registers)), Some(index)] = &arguments[..]
+                else {
+                    return None;
+                };
+                let index = Self::register_index(index.clone())?;
                 Some(Source::Register {
                     registers: registers.clone(),
-                    index: index.clone(),
+                    index,
                     read,
                 })
             }
@@ -944,15 +1640,6 @@ impl<'a> Locals<'a> {
                     .then(|| Source::Field(field.to_owned()))
             }
         }
-    }
-}
-
-/// The field `this.<field>` reads.
-pub(super) fn this_field<'a>(expression: &Expression<'a>) -> Option<&'a str> {
-    let member = expression.as_member_expression()?;
-    match member.object() {
-        Expression::ThisExpression(_) => ast::member_str(member),
-        _ => None,
     }
 }
 
@@ -1318,10 +2005,7 @@ fn detached_array_call<'a>(
     let Expression::Identifier(table) = &computed.object else {
         return None;
     };
-    let Expression::Identifier(index) = &computed.expression else {
-        return None;
-    };
-    if script.symbol(table).is_none() || script.symbol(index).is_none() {
+    if script.symbol(table).is_none() || !local_dispatch_index(script, &computed.expression) {
         return None;
     }
     Some(ArrayDispatchCall {
@@ -1969,7 +2653,7 @@ fn selector_entry_pc(
         .cases
         .iter()
         .enumerate()
-        .filter(|(_, case)| case.test.as_ref().and_then(|test| fold(test)) == Some(selected));
+        .filter(|(_, case)| case.test.as_ref().and_then(&fold) == Some(selected));
     let (index, _) = matching.next()?;
     if matching.next().is_some() {
         return None;
@@ -2038,7 +2722,7 @@ struct RealmStart<'functions, 'a> {
 }
 
 /// Numeric bindings declared once and never reassigned.
-fn numeric_constants(script: Script<'_>) -> HashMap<SymbolId, f64> {
+pub(super) fn numeric_constants(script: Script<'_>) -> HashMap<SymbolId, f64> {
     let mut values = HashMap::default();
     let mut declarations = HashMap::default();
     let mut modified = super::HashSet::default();
@@ -3854,6 +4538,35 @@ mod tests {
     }
 
     #[test]
+    fn array_dispatch_accepts_computed_local_opcode_indices() {
+        for index in [0, 1] {
+            let source = array_dispatch_source(
+                "[handlerA, handlerB]",
+                &format!("var pair = [0, 1]; for (;;) {{ (0, IY[pair[{index}]])(m); }}"),
+            );
+            assert_eq!(
+                extract_array_handlers_from(&source).ok(),
+                Some(vec![0, 1]),
+                "local computed opcode index must be accepted: {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn array_dispatch_rejects_invalid_computed_opcode_indices() {
+        for index in ["pair[2]", "pair[pc]", "m.pc", "other[0]"] {
+            let source = array_dispatch_source(
+                "[handlerA, handlerB]",
+                &format!("var pair = [0, 1, 2]; for (;;) {{ (0, IY[{index}])(m); }}"),
+            );
+            assert!(
+                extract_array_handlers_from(&source).is_err(),
+                "invalid computed opcode index must be rejected: {source}"
+            );
+        }
+    }
+
+    #[test]
     fn array_dispatch_rejects_non_local_opcode_index() {
         // Non-local opcode index (e.g., member expression) should fail.
         let source = array_dispatch_source("[handlerA]", "for (;;) { (0, IY[m.pc])(m); }");
@@ -4839,11 +5552,11 @@ mod tests {
                     }
                     function cells(m) { return []; }
                     function gbb(hbb, oab, pab, qab, rab) {
-                        var registers, cellIndex, program;
+                        var registers, cellIndex, program, writeCells, loadProgram, decoyAlias;
                         registers = oab.i;
                         cellIndex = oab.o;
                         program = oab.da;
-                        write(registers, cellIndex, qab);
+                        write(registers, cellIndex, rab);
                         program = read(registers, program);
                         return dispatch(oab, registers, [], program);
                     }
@@ -4864,7 +5577,7 @@ mod tests {
                         f6[0].extra = extra;
                         try {
                             let result = b[29](f6[0].S, () => gbb(
-                                0x10 ^ 0x10, f6[0], 0xD8 ^ 0x02, cells(f6[0]), null));
+                                0x10 ^ 0x10, f6[0], 0xD8 ^ 0x02, null, cells(f6[0])));
                             return result;
                         } finally {}
                     }
@@ -4913,6 +5626,7 @@ mod tests {
                             this.i = [];
                             this.o = 3;
                             this.da = 2;
+                            this.j = 2;
                             this.pc = 0;
                             this.key = 1;
                             this.special = this.pc ^ 4;
@@ -4923,18 +5637,49 @@ mod tests {
                         }
                     }
                     function cells(m) { return []; }
+                    var e;
+                    e = function(sv, sA, so, G0) {
+                        var sS;
+                        switch (sS = [sv, G0], 495 ^ sS[0]) {
+                            case 51809: return sA(so, sS[55711^(50191^(5476^~-2294))]);
+                            case 595600: return sA(so, sS[54058^(28902^(~-47207^7083))]);
+                            case 899369: return sA(so, sS[1]);
+                        }
+                    };
                     function gbb(hbb, oab, pab, qab, rab) {
-                        var registers, cellIndex, program;
-                        registers = oab.i;
-                        cellIndex = oab.o;
-                        program = oab.da;
-                        write(registers, cellIndex, qab);
-                        program = read(registers, program);
+                        var registers, cellIndex, program, initialize, writeKey, writeCells, loadProgram;
+                        var decoyAlias, setup, ignored, cbb, Nab, Qab;
                         switch (hbb ^ _0x38df2b) {
                             case 0x6be75a84:
                                 return gbb(0x7c5cb2f9 ^ _0x38df2b, oab, pab, qab, rab);
                             case 0x7c5cb2f9:
+                                for (initialize = () => {
+                                         setup = (registers = oab.i, cellIndex = oab.o,
+                                                  Nab = oab.j,
+                                                  Qab = Nab ^ (909940133 ^ _0x38df2b),
+                                                  program = oab.da, ignored = decoy());
+                                     },
+                                     writeKey = () => write(registers, qab),
+                                     writeCells = () => write(registers, cellIndex, rab),
+                                     loadProgram = function() { program = e(899270, read, registers, Qab); },
+                                     decoyAlias = () => {
+                                         program = read(registers, oab.pc);
+                                         write(registers, cellIndex, rab);
+                                     },
+                                     cbb = 5; cbb !== -1;)
+                                    switch (cbb) {
+                                        case 0: cbb = (program = loadProgram(), 2); break;
+                                        case 1: cbb = -1; break;
+                                        case 2: cbb = 1; break;
+                                        case 3: try { cbb = ((0, writeKey)(), 4); } finally { cbb = 4; } break;
+                                        case 4: cbb = ((0, writeCells)(), 0); break;
+                                        case 5: cbb = ((0, initialize)(), 7); break;
+                                        case 6: cbb = 3; break;
+                                        case 7: cbb = 6; break;
+                                    }
                                 return dispatch(oab, registers, [], program);
+                                function decoy() { program = read(registers, oab.pc); }
+                                var decoyArrow = () => { program = read(registers, oab.pc); };
                         }
                     }
                     function read(registers, index) {}
@@ -4953,7 +5698,7 @@ mod tests {
                     function pV(f5, f9, fP, fu, fQ) {
                         var f6 = [];
                         f6[0] = new M(f5, f9, fP, fu);
-                        gbb(0x6be75a84 ^ _0x38df2b, f6[0], 0, cells(f6[0]), null);
+                        gbb(0x6be75a84 ^ _0x38df2b, f6[0], 0, null, cells(f6[0]));
                     }
                     var f7 = [pV];
                     return function(fs, fG) {
@@ -4972,6 +5717,7 @@ mod tests {
         let machine = crate::vm::Machine::try_new(&definition)
             .expect("the real selector/forwarding shape must construct its machine");
         assert_eq!(machine.entry(), Position::new(0, 0));
+        assert_eq!(machine.session.layout.program, 216);
         let instruction = machine
             .instruction(&[43], definition.entry.pc, definition.entry.key)
             .expect("case ordinal zero must decode byte zero rather than the raw selector");
@@ -4983,6 +5729,58 @@ mod tests {
         assert_eq!(
             instruction.paths[0].exit,
             crate::vm::output::Exit::Next { pc: 6, key: 210 }
+        );
+
+        let rejected = source.replace(
+            "case 899369: return sA(so, sS[1]);",
+            "case 899369: return sA(so, so);",
+        );
+        let parsed = ParsedScript::parse("t", &rejected).expect("decoy script must parse");
+        assert!(
+            crate::vm::Definition::from_script(parsed.script()).is_err(),
+            "a wrapper with the wrong register/index role must not become a register read"
+        );
+
+        for (before, after) in [
+            ("Nab = oab.j", "Nab = other.j"),
+            (
+                "Qab = Nab ^ (909940133 ^ _0x38df2b)",
+                "Qab = Nab ^ unknownMask",
+            ),
+        ] {
+            let rejected = source.replace(before, after);
+            let parsed = ParsedScript::parse("t", &rejected).expect("decoy script must parse");
+            assert!(
+                crate::vm::Definition::from_script(parsed.script()).is_err(),
+                "unknown register-index input must be rejected: {before} -> {after}"
+            );
+        }
+    }
+
+    #[test]
+    fn inner_selector_rejects_an_ambiguous_transition_branch() {
+        let source = r#"
+            function gbb(hbb, oab, pab, qab, rab) {
+                var cbb;
+                for (cbb = 0; cbb !== -1;)
+                    switch (cbb) {
+                        case 0: if (flag) { cbb = -1; } else { cbb = 0; } break;
+                    }
+            }
+        "#;
+        let parsed = ParsedScript::parse("t", source).expect("test script must parse");
+        let script = parsed.script();
+        let Statement::FunctionDeclaration(run) = &script.program.body[0] else {
+            panic!("expected the run function");
+        };
+        let functions = realm_functions(script, run.body.as_deref().unwrap());
+        let error = match run_function(script, &functions, run) {
+            Err(error) => error,
+            Ok(_) => panic!("different selector successors on either branch must be rejected"),
+        };
+        assert!(
+            error.to_string().contains("ambiguous selector transition"),
+            "unexpected error: {error:#}"
         );
     }
 
@@ -5132,7 +5930,7 @@ mod tests {
                             registers = oab.i;
                             cellIndex = oab.o;
                             program = oab.da;
-                            write(registers, cellIndex, qab);
+                            write(registers, cellIndex, rab);
                             program = read(registers, program);
                             return dispatch(oab, registers, [], program);
                         }
@@ -5149,7 +5947,7 @@ mod tests {
                         }
                         try {
                             let result = b[29](f6[0].S, () => gbb(
-                                0x10 ^ 0x10, f6[0], 0xD8 ^ 0x02, cells(f6[0]), null));
+                                0x10 ^ 0x10, f6[0], 0xD8 ^ 0x02, null, cells(f6[0])));
                             return result;
                         } finally {}
                     }
@@ -5218,7 +6016,7 @@ mod tests {
                             registers = oab.i;
                             cellIndex = oab.o;
                             program = oab.da;
-                            write(registers, cellIndex, qab);
+                            write(registers, cellIndex, rab);
                             program = read(registers, program);
                             return dispatch(oab, registers, [], program);
                         }
@@ -5235,7 +6033,7 @@ mod tests {
                         }
                         try {
                             let result = b[29](f6[0].S, () => gbb(
-                                0x10 ^ 0x10, f6[0], 0xD8 ^ 0x02, cells(f6[0]), null));
+                                0x10 ^ 0x10, f6[0], 0xD8 ^ 0x02, null, cells(f6[0])));
                             return result;
                         } finally {}
                     }
@@ -5294,7 +6092,7 @@ mod tests {
                             registers = oab.i;
                             cellIndex = oab.o;
                             program = oab.da;
-                            write(registers, cellIndex, qab);
+                            write(registers, cellIndex, rab);
                             program = read(registers, program);
                             return dispatch(oab, registers, [], program);
                         }
@@ -5311,7 +6109,7 @@ mod tests {
                         }
                         try {
                             let result = b[29](f6[0].S, () => gbb(
-                                0, f6[0], 218, cells(f6[0]), null));
+                                0, f6[0], 218, null, cells(f6[0])));
                             return result;
                         } finally {}
                     }
@@ -5370,7 +6168,7 @@ mod tests {
                             registers = oab.i;
                             cellIndex = oab.o;
                             program = oab.da;
-                            write(registers, cellIndex, qab);
+                            write(registers, cellIndex, rab);
                             program = read(registers, program);
                             return dispatch(oab, registers, [], program);
                         }
@@ -5387,7 +6185,7 @@ mod tests {
                         }
                         try {
                             let result = b[29](f6[0].S, () => gbb(
-                                0x10 ^ 0x10, f6[0], 0xD8 ^ 0x02, cells(f6[0]), null));
+                                0x10 ^ 0x10, f6[0], 0xD8 ^ 0x02, null, cells(f6[0])));
                             return result;
                         } finally {}
                     }
@@ -5451,7 +6249,7 @@ mod tests {
                                 registers = oab.i;
                                 cellIndex = oab.o;
                                 program = oab.da;
-                                write(registers, cellIndex, qab);
+                                write(registers, cellIndex, rab);
                                 program = read(registers, program);
                                 return dispatch(oab, registers, [], program);
                             }
@@ -5468,7 +6266,7 @@ mod tests {
                             }
                             try {
                                 let result = b[29](f6[0].S, () => gbb(
-                                    0x10 ^ 0x10, f6[0], 0xD8 ^ 0x02, cells(f6[0]), null));
+                                    0x10 ^ 0x10, f6[0], 0xD8 ^ 0x02, null, cells(f6[0])));
                                 return result;
                             } finally {}
                         }
@@ -5530,7 +6328,7 @@ mod tests {
                                     registers = oab.i;
                                     cellIndex = oab.o;
                                     program = oab.da;
-                                    write(registers, cellIndex, qab);
+                                    write(registers, cellIndex, rab);
                                     program = read(registers, program);
                                     return dispatch(oab, registers, [], program);
                                 }
@@ -5547,7 +6345,7 @@ mod tests {
                                 }
                                 try {
                                     let result = b[29](f6[0].S, () => gbb(
-                                        0, f6[0], 218, cells(f6[0]), null));
+                                        0, f6[0], 218, null, cells(f6[0])));
                                     return result;
                                 } finally {}
                             }
@@ -5573,4 +6371,5 @@ mod tests {
             .expect("nested class+starter in switch machine must initialize");
         assert_eq!(machine.session.layout.cells, 3);
     }
+
 }

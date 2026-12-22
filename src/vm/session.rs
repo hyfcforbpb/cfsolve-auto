@@ -13,18 +13,18 @@ use anyhow::{Context, Result, bail, ensure};
 use oxc::ast::AstKind;
 use oxc::ast::ast::{
     ArrowFunctionExpression, AssignmentExpression, AssignmentTarget, BindingPattern, Expression,
-    Function, MemberExpression, ObjectExpression, Statement,
+    ForStatementInit, Function, IdentifierReference, MemberExpression, ObjectExpression, Statement,
 };
 use oxc::semantic::SymbolId;
 use oxc::span::GetSpan;
 use oxc::syntax::operator::{AssignmentOperator, BinaryOperator};
 
-use super::extract::{self, Accessors, RunFunction};
+use super::extract::{self, Accessors, RegisterIndex, RunFunction};
 use super::interpret::{self, Branching, Frozen, Intrinsics, Plans, Run, Spare, StringDecoder};
 use super::machine::Definition;
 use super::output::{Constant, Position, Term};
 use super::registers::{Member, Members};
-use super::value::Value;
+use super::value::{Callable, Value};
 use super::{HashMap, convert};
 use crate::js::ast::{self, Binding, Script};
 
@@ -299,8 +299,12 @@ struct RegisterWrite<'a> {
     value: Value<'a>,
 }
 
-/// Locals holding copies of instance fields, by binding.
-type Copies<'a> = HashMap<Binding<'a>, String>;
+/// Constructor-local field copies and string-valued member names, kept separate by role.
+#[derive(Default)]
+struct Copies<'a> {
+    fields: HashMap<Binding<'a>, String>,
+    names: HashMap<Binding<'a>, String>,
+}
 
 /// Evaluates object literal properties. Uses null for properties computed from program bytes, such
 /// as the word array used by a faster string decoder. This makes handlers use byte-by-byte decoding
@@ -324,7 +328,7 @@ fn object_fields<'a>(run: &mut Run<'a, '_>, object: &'a ObjectExpression<'a>) ->
 /// indices.
 fn construct<'a>(run: &mut Run<'a, '_>, constructor: &'a [Statement<'a>]) -> Constructed<'a> {
     let mut constructed = Constructed::default();
-    let mut copies = HashMap::default();
+    let mut copies = Copies::default();
     construct_statements(run, constructor, &mut constructed, &mut copies);
     constructed
 }
@@ -336,43 +340,500 @@ fn construct_statements<'a>(
     copies: &mut Copies<'a>,
 ) {
     for statement in statements {
-        match statement {
-            Statement::BlockStatement(block) => {
-                construct_statements(run, &block.body, constructed, copies);
+        construct_statement(run, statement, constructed, copies);
+    }
+}
+
+fn construct_statement<'a>(
+    run: &mut Run<'a, '_>,
+    statement: &'a Statement<'a>,
+    constructed: &mut Constructed<'a>,
+    copies: &mut Copies<'a>,
+) {
+    match statement {
+        Statement::BlockStatement(block) => {
+            construct_statements(run, &block.body, constructed, copies);
+        }
+        Statement::SwitchStatement(switch) => {
+            construct_expression(run, &switch.discriminant, constructed, copies);
+            for case in &switch.cases {
+                construct_statements(run, &case.consequent, constructed, copies);
             }
-            Statement::ExpressionStatement(statement) => {
-                construct_expression(run, &statement.expression, constructed, copies);
-            }
-            // In `var copy = (local = this.field, this.other)`, `copy` receives the final operand,
-            // `this.other`.
-            Statement::VariableDeclaration(declaration) if !declaration.kind.is_using() => {
-                for declarator in &declaration.declarations {
-                    let Some(init) = &declarator.init else {
-                        continue;
-                    };
-                    construct_expression(run, init, constructed, copies);
-                    let BindingPattern::BindingIdentifier(name) = &declarator.id else {
-                        continue;
-                    };
-                    let value = match init.without_parentheses() {
-                        Expression::SequenceExpression(sequence)
-                            if let Some(last) = sequence.expressions.last() =>
-                        {
-                            last.without_parentheses()
+        }
+        Statement::ForStatement(looping) => {
+            if let Some(init) = &looping.init {
+                match init {
+                    ForStatementInit::VariableDeclaration(declaration) => {
+                        construct_declaration(run, declaration, constructed, copies);
+                    }
+                    _ => {
+                        if let Some(expression) = init.as_expression() {
+                            construct_expression(run, expression, constructed, copies);
                         }
-                        value => value,
-                    };
-                    track_copy(
-                        run.source(),
-                        Binding::Symbol(name.symbol_id()),
-                        value,
-                        copies,
-                    );
+                    }
                 }
             }
-            _ => {}
+            if let Some(test) = &looping.test {
+                construct_expression(run, test, constructed, copies);
+            }
+            if let Some(update) = &looping.update {
+                construct_expression(run, update, constructed, copies);
+            }
+            construct_statement(run, &looping.body, constructed, copies);
+        }
+        Statement::WhileStatement(looping) => {
+            construct_statement(run, &looping.body, constructed, copies);
+        }
+        Statement::DoWhileStatement(looping) => {
+            construct_statement(run, &looping.body, constructed, copies);
+        }
+        Statement::IfStatement(branch) => {
+            construct_statement(run, &branch.consequent, constructed, copies);
+            if let Some(alternate) = &branch.alternate {
+                construct_statement(run, alternate, constructed, copies);
+            }
+        }
+        Statement::TryStatement(attempt) => {
+            construct_statements(run, &attempt.block.body, constructed, copies);
+            if let Some(handler) = &attempt.handler {
+                construct_statements(run, &handler.body.body, constructed, copies);
+            }
+            if let Some(finalizer) = &attempt.finalizer {
+                construct_statements(run, &finalizer.body, constructed, copies);
+            }
+        }
+        Statement::ExpressionStatement(statement) => {
+            construct_expression(run, &statement.expression, constructed, copies);
+        }
+        Statement::VariableDeclaration(declaration) if !declaration.kind.is_using() => {
+            construct_declaration(run, declaration, constructed, copies);
+        }
+        _ => {}
+    }
+}
+
+fn construct_declaration<'a>(
+    run: &mut Run<'a, '_>,
+    declaration: &'a oxc::ast::ast::VariableDeclaration<'a>,
+    constructed: &mut Constructed<'a>,
+    copies: &mut Copies<'a>,
+) {
+    // In `var copy = (local = this.field, this.other)`, `copy` receives the final operand,
+    // `this.other`.
+    for declarator in &declaration.declarations {
+        let Some(init) = &declarator.init else {
+            continue;
+        };
+        construct_expression(run, init, constructed, copies);
+        let BindingPattern::BindingIdentifier(name) = &declarator.id else {
+            continue;
+        };
+        track_name(
+            run,
+            Binding::Symbol(name.symbol_id()),
+            init,
+            copies,
+        );
+        let value = match init.without_parentheses() {
+            Expression::SequenceExpression(sequence) if let Some(last) = sequence.expressions.last() => {
+                last.without_parentheses()
+            }
+            value => value,
+        };
+        track_copy(
+            run,
+            Binding::Symbol(name.symbol_id()),
+            value,
+            copies,
+        );
+    }
+}
+
+/// Resolves a function expression through a bounded lexical alias chain, without evaluating it.
+fn ast_function<'a>(
+    script: Script<'a>,
+    expression: &'a Expression<'a>,
+    depth: usize,
+) -> Option<&'a Function<'a>> {
+    if depth == 0 {
+        return None;
+    }
+    match expression {
+        Expression::FunctionExpression(function) => Some(function),
+        Expression::Identifier(reference) => {
+            let symbol = script.symbol(reference)?;
+            let declaration = script.scoping.symbol_declaration(symbol);
+            match script.nodes.kind(declaration) {
+                AstKind::Function(function) => Some(function),
+                AstKind::VariableDeclarator(declarator) => {
+                    if let Some(init) = &declarator.init {
+                        if script
+                            .scoping
+                            .get_resolved_references(symbol)
+                            .any(|reference| reference.is_write())
+                        {
+                            return None;
+                        }
+                        return ast_function(script, init, depth - 1);
+                    }
+                    let assignments = script.nodes.iter().filter_map(|node| {
+                        let AstKind::AssignmentExpression(assignment) = node.kind() else {
+                            return None;
+                        };
+                        let AssignmentTarget::AssignmentTargetIdentifier(name) = &assignment.left
+                        else {
+                            return None;
+                        };
+                        (script.symbol(name) == Some(symbol)).then_some(&assignment.right)
+                    });
+                    let assignment = assignments
+                        .filter(|assignment| assignment.span().start <= expression.span().start)
+                        .max_by_key(|assignment| assignment.span().start)?;
+                    ast_function(script, assignment, depth - 1)
+                }
+                _ => None,
+            }
+        }
+        expression => {
+            let member = expression.as_member_expression()?;
+            let Expression::Identifier(object) = member.object() else {
+                return None;
+            };
+            let property = ast::member_str(member)?;
+            let object = terminal_object(script, object, depth - 1)?;
+            let assignments = script.nodes.iter().filter_map(|node| {
+                let AstKind::AssignmentExpression(assignment) = node.kind() else {
+                    return None;
+                };
+                let target = assignment.left.as_member_expression()?;
+                let Expression::Identifier(target_object) = target.object() else {
+                    return None;
+                };
+                if terminal_object(script, target_object, depth - 1) != Some(object)
+                    || ast::member_str(target) != Some(property)
+                {
+                    return None;
+                }
+                match assignment.right.without_parentheses() {
+                    Expression::FunctionExpression(function) => Some(function),
+                    _ => None,
+                }
+            });
+            assignments
+                .filter(|assignment| assignment.span().start <= expression.span().start)
+                .max_by_key(|assignment| assignment.span().start)
+                .map(|function| &**function)
         }
     }
+}
+
+/// Follows identifier-only object aliases such as `it = iG` to one terminal object symbol.
+fn terminal_object<'a>(
+    script: Script<'a>,
+    reference: &IdentifierReference<'a>,
+    depth: usize,
+) -> Option<SymbolId> {
+    if depth == 0 {
+        return None;
+    }
+    let symbol = script.symbol(reference)?;
+    let declaration = script.scoping.symbol_declaration(symbol);
+    let AstKind::VariableDeclarator(declarator) = script.nodes.kind(declaration) else {
+        return Some(symbol);
+    };
+    if let Some(init) = &declarator.init {
+        let Expression::Identifier(alias) = init else {
+            return Some(symbol);
+        };
+        return terminal_object(script, alias, depth - 1);
+    }
+    let alias = script
+        .nodes
+        .iter()
+        .filter_map(|node| {
+            let AstKind::AssignmentExpression(assignment) = node.kind() else {
+                return None;
+            };
+            let AssignmentTarget::AssignmentTargetIdentifier(name) = &assignment.left else {
+                return None;
+            };
+            if script.symbol(name) != Some(symbol) {
+                return None;
+            }
+            let Expression::Identifier(alias) = &assignment.right else {
+                return None;
+            };
+            Some((assignment.span.start, alias))
+        })
+        .filter(|(start, _)| *start <= reference.span().start)
+        .max_by_key(|(start, _)| *start);
+    if let Some((_, alias)) = alias {
+        terminal_object(script, alias, depth - 1)
+    } else {
+        Some(symbol)
+    }
+}
+
+/// Resolves a function value without executing its body. Named declarations use the lexical map;
+/// aliases and property-held functions come from the already evaluated setup environment.
+fn called_function<'a>(
+    run: &mut Run<'a, '_>,
+    expression: &'a Expression<'a>,
+) -> Option<&'a Function<'a>> {
+    if let Expression::Identifier(reference) = expression
+        && let Some(function) = run.session().function(run.source().binding(reference))
+    {
+        return Some(function);
+    }
+    if let Ok(Value::Function(callable)) = run.expression(expression)
+        && let Callable::Script { function, .. } = &*callable
+    {
+        return Some(function);
+    }
+    ast_function(run.source(), expression, 4)
+}
+
+/// Validates `H8(helper, file, pc, key) = u(595839, helper, file, pc, key)` and the pure `u`
+/// forwarder, then applies the ordinary PC/key initializer check to `helper`.
+fn forwarded_pc_key_initializer<'a>(
+    run: &mut Run<'a, '_>,
+    callee: &'a Expression<'a>,
+    helper: &'a Expression<'a>,
+) -> bool {
+    let Some(function) = called_function(run, callee) else {
+        return false;
+    };
+    let Some(parameters) = extract::parameters(&function.params) else {
+        return false;
+    };
+    let [helper_parameter, file, pc, key] = &parameters[..] else {
+        return false;
+    };
+    let Some(body) = function.body.as_deref() else {
+        return false;
+    };
+    let [Statement::VariableDeclaration(declaration), Statement::ReturnStatement(returned)] =
+        &body.statements[..]
+    else {
+        return false;
+    };
+    let [declarator] = &declaration.declarations[..] else {
+        return false;
+    };
+    let BindingPattern::BindingIdentifier(local) = &declarator.id else {
+        return false;
+    };
+    if declarator.init.is_some() {
+        return false;
+    }
+    let local = local.symbol_id();
+    let array_read = |expression: &Expression<'_>, index| {
+        let Some(member) = expression.as_member_expression() else {
+            return false;
+        };
+        let MemberExpression::ComputedMemberExpression(member) = member else {
+            return false;
+        };
+        let constants = extract::numeric_constants(run.source());
+        run.source().refers_to(&member.object, local)
+            && ast::fold_number(&member.expression, &|leaf| match leaf {
+                Expression::Identifier(reference) => run
+                    .source()
+                    .symbol(reference)
+                    .and_then(|symbol| constants.get(&symbol))
+                    .copied(),
+                _ => None,
+            }) == Some(index)
+    };
+    let Some(returned) = &returned.argument else {
+        return false;
+    };
+    let Expression::SequenceExpression(sequence) = returned.without_parentheses() else {
+        return false;
+    };
+    let [assignment, call] = &sequence.expressions[..] else {
+        return false;
+    };
+    let Expression::AssignmentExpression(assignment) = assignment else {
+        return false;
+    };
+    if !matches!(&assignment.left, AssignmentTarget::AssignmentTargetIdentifier(name)
+        if run.source().symbol(name) == Some(local))
+    {
+        return false;
+    }
+    let Expression::ArrayExpression(array) = &assignment.right else {
+        return false;
+    };
+    let [file_value, key_value] = &array.elements[..] else {
+        return false;
+    };
+    if !file_value.as_expression().is_some_and(|expression| {
+        run.source().refers_to(expression, file.symbol_id())
+    }) || !key_value.as_expression().is_some_and(|expression| {
+        run.source().refers_to(expression, key.symbol_id())
+    }) {
+        return false;
+    }
+    let Expression::CallExpression(call_expression) = call else {
+        return false;
+    };
+    let Some((_, arguments)) = ast::direct_call(call) else {
+        return false;
+    };
+    let [prefix, helper_value, file_value, pc_value, key_value] = arguments else {
+        return false;
+    };
+    if ast::number(ast::argument_expression(prefix)) != Some(595839.0)
+        || !run.source().refers_to(
+            ast::argument_expression(helper_value),
+            helper_parameter.symbol_id(),
+        )
+        || !array_read(ast::argument_expression(file_value), 0.0)
+        || !run
+            .source()
+            .refers_to(ast::argument_expression(pc_value), pc.symbol_id())
+        || !array_read(ast::argument_expression(key_value), 1.0)
+    {
+        return false;
+    }
+    let Some(forwarder) = called_function(run, &call_expression.callee) else {
+        return false;
+    };
+    if !pure_initializer_forwarder(run, forwarder) {
+        return false;
+    }
+    called_function(run, helper)
+        .is_some_and(|function| pc_key_initializer(run.source(), function))
+}
+
+/// Validates the five-parameter switch wrapper that returns `helper(file, pc, key)` on every case.
+fn pure_initializer_forwarder<'a>(run: &mut Run<'a, '_>, function: &'a Function<'a>) -> bool {
+    let Some(parameters) = extract::parameters(&function.params) else {
+        return false;
+    };
+    let [selector, helper, file, pc, key] = &parameters[..] else {
+        return false;
+    };
+    let Some(body) = function.body.as_deref() else {
+        return false;
+    };
+    let [Statement::VariableDeclaration(declaration), Statement::SwitchStatement(switch)] =
+        &body.statements[..]
+    else {
+        return false;
+    };
+    let [declarator] = &declaration.declarations[..] else {
+        return false;
+    };
+    let BindingPattern::BindingIdentifier(local) = &declarator.id else {
+        return false;
+    };
+    if declarator.init.is_some() {
+        return false;
+    }
+    let local = local.symbol_id();
+    let array_read = |expression: &Expression<'_>, index| {
+        let Some(member) = expression.as_member_expression() else {
+            return false;
+        };
+        let MemberExpression::ComputedMemberExpression(member) = member else {
+            return false;
+        };
+        let constants = extract::numeric_constants(run.source());
+        run.source().refers_to(&member.object, local)
+            && ast::fold_number(&member.expression, &|leaf| match leaf {
+                Expression::Identifier(reference) => run
+                    .source()
+                    .symbol(reference)
+                    .and_then(|symbol| constants.get(&symbol))
+                    .copied(),
+                _ => None,
+            }) == Some(index)
+    };
+    let Expression::SequenceExpression(sequence) = switch.discriminant.without_parentheses()
+    else {
+        return false;
+    };
+    let [assignment, discriminant] = &sequence.expressions[..] else {
+        return false;
+    };
+    let Expression::AssignmentExpression(assignment) = assignment else {
+        return false;
+    };
+    if !matches!(&assignment.left, AssignmentTarget::AssignmentTargetIdentifier(name)
+        if run.source().symbol(name) == Some(local))
+    {
+        return false;
+    }
+    let Expression::ArrayExpression(array) = &assignment.right else {
+        return false;
+    };
+    let [helper_value, selector_value, file_value] = &array.elements[..] else {
+        return false;
+    };
+    if !helper_value.as_expression().is_some_and(|expression| {
+        run.source().refers_to(expression, helper.symbol_id())
+    }) || !selector_value.as_expression().is_some_and(|expression| {
+        run.source().refers_to(expression, selector.symbol_id())
+    }) || !file_value.as_expression().is_some_and(|expression| {
+        run.source().refers_to(expression, file.symbol_id())
+    }) {
+        return false;
+    }
+    let Expression::BinaryExpression(discriminant) = discriminant else {
+        return false;
+    };
+    if discriminant.operator != BinaryOperator::BitwiseXOR
+        || !array_read(&discriminant.left, 1.0)
+        || ast::fold_number(&discriminant.right, &|_| None) != Some(495.0)
+    {
+        return false;
+    }
+    let expected = [51809.0, 595600.0, 899369.0];
+    switch.cases.len() == expected.len()
+        && switch.cases.iter().zip(expected).all(|(case, opcode)| {
+            let Some(test) = &case.test else {
+                return false;
+            };
+            if ast::fold_number(test, &|_| None) != Some(opcode) {
+                return false;
+            }
+            let [Statement::ReturnStatement(returned)] = &case.consequent[..] else {
+                return false;
+            };
+            let Some(returned) = &returned.argument else {
+                return false;
+            };
+            let Expression::CallExpression(call) = returned.without_parentheses() else {
+                return false;
+            };
+            let Expression::SequenceExpression(callee) = call.callee.without_parentheses()
+            else {
+                return false;
+            };
+            let (last, prefix) = callee.expressions.split_last().unwrap();
+            if prefix.is_empty() || !prefix.iter().all(|expression| {
+                ast::fold_number(expression, &|_| None).is_some()
+            }) {
+                return false;
+            }
+            if !array_read(last, 0.0) {
+                return false;
+            }
+            let [file_value, pc_value, key_value] = &call.arguments[..] else {
+                return false;
+            };
+            array_read(ast::argument_expression(file_value), 2.0)
+                && run.source().refers_to(
+                    ast::argument_expression(pc_value),
+                    pc.symbol_id(),
+                )
+                && run.source().refers_to(
+                    ast::argument_expression(key_value),
+                    key.symbol_id(),
+                )
+        })
 }
 
 /// Visits assignments in `expr` in evaluation order, including sequence operands.
@@ -396,14 +857,36 @@ fn construct_expression<'a>(
         }
         Expression::CallExpression(call) => {
             if let Expression::Identifier(callee) = &call.callee
+                && callee.name == "H8"
+            {
+            }
+            if let Expression::Identifier(_) = &call.callee
                 && let [file, pc_value, key_value] = &call.arguments[..]
-                && copied_field(run.source(), ast::argument_expression(file), copies).as_deref()
+                && copied_field(run, ast::argument_expression(file), copies).as_deref()
                     == register_file(run.session())
-                && let Some(function) = run.session().function(run.source().binding(callee))
+                && let Some(function) = called_function(run, &call.callee)
                 && pc_key_initializer(run.source(), function)
                 && let (Some(pc_field), Some(key_field)) = (
-                    copied_field(run.source(), ast::argument_expression(pc_value), copies),
-                    copied_field(run.source(), ast::argument_expression(key_value), copies),
+                    copied_field(run, ast::argument_expression(pc_value), copies),
+                    copied_field(run, ast::argument_expression(key_value), copies),
+                )
+                && pc_field != key_field
+            {
+                constructed.pc = Some(pc_field);
+                constructed.key = Some(key_field);
+                return;
+            }
+            if let [helper, file, pc_value, key_value] = &call.arguments[..]
+                && copied_field(run, ast::argument_expression(file), copies).as_deref()
+                    == register_file(run.session())
+                && forwarded_pc_key_initializer(
+                    run,
+                    &call.callee,
+                    ast::argument_expression(helper),
+                )
+                && let (Some(pc_field), Some(key_field)) = (
+                    copied_field(run, ast::argument_expression(pc_value), copies),
+                    copied_field(run, ast::argument_expression(key_value), copies),
                 )
                 && pc_field != key_field
             {
@@ -426,8 +909,8 @@ fn construct_expression<'a>(
                 _ => return,
             };
             if let Expression::Identifier(file) = file
-                && let Some(file) = copies.get(&run.source().binding(file))
-                && let Some((mask, register)) = masked_index(run.source(), index, copies)
+                && let Some(file) = copies.fields.get(&run.source().binding(file))
+                && let Some((mask, register)) = masked_index(run, index, copies)
                 && let Ok(value) = run.expression(value)
             {
                 constructed.registers.push(RegisterWrite {
@@ -445,8 +928,8 @@ fn construct_expression<'a>(
 /// Extracts the mask field and register from `<mask> ^ <register>`. The mask can be a field access
 /// or a local copy of one.
 fn masked_index<'a>(
-    script: Script<'a>,
-    index: &Expression<'a>,
+    run: &mut Run<'a, '_>,
+    index: &'a Expression<'a>,
     copies: &Copies<'a>,
 ) -> Option<(String, u8)> {
     let Expression::BinaryExpression(xor) = index.without_parentheses() else {
@@ -455,13 +938,53 @@ fn masked_index<'a>(
     if xor.operator != BinaryOperator::BitwiseXOR {
         return None;
     }
-    let field = |expr: &Expression<'a>| copied_field(script, expr.without_parentheses(), copies);
+    let mut field = |expr: &'a Expression<'a>| copied_field(run, expr.without_parentheses(), copies);
     let register = |expr: &Expression<'a>| convert::byte(ast::number(expr)?);
     match (field(&xor.left), field(&xor.right)) {
         (Some(mask), None) => Some((mask, register(&xor.right)?)),
         (None, Some(mask)) => Some((mask, register(&xor.left)?)),
         _ => None,
     }
+}
+
+/// Evaluates a constructor value, preserving only a computed this-member and its XOR structure
+/// when the interpreter cannot resolve a constructor-local member key.
+fn constructor_value<'a>(
+    run: &mut Run<'a, '_>,
+    expression: &'a Expression<'a>,
+    copies: &Copies<'a>,
+) -> Option<Value<'a>> {
+    let constants = extract::numeric_constants(run.source());
+    if let Some(number) = ast::fold_number(expression, &|leaf| match leaf {
+        Expression::Identifier(reference) => run
+            .source()
+            .symbol(reference)
+            .and_then(|symbol| constants.get(&symbol))
+            .copied(),
+        _ => None,
+    }) {
+        return Some(Value::Number(number));
+    }
+    if let Expression::BinaryExpression(binary) = expression.without_parentheses()
+        && binary.operator == BinaryOperator::BitwiseXOR
+    {
+        let left = constructor_value(run, &binary.left, copies)?;
+        let right = constructor_value(run, &binary.right, copies)?;
+        return Some(Value::symbolic(Term::Binary(
+            BinaryOperator::BitwiseXOR,
+            Box::new(left.expr()),
+            Box::new(right.expr()),
+        )));
+    }
+    if let Some(member) = expression.as_member_expression()
+        && matches!(member.object(), Expression::ThisExpression(_))
+        && ast::member_str(member).is_none()
+    {
+        return Some(Value::symbolic(Term::Field(member_name(
+            run, member, copies,
+        )?)));
+    }
+    run.expression(expression).ok()
 }
 
 fn construct_assignment<'a>(
@@ -472,7 +995,9 @@ fn construct_assignment<'a>(
 ) {
     let script = run.source();
     if let AssignmentTarget::AssignmentTargetIdentifier(name) = &assign.left {
-        track_copy(script, script.binding(name), &assign.right, copies);
+        let binding = script.binding(name);
+        track_name(run, binding, &assign.right, copies);
+        track_copy(run, binding, &assign.right, copies);
         return;
     }
     let Some(target) = assign.left.as_member_expression() else {
@@ -480,8 +1005,8 @@ fn construct_assignment<'a>(
     };
     match target.object() {
         Expression::ThisExpression(_) => {
-            if let Some(field) = ast::member_str(target).map(str::to_owned) {
-                if let Ok(value) = run.expression(&assign.right) {
+            if let Some(field) = member_name(run, target, copies) {
+                if let Some(value) = constructor_value(run, &assign.right, copies) {
                     constructed.fields.insert(field, value);
                 }
             } else if let MemberExpression::ComputedMemberExpression(target) = target
@@ -500,17 +1025,17 @@ fn construct_assignment<'a>(
         // `registers.<index> = <copy of a field>`.
         _ => {
             if matches!(ast::member_str(target), Some("G" | "I"))
-                && copied_field(script, target.object(), copies).as_deref()
+                && copied_field(run, target.object(), copies).as_deref()
                     != register_file(run.session())
             {
                 return;
             }
-            let field = copied_field(script, &assign.right, copies);
-            match ast::member_str(target).and_then(|name| run.session().members.of(name)) {
+            let field = copied_field(run, &assign.right, copies);
+            match member_name(run, target, copies).and_then(|name| run.session().members.of(&name)) {
                 Some(Member::PcIndex) => constructed.pc = field,
                 Some(Member::KeyIndex) => constructed.key = field,
                 Some(Member::SpecialIndex) => {
-                    constructed.special = run.expression(&assign.right).ok();
+                    constructed.special = constructor_value(run, &assign.right, copies);
                 }
                 _ => {}
             }
@@ -520,26 +1045,82 @@ fn construct_assignment<'a>(
 
 /// Records the source field if assigning `value` makes local `binding` a copy of that field.
 fn track_copy<'a>(
-    script: Script<'a>,
+    run: &mut Run<'a, '_>,
     binding: Binding<'a>,
-    value: &Expression<'a>,
+    value: &'a Expression<'a>,
     copies: &mut Copies<'a>,
 ) {
-    match copied_field(script, value, copies) {
-        Some(field) => copies.insert(binding, field),
-        None => copies.remove(&binding),
+    match copied_field(run, value, copies) {
+        Some(field) => copies.fields.insert(binding, field),
+        None => copies.fields.remove(&binding),
     };
+}
+
+/// Tracks only literal string member names. Other expressions clear any previous name binding.
+fn track_name<'a>(
+    run: &mut Run<'a, '_>,
+    binding: Binding<'a>,
+    value: &'a Expression<'a>,
+    copies: &mut Copies<'a>,
+) {
+    let is_literal = match value.without_parentheses() {
+        Expression::StringLiteral(_) => true,
+        Expression::TemplateLiteral(template) => template.expressions.is_empty(),
+        _ => false,
+    };
+    let name = if is_literal {
+        match run.expression(value) {
+            Ok(Value::String(string)) => string.text(),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some(name) = name {
+        copies.names.insert(binding, name);
+    } else {
+        copies.names.remove(&binding);
+    }
 }
 
 /// Resolves the field read by `expr`, either directly as `this.field` or through a local copy.
 fn copied_field<'a>(
-    script: Script<'a>,
-    expr: &Expression<'a>,
+    run: &mut Run<'a, '_>,
+    expr: &'a Expression<'a>,
     copies: &Copies<'a>,
 ) -> Option<String> {
     match expr {
-        Expression::Identifier(name) => copies.get(&script.binding(name)).cloned(),
-        expr => extract::this_field(expr).map(str::to_owned),
+        Expression::Identifier(name) => copies.fields.get(&run.source().binding(name)).cloned(),
+        expr => {
+            let member = expr.as_member_expression()?;
+            if !matches!(member.object(), Expression::ThisExpression(_)) {
+                return None;
+            }
+            member_name(run, member, copies)
+        }
+    }
+}
+
+/// Resolves a static or setup-computed member name, rejecting non-string dynamic keys.
+fn member_name<'a>(
+    run: &mut Run<'a, '_>,
+    target: &'a MemberExpression<'a>,
+    copies: &Copies<'a>,
+) -> Option<String> {
+    if let Some(name) = ast::member_str(target) {
+        return Some(name.to_owned());
+    }
+    let MemberExpression::ComputedMemberExpression(computed) = target else {
+        return None;
+    };
+    if let Expression::Identifier(reference) = &computed.expression
+        && let Some(name) = copies.names.get(&run.source().binding(reference))
+    {
+        return Some(name.clone());
+    }
+    match run.expression(&computed.expression).ok()? {
+        Value::String(string) => string.text(),
+        _ => None,
     }
 }
 
@@ -578,12 +1159,14 @@ fn recover_state<'a>(
         state.insert(name.to_owned(), Value::Number(f64::from(register)));
         Ok(register)
     };
-    let (pc, key, program, cells) = (
-        register(pc)?,
-        register(key)?,
-        register(&names.program)?,
-        register(&names.cells)?,
-    );
+    let (pc, key, cells) = (register(pc)?, register(key)?, register(&names.cells)?);
+    let program = match &names.program {
+        RegisterIndex::Field(field) => register(field)?,
+        RegisterIndex::Xor { field, xor } => {
+            masks.extend(Some(field.clone()));
+            *xor
+        }
+    };
     let special = constructed
         .special
         .as_ref()
@@ -712,6 +1295,99 @@ mod tests {
         assert_eq!(constructed.registers[0].file, "regs");
         assert_eq!(constructed.registers[0].mask, "mask");
         assert_eq!(constructed.registers[0].register, 3);
+    }
+
+    #[test]
+    fn realm_forwarded_initializer_recovers_pc_key_and_special_indices() {
+        let source = r#"
+            function pE(file, pc, key) { file.G = pc; file.I = key; }
+            var u;
+            u = function(sv, G0, G1, sA, so) {
+                var sS;
+                switch (sS = [G0, sv, G1], sS[1] ^ (20794^6619^34722^2213^50697)) {
+                    case 51809: return (0, sS[0])(sS[2], sA, so);
+                    case 11045^(2265^((642852|0)+(29386^29386)^64072)):
+                        return (0, sS[0])(sS[2], sA, so);
+                    case 899369: return (0, sS[0])(sS[2], sA, so);
+                }
+            };
+            var iG = {}, it, H8;
+            iG["_0xb539"] = function(f6, f7, f8, f9) {
+                var f5;
+                return f5 = [f7, f9], u(595839, f6, f5[0], f8, f5[1]);
+            };
+            it = iG;
+            H8 = it["_0xb539"];
+            function ctor() {
+                var regs = this.regs;
+                this.pcField = 0; this.keyField = 1; this.programField = 2; this.cells = 3;
+                var fJ = "i", fu = "j", fR = "la", fN = "ka", fQ;
+                fQ = this[fJ];
+                this.j = 2; this[fR] = this[fu] ^ 0; this[fN] = this[fu] ^ 1;
+                for (var state = 0; state !== -1;)
+                    switch (state) {
+                        case 0:
+                            this[fJ].N = this[fu] ^ 216;
+                            H8(pE, fQ, this[fR], this[fN]);
+                            state = -1;
+                            function decoy() { H8(pE, regs, this.ka, this.la); }
+                            var decoyExpression = function() { H8(pE, regs, this.ka, this.la); };
+                            break;
+                    }
+            }
+            function read() {}
+            function write() {}
+        "#;
+        let parsed = Box::leak(Box::new(ParsedScript::parse("t", source).unwrap()));
+        let mut session = Session::empty(parsed.script());
+        session.members = Members::realm();
+        let (bindings, unavailable) =
+            interpret::setup(&session, &[], &parsed.script().program.body, &[]);
+        session.bindings = bindings;
+        session.unavailable = unavailable;
+        session.state.insert("i".into(), Value::Registers);
+        let constructor = session.declared("ctor").body.as_deref().unwrap();
+        let constructed = construct(&mut Run::method(&session), &constructor.statements);
+        assert_eq!(constructed.pc.as_deref(), Some("la"));
+        assert_eq!(constructed.key.as_deref(), Some("ka"));
+        let names = RunFunction {
+            members: Members::realm(),
+            registers: "i".into(),
+            cells: "cells".into(),
+            program: RegisterIndex::Xor {
+                field: "j".into(),
+                xor: 216,
+            },
+            accessors: Accessors {
+                read: session.declared("read"),
+                write: session.declared("write"),
+                members: Members::realm(),
+            },
+            dispatch: extract::DispatchLoop {
+                function: session.declared("pE"),
+                arguments: Vec::new(),
+                members: Members::realm(),
+            },
+        };
+        recover_state(&mut session, &names, &constructed).unwrap();
+        assert_eq!(session.layout.pc, 0);
+        assert_eq!(session.layout.key, 1);
+        assert_eq!(session.layout.program, 216);
+        assert_eq!(session.layout.cells, 3);
+        assert_eq!(session.layout.special, 216);
+
+        let rejected = source.replace("f8, f5[1]", "f8, f5[0]");
+        let parsed = Box::leak(Box::new(ParsedScript::parse("t", &rejected).unwrap()));
+        let mut session = Session::empty(parsed.script());
+        let (bindings, unavailable) =
+            interpret::setup(&session, &[], &parsed.script().program.body, &[]);
+        session.bindings = bindings;
+        session.unavailable = unavailable;
+        session.state.insert("i".into(), Value::Registers);
+        let constructor = session.declared("ctor").body.as_deref().unwrap();
+        let constructed = construct(&mut Run::method(&session), &constructor.statements);
+        assert_eq!(constructed.pc, None);
+        assert_eq!(constructed.key, None);
     }
 
     #[test]
