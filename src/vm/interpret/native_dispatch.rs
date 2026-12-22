@@ -59,6 +59,7 @@ function unmask(value, key, position) {
 }";
 
 /// A recognized opcode decoder and its constants.
+#[derive(Clone)]
 pub(crate) struct NativeDispatch<'ast> {
     mixer: Mix32,
     cache: Binding<'ast>,

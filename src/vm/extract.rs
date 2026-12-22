@@ -238,7 +238,7 @@ pub(super) struct RunFunction<'ast> {
     /// Fields containing the cells and program register indices.
     pub cells: String,
     pub program: RegisterIndex,
-    pub accessors: Accessors<'ast>,
+    pub accessors: Option<Accessors<'ast>>,
     pub dispatch: DispatchLoop<'ast>,
 }
 
@@ -873,7 +873,7 @@ pub(super) fn run_function<'a>(
         registers,
         cells,
         program,
-        accessors,
+        accessors: Some(accessors),
         dispatch: DispatchLoop {
             function,
             arguments,

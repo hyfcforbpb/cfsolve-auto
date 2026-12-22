@@ -11,7 +11,7 @@
 use crate::js;
 
 /// Field names used by one VM generation.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Members {
     realm: bool,
 }

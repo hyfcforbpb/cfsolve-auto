@@ -178,7 +178,15 @@ impl<'ast> Run<'ast, '_> {
                 None => return Err(unsupported("global member", key)),
             },
             Value::Cells => match (index.and_then(convert::position), name) {
-                (Some(index), _) => Value::Cell(index),
+                (Some(index), _) => match &self.session.captured_cells {
+                    Some(cells) => {
+                        let value = cells.get(&index).cloned().ok_or_else(|| {
+                            Stop::unsupported(&format!("captured cell {index} is missing"))
+                        })?;
+                        self.isolate(&value)
+                    }
+                    None => Value::Cell(index),
+                },
                 (None, Some(_)) => {
                     Value::symbolic(Term::Get(Box::new(Term::Cells), Box::new(key.expr())))
                 }
@@ -433,7 +441,11 @@ impl<'ast> Run<'ast, '_> {
             Member::PcIndex => Value::Number(f64::from(layout.pc)),
             Member::KeyIndex => Value::Number(f64::from(layout.key)),
             Member::SpecialIndex => Value::Number(f64::from(layout.special)),
-            Member::SpecialValue => Value::Undefined,
+            Member::SpecialValue => self
+                .session
+                .special_value
+                .clone()
+                .unwrap_or(Value::Undefined),
             Member::Values => Value::RegisterSlots(Slots::Values),
             Member::Tags => Value::RegisterSlots(Slots::Tags),
         }

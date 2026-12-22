@@ -382,6 +382,12 @@ impl<'ast, 'session> Run<'ast, 'session> {
             let value = run.isolate(value);
             run.registers.insert(*register, value);
         }
+        if let Some(tags) = &invocation.session.captured_tags {
+            for (register, tag) in tags {
+                let tag = run.isolate(tag);
+                run.tags.insert(*register, tag);
+            }
+        }
         run.start_at(invocation.pc, invocation.key);
         run.registers.extend(invocation.known.iter().cloned());
         run
@@ -653,6 +659,9 @@ impl<'ast, 'session> Run<'ast, 'session> {
 
     /// Materializes an immutable lexical function left unavailable by interrupted setup.
     fn unresolved_function(&mut self, binding: Binding<'ast>) -> Option<Value<'ast>> {
+        if self.session.captured {
+            return None;
+        }
         let Binding::Symbol(symbol) = binding else {
             return None;
         };

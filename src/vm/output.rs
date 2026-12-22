@@ -7,6 +7,7 @@ use std::fmt::{self, Display, Formatter};
 use std::iter;
 
 use oxc::syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// A constant determined by program bytes.
 #[derive(Clone, Debug, PartialEq)]
@@ -214,6 +215,35 @@ impl Position {
 pub struct CapturedEntry {
     pub position: Position,
     pub opcode: u8,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CapturedEntryWire {
+    pc: u32,
+    input_key: u8,
+    opcode: u8,
+}
+
+impl Serialize for CapturedEntry {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        CapturedEntryWire {
+            pc: self.position.pc,
+            input_key: self.position.key,
+            opcode: self.opcode,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for CapturedEntry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = CapturedEntryWire::deserialize(deserializer)?;
+        Ok(Self {
+            position: Position::new(wire.pc, wire.input_key),
+            opcode: wire.opcode,
+        })
+    }
 }
 
 impl Display for Position {

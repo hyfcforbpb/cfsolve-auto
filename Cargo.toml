@@ -12,6 +12,10 @@ autotests = false
 name = "solver_profile"
 required-features = ["internals"]
 
+[[example]]
+name = "captured_replay"
+required-features = ["internals"]
+
 # Without default features, the library is the solver alone: `Browser`, `Options`, `Outcome`
 # and `Error`. The tools in this repository use the rest.
 [features]

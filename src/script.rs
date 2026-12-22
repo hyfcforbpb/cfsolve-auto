@@ -1,14 +1,14 @@
 //! One parsed, deobfuscated iframe or orchestrator script shared across session extractors.
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail, ensure};
 use self_cell::self_cell;
 
 use crate::js::ast::{ParsedScript, Script};
-use crate::vm::{CapturedEntry, Definition, Listing, Machine, Position};
+use crate::vm::{CapturedDefinition, CapturedEntry, Definition, Listing, Machine, Position};
 
 /// The VM a script defines, or why recovery failed. Recovery runs with the parse because the
 /// definition borrows the tree; the error surfaces only when the VM is requested.
-struct Recovered<'a>(Result<Definition<'a>>);
+struct Recovered<'a>(Option<Result<Definition<'a>>>);
 
 self_cell!(
     struct Cell {
@@ -35,8 +35,17 @@ impl Source {
     pub fn try_new(text: &str) -> Result<Self> {
         let parsed = ParsedScript::parse("deobfuscated script", text)?;
         Ok(Self(Cell::new(parsed, |parsed| {
-            Recovered(Definition::from_script(parsed.script()))
+            Recovered(Some(Definition::from_script(parsed.script())))
         })))
+    }
+
+    /// Parses source for a captured definition without running static VM recovery.
+    ///
+    /// A captured-only source cannot create a legacy [`Machine`](crate::vm::Machine); use
+    /// [`Self::machine_from_captured`] with the capture bound to this exact parse.
+    pub fn try_new_captured(text: &str) -> Result<Self> {
+        let parsed = ParsedScript::parse("captured script", text)?;
+        Ok(Self(Cell::new(parsed, |_| Recovered(None))))
     }
 
     #[must_use]
@@ -47,9 +56,23 @@ impl Source {
     /// The VM the script defines, ready to decode one program.
     pub fn machine(&self) -> Result<Machine<'_>> {
         match &self.0.borrow_dependent().0 {
-            Ok(definition) => Machine::try_new(definition),
-            Err(error) => Err(anyhow!("{error:#}")),
+            Some(Ok(definition)) => Machine::try_new(definition),
+            Some(Err(error)) => Err(anyhow!("{error:#}")),
+            None => bail!("this source requires a captured definition"),
         }
+    }
+
+    /// Constructs from a capture whose AST nodes belong to this exact source parse.
+    pub fn machine_from_captured<'source>(
+        &'source self,
+        captured: &'source CapturedDefinition<'source>,
+        program: &[u8],
+    ) -> Result<Machine<'source>> {
+        ensure!(
+            captured.is_bound_to(self.script()),
+            "captured definition belongs to a different source parse"
+        );
+        Machine::from_captured(captured, program)
     }
 
     /// Disassembles `program` from its entry using [`Machine::disassemble`]. Probe analysis

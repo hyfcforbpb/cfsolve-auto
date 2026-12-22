@@ -20,7 +20,8 @@ use rustc_hash::FxBuildHasher;
 use super::interpret::Way;
 use super::machine::{Loaded, Machine};
 use super::output::{
-    CapturedEntry, Constant, Effect, Exit, Hidden, Instruction, Listing, Path, Position, Term,
+    CapturedEntry, Constant, Effect, Exit, Failure, Hidden, Instruction, Listing, Path, Position,
+    Term,
 };
 use super::value::Value;
 use super::{HashMap, convert, dataflow, encoded_strings, packed_names};
@@ -87,7 +88,11 @@ impl Machine<'_> {
         for &entry in entries {
             walk.enqueue(entry)?;
         }
-        let loaded = self.load(program);
+        let loaded = self.load(program).map_err(|cause| Failure {
+            pc: entry.pc,
+            key: entry.key,
+            cause,
+        })?;
         loop {
             while let Some(Position { pc, key }) = walk.queue.pop_front() {
                 match self.decode(&loaded, pc, key, &[]) {

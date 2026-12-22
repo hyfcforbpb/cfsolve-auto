@@ -10,6 +10,7 @@
 //! program counter under two dispatch keys stops disassembly, because a listing stores one
 //! instruction per counter.
 
+mod captured;
 mod convert;
 pub(crate) mod dataflow;
 mod disassemble;
@@ -24,6 +25,7 @@ mod registers;
 mod session;
 mod value;
 
+pub use captured::{CapturedDefinition, CapturedLayout, CapturedSession};
 pub use disassemble::catch_frame;
 pub(crate) use extract::{calls_runner, runner_name, runner_shape_summary};
 pub(crate) use interpret::key_factory;

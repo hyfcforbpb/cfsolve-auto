@@ -2,11 +2,14 @@
 
 use std::rc::Rc;
 
+use anyhow::ensure;
 use anyhow::{Context, Result};
 use oxc::ast::ast::{Class, Function, FunctionBody, Statement};
 use oxc::semantic::SymbolId;
+use sha2::{Digest, Sha256};
 
 use super::HashMap;
+use super::captured::CapturedDefinition;
 use super::dispatch::{Decoded, Dispatch};
 use super::extract::{self, RunFunction};
 use super::interpret::{self, Decrypted, Invocation, MAXIMUM_PATHS, NativeDispatch, Way};
@@ -31,7 +34,7 @@ pub struct Definition<'a> {
         crate::js::ast::Binding<'a>,
         &'a oxc::ast::ast::Expression<'a>,
     )>,
-    dispatch: Dispatch<'a>,
+    pub(super) dispatch: Dispatch<'a>,
 }
 
 impl<'a> Definition<'a> {
@@ -66,6 +69,10 @@ pub struct Machine<'definition> {
     pub(super) session: Session<'definition>,
     /// The opcode decoder, run natively, if it has the recognized shape.
     pub(super) native_dispatch: Option<NativeDispatch<'definition>>,
+    /// The only program a captured machine may decode.
+    captured_program: Option<[u8; 32]>,
+    /// The only position whose captured register/tag/cell state may be used.
+    captured_position: Option<Position>,
 }
 
 /// A program, with the instance fields the constructor derives from it and the strings
@@ -90,15 +97,92 @@ impl<'definition> Machine<'definition> {
             definition,
             session,
             native_dispatch,
+            captured_program: None,
+            captured_position: None,
         })
     }
 
-    pub(super) fn load<'program>(&self, program: &'program [u8]) -> Loaded<'program, 'definition> {
-        Loaded {
+    /// Constructs a machine from one source-bound definition and atomic runtime capture.
+    ///
+    /// This path never invokes static extraction, setup evaluation, constructor-state recovery,
+    /// or native recognizers. The captured entry is executed once to prove its opcode before the
+    /// machine is returned.
+    pub fn from_captured(
+        captured: &'definition CapturedDefinition<'definition>,
+        program: &[u8],
+    ) -> Result<Self> {
+        let definition = &captured.definition;
+        ensure!(
+            Sha256::digest(definition.script.source.as_bytes()).as_slice()
+                == captured.source_sha256,
+            "captured source hash does not match the captured definition"
+        );
+        ensure!(
+            Sha256::digest(program).as_slice() == captured.program_sha256,
+            "program does not match the captured program hash"
+        );
+        ensure!(
+            captured.entry.position == definition.entry,
+            "captured entry position disagrees with the captured definition entry"
+        );
+        ensure!(
+            captured
+                .session
+                .handlers
+                .contains_key(&captured.entry.opcode),
+            "captured entry opcode {} has no captured handler",
+            captured.entry.opcode
+        );
+        let session = Session::from_captured(definition, &captured.session)?;
+        let Position { pc, key } = captured.entry.position;
+        if let Some(native) = &captured.native_dispatch {
+            let expected = definition
+                .dispatch
+                .decode(&session, program, pc, key)
+                .map_err(|reason| anyhow::anyhow!(reason))
+                .context("validating the captured dispatch interpreter")?;
+            let actual = native
+                .decode(&session, program, pc, key)
+                .context("captured native dispatch cannot decode the captured entry")?;
+            ensure!(
+                actual == expected,
+                "captured native dispatch disagrees with interpreted decoding at {pc}:{key}"
+            );
+        }
+        let machine = Self {
+            definition,
+            session,
+            native_dispatch: captured.native_dispatch.clone(),
+            captured_program: Some(captured.program_sha256),
+            captured_position: Some(captured.entry.position),
+        };
+        let instruction = machine.instruction(program, pc, key)?;
+        ensure!(
+            instruction.opcode == captured.entry.opcode,
+            "captured entry opcode {} does not match decoded opcode {} at pc {pc} under key {key}",
+            captured.entry.opcode,
+            instruction.opcode
+        );
+        Ok(machine)
+    }
+
+    pub(super) fn load<'program>(
+        &self,
+        program: &'program [u8],
+    ) -> Result<Loaded<'program, 'definition>, Cause> {
+        if self
+            .captured_program
+            .is_some_and(|expected| Sha256::digest(program).as_slice() != expected)
+        {
+            return Err(Cause::Undecoded {
+                reason: "program does not match the captured program".into(),
+            });
+        }
+        Ok(Loaded {
             program,
             fields: self.session.constructed(program),
             decrypted: Rc::default(),
-        }
+        })
     }
 
     /// Where the program runner starts a program.
@@ -108,7 +192,10 @@ impl<'definition> Machine<'definition> {
     }
 
     pub fn instruction(&self, program: &[u8], pc: u32, key: u8) -> Result<Instruction, Failure> {
-        self.decode(&self.load(program), pc, key, &[])
+        let loaded = self
+            .load(program)
+            .map_err(|cause| Failure { pc, key, cause })?;
+        self.decode(&loaded, pc, key, &[])
     }
 
     pub(super) fn decode(
@@ -140,6 +227,14 @@ impl<'definition> Machine<'definition> {
         known: &[(u8, Value<'definition>)],
     ) -> Result<(u8, Vec<Way<'definition>>), Failure> {
         let fail = |cause| Failure { pc, key, cause };
+        if self
+            .captured_position
+            .is_some_and(|captured| captured != Position::new(pc, key))
+        {
+            return Err(fail(Cause::Undecoded {
+                reason: "captured state is only valid at its captured entry position".into(),
+            }));
+        }
         if pc as usize >= loaded.program.len() {
             return Err(fail(Cause::PastEnd));
         }

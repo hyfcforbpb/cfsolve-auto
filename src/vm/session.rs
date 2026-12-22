@@ -19,6 +19,7 @@ use oxc::semantic::SymbolId;
 use oxc::span::GetSpan;
 use oxc::syntax::operator::{AssignmentOperator, BinaryOperator};
 
+use super::captured::CapturedSession;
 use super::extract::{self, Accessors, RegisterIndex, RunFunction};
 use super::interpret::{self, Branching, Frozen, Intrinsics, Plans, Run, Spare, StringDecoder};
 use super::machine::Definition;
@@ -31,6 +32,8 @@ use crate::js::ast::{self, Binding, Script};
 pub(crate) struct Session<'ast> {
     /// The script defining the VM, which resolves its bindings.
     pub script: Script<'ast>,
+    /// Whether observations are authoritative and static alias rescue is forbidden.
+    pub captured: bool,
     pub members: Members,
     /// Functions declared beside the class: handlers and their helpers.
     pub functions: HashMap<SymbolId, &'ast Function<'ast>>,
@@ -51,8 +54,14 @@ pub(crate) struct Session<'ast> {
     pub layout: Layout,
     /// Handler state: registers, register mask, and state-register indices.
     pub state: HashMap<String, Value<'ast>>,
+    /// Concrete `i.C` captured beside the special register index.
+    pub special_value: Option<Value<'ast>>,
     /// Initial register stacks created by the constructor for handler execution.
     pub initial: Vec<(u8, Value<'ast>)>,
+    /// Decoded register tags captured with the initial register values.
+    pub captured_tags: Option<HashMap<u8, Value<'ast>>>,
+    /// Concrete closure cells captured at the entry. `None` retains symbolic legacy cells.
+    pub captured_cells: Option<HashMap<u32, Value<'ast>>>,
     /// Function used to decrypt string records stored in registers.
     pub record_decoder: Option<&'ast Function<'ast>>,
     /// The register file's reader and writer, which the run function calls.
@@ -69,10 +78,15 @@ pub(crate) struct Session<'ast> {
     /// comparisons use.
     pub fields: HashMap<String, Value<'ast>>,
     /// The constructor's statements.
-    constructor: &'ast [Statement<'ast>],
+    constructor: Construction<'ast>,
     pub handlers: HashMap<u8, Handler<'ast>>,
     /// Where the program runner starts a program.
     pub entry: Position,
+}
+
+enum Construction<'ast> {
+    Evaluate(&'ast [Statement<'ast>]),
+    Captured(HashMap<String, Value<'ast>>),
 }
 
 /// One opcode's handler and the constants its dispatch case passes after the machine.
@@ -116,7 +130,10 @@ impl<'ast> Session<'ast> {
         } = definition;
         let constructor = extract::constructor(class)?;
         let handlers = extract::handlers(script, functions, &run.dispatch)?;
-        let record_decoder = extract::record_decoder(script, run.accessors.read)
+        let accessors = run
+            .accessors
+            .context("the run function has no generic register accessors")?;
+        let record_decoder = extract::record_decoder(script, accessors.read)
             .and_then(|symbol| functions.get(&symbol).copied());
         let mut session = Self {
             members: run.members,
@@ -124,7 +141,7 @@ impl<'ast> Session<'ast> {
             handlers,
             entry,
             record_decoder,
-            accessors: Some(run.accessors),
+            accessors: Some(accessors),
             ..Self::unevaluated(script, constructor)
         };
         (session.bindings, session.unavailable) =
@@ -147,6 +164,189 @@ impl<'ast> Session<'ast> {
         Ok(session)
     }
 
+    /// Builds a session entirely from one captured runtime snapshot.
+    ///
+    /// This deliberately shares no setup or recovery path with [`Self::try_new`]. All semantic
+    /// values come from `captured`; only interpreter caches start empty.
+    pub(super) fn from_captured(
+        definition: &Definition<'ast>,
+        captured: &CapturedSession<'ast>,
+    ) -> Result<Self> {
+        let run = &definition.run;
+        ensure!(captured.members == run.members, "captured register member layouts disagree");
+        match (captured.accessors, run.accessors) {
+            (Some(captured), Some(run)) => ensure!(
+                captured.members == run.members
+                    && std::ptr::eq(captured.read, run.read)
+                    && std::ptr::eq(captured.write, run.write),
+                "captured accessors do not belong to the captured run function"
+            ),
+            (None, None) => ensure!(
+                captured.writer.is_some(),
+                "captured no-reader session has no writer role"
+            ),
+            _ => bail!("captured generic-reader modes disagree"),
+        }
+        let layout = &captured.layout;
+        let state_registers = [layout.pc, layout.key, layout.program, layout.cells];
+        ensure!(
+            (1..state_registers.len())
+                .all(|index| { !state_registers[..index].contains(&state_registers[index]) }),
+            "captured pc, key, program, and cells registers must be distinct"
+        );
+        if let Some(special) = layout.special {
+            ensure!(
+                !state_registers.contains(&special),
+                "captured special register must be distinct from the state registers"
+            );
+        }
+        ensure!(
+            !run.members.is_realm() || layout.special.is_some(),
+            "captured realm layout has no special register"
+        );
+        ensure!(
+            layout.special.is_some() == layout.special_field.is_some(),
+            "captured special register and its state field must both be present"
+        );
+
+        let state_register = |field: &str| -> Result<u8> {
+            let value = captured
+                .state
+                .get(field)
+                .with_context(|| format!("captured state has no this.{field}"))?;
+            let Value::Number(number) = value else {
+                bail!("captured this.{field} is not a register number");
+            };
+            convert::byte(*number)
+                .with_context(|| format!("captured this.{field} is not a byte register"))
+        };
+        ensure!(
+            state_register(&layout.pc_field)? == layout.pc,
+            "captured pc register disagrees with this.{}",
+            layout.pc_field
+        );
+        ensure!(
+            state_register(&layout.key_field)? == layout.key,
+            "captured key register disagrees with this.{}",
+            layout.key_field
+        );
+        ensure!(
+            state_register(&run.cells)? == layout.cells,
+            "captured cells register disagrees with this.{}",
+            run.cells
+        );
+        match &run.program {
+            RegisterIndex::Field(field) => ensure!(
+                state_register(field)? == layout.program,
+                "captured program register disagrees with this.{field}"
+            ),
+            RegisterIndex::Xor { field, xor } => {
+                ensure!(
+                    layout.program == *xor,
+                    "captured program register disagrees with the captured run layout"
+                );
+                ensure!(
+                    layout.mask_field.as_deref() == Some(field.as_str()),
+                    "captured program mask field is missing or inconsistent"
+                );
+            }
+        }
+        if let Some(mask) = &layout.mask_field {
+            ensure!(
+                state_register(mask)? == 0,
+                "captured register mask this.{mask} is not zero"
+            );
+        }
+        if let (Some(field), Some(special)) = (&layout.special_field, layout.special) {
+            let value = captured
+                .register_fields
+                .get(field)
+                .with_context(|| format!("captured register file has no i.{field}"))?;
+            let Value::Number(number) = value else {
+                bail!("captured register-file i.{field} is not a register number");
+            };
+            ensure!(
+                convert::byte(*number).with_context(|| {
+                    format!("captured register-file i.{field} is not a byte register")
+                })? == special,
+                "captured special register disagrees with register-file i.{field}"
+            );
+        }
+        ensure!(
+            captured
+                .state
+                .get(&run.registers)
+                .is_some_and(|value| matches!(value, Value::Registers)),
+            "captured state has no register file this.{}",
+            run.registers
+        );
+        ensure!(
+            captured
+                .state
+                .values()
+                .filter(|value| matches!(value, Value::Registers))
+                .count()
+                == 1,
+            "captured state must contain exactly one register file"
+        );
+
+        let mut registers = HashMap::default();
+        for (register, value) in &captured.registers {
+            ensure!(
+                !state_registers.contains(register),
+                "captured initial register {register} aliases a state register"
+            );
+            ensure!(
+                registers.insert(*register, value.clone()).is_none(),
+                "captured register {register} has multiple values"
+            );
+            ensure!(
+                captured.tags.contains_key(register),
+                "captured register {register} has no tag"
+            );
+        }
+        for (register, tag) in &captured.tags {
+            ensure!(
+                matches!(tag, Value::Number(number) if number.is_finite()),
+                "captured tag for register {register} is not a finite number"
+            );
+        }
+
+        let mut session = Self {
+            script: definition.script,
+            members: captured.members,
+            functions: definition.functions.clone(),
+            handlers: captured.handlers.clone(),
+            entry: definition.entry,
+            record_decoder: captured.record_decoder,
+            accessors: captured.accessors,
+            layout: Layout {
+                pc: layout.pc,
+                key: layout.key,
+                program: layout.program,
+                cells: layout.cells,
+                special: layout.special.unwrap_or(0),
+            },
+            state: captured.state.clone(),
+            special_value: captured.special_value.clone(),
+            initial: captured.registers.clone(),
+            captured_tags: Some(captured.tags.clone()),
+            captured_cells: Some(captured.cells.clone()),
+            bindings: captured.bindings.clone(),
+            unavailable: captured.unavailable.clone(),
+            fields: captured.fields.clone(),
+            constructor: Construction::Captured(captured.constructed_fields.clone()),
+            intrinsics: Intrinsics::default(),
+            string_decoder: None,
+            program_key: captured.program_key.clone(),
+            symbol_fields: captured.symbol_fields.clone(),
+            ..Self::unevaluated(definition.script, &[])
+        };
+        session.captured = true;
+        session.frozen = Frozen::of(&session.bindings);
+        Ok(session)
+    }
+
     /// Creates a session with no VM bindings or constructor state for isolated source evaluation.
     pub(in crate::vm) fn isolated(script: Script<'ast>) -> Self {
         Self::unevaluated(script, &[])
@@ -155,6 +355,7 @@ impl<'ast> Session<'ast> {
     fn unevaluated(script: Script<'ast>, constructor: &'ast [Statement<'ast>]) -> Self {
         Self {
             script,
+            captured: false,
             members: Members::default(),
             functions: HashMap::default(),
             function_values: RefCell::default(),
@@ -166,15 +367,18 @@ impl<'ast> Session<'ast> {
             unavailable: HashMap::default(),
             layout: Layout::default(),
             state: HashMap::default(),
+            special_value: None,
             program_key: None,
             symbol_fields: Vec::new(),
             initial: Vec::new(),
+            captured_tags: None,
+            captured_cells: None,
             record_decoder: None,
             accessors: None,
             intrinsics: Intrinsics::default(),
             string_decoder: None,
             fields: HashMap::default(),
-            constructor,
+            constructor: Construction::Evaluate(constructor),
             handlers: HashMap::default(),
             entry: Position::new(0, 0),
         }
@@ -183,7 +387,12 @@ impl<'ast> Session<'ast> {
     /// Evaluates the constructor fields for `program`, including program-dependent data such as
     /// its string table.
     pub(super) fn constructed(&self, program: &[u8]) -> HashMap<String, Value<'ast>> {
-        concrete(construct(&mut Run::constructor(self, program), self.constructor).fields)
+        match &self.constructor {
+            Construction::Evaluate(constructor) => {
+                concrete(construct(&mut Run::constructor(self, program), constructor).fields)
+            }
+            Construction::Captured(fields) => fields.clone(),
+        }
     }
 
     /// The function declared beside the class that `binding` refers to.
@@ -1516,11 +1725,11 @@ mod tests {
                 field: "j".into(),
                 xor: 216,
             },
-            accessors: Accessors {
+            accessors: Some(Accessors {
                 read: session.declared("read"),
                 write: session.declared("write"),
                 members: Members::realm(),
-            },
+            }),
             dispatch: extract::DispatchLoop {
                 function: session.declared("pE"),
                 arguments: Vec::new(),
