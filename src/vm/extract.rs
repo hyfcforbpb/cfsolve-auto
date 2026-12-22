@@ -282,12 +282,67 @@ impl DispatchLoop<'_> {
     }
 }
 
+/// Positions of dispatch parameters read as `parameter[index]`. Literal properties, including the
+/// array-dispatch guard's `parameter["length"]`, are not program-byte reads. Nested functions have
+/// their own parameters and are deliberately not traversed.
+fn byte_read_arguments(script: Script<'_>, function: &Function<'_>) -> Vec<usize> {
+    struct ByteReads<'a> {
+        script: Script<'a>,
+        parameters: Vec<SymbolId>,
+        found: Vec<usize>,
+    }
+
+    impl<'a> Visit<'a> for ByteReads<'a> {
+        fn visit_expression(&mut self, expression: &Expression<'a>) {
+            if let Expression::ComputedMemberExpression(member) = expression
+                && !matches!(
+                    member.expression.without_parentheses(),
+                    Expression::StringLiteral(_)
+                )
+                && let Expression::Identifier(object) = member.object.without_parentheses()
+                && let Some(symbol) = self.script.symbol(object)
+                && let Some(position) = self
+                    .parameters
+                    .iter()
+                    .position(|parameter| *parameter == symbol)
+                && !self.found.contains(&position)
+            {
+                self.found.push(position);
+            }
+            walk::walk_expression(self, expression);
+        }
+
+        fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
+
+        fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+    }
+
+    let Some(parameters) = parameters(&function.params) else {
+        return Vec::new();
+    };
+    let mut reads = ByteReads {
+        script,
+        parameters: parameters
+            .into_iter()
+            .map(|parameter| parameter.symbol_id())
+            .collect(),
+        found: Vec::new(),
+    };
+    if let Some(body) = function.body.as_deref() {
+        reads.visit_function_body(body);
+    }
+    reads.found.sort_unstable();
+    reads.found
+}
+
 /// The locals of the run function and what they hold.
 struct Locals<'a> {
     script: Script<'a>,
     /// The parameter receiving the machine.
     machine: SymbolId,
     sources: HashMap<Binding<'a>, Source>,
+    /// Loads that replace a field index with the value read from that same index.
+    self_reads: Vec<RegisterIndex>,
 }
 
 /// Visits run-body expression statements in source order through control-flow containers. Nested
@@ -662,6 +717,7 @@ pub(super) fn run_function<'a>(
         script,
         machine,
         sources,
+        self_reads: Vec::new(),
     };
     let mut cells = None;
     let mut loaded = Vec::new();
@@ -717,13 +773,31 @@ pub(super) fn run_function<'a>(
     });
     loaded.sort();
     loaded.dedup();
-    let [(_, program, read)] = &loaded[..] else {
-        bail!(
+    let mut self_reads = locals.self_reads.clone();
+    self_reads.sort();
+    self_reads.dedup();
+    let (program, read) = match (&self_reads[..], &loaded[..]) {
+        ([program], _) => {
+            let mut matching = loaded.iter().filter(|(_, index, _)| index == program);
+            let (_, _, read) = matching
+                .next()
+                .context("the self-refreshing program load is missing")?;
+            ensure!(
+                matching.next().is_none(),
+                "the program field has multiple register readers"
+            );
+            (program.clone(), *read)
+        }
+        ([], [(_, program, read)]) => (program.clone(), *read),
+        ([], _) => bail!(
             "the run function loads {} registers besides its arguments",
             loaded.len()
-        );
+        ),
+        (self_reads, _) => bail!(
+            "the run function has {} self-refreshing program loads",
+            self_reads.len()
+        ),
     };
-    let program = program.clone();
     let declared = |symbol: SymbolId, what: &str| {
         functions
             .get(&symbol)
@@ -731,7 +805,7 @@ pub(super) fn run_function<'a>(
             .with_context(|| format!("the register {what} is not declared beside the VM class"))
     };
     let mut accessors = Accessors {
-        read: declared(*read, "reader")?,
+        read: declared(read, "reader")?,
         write: declared(write, "writer")?,
         members: Members::default(),
     };
@@ -755,7 +829,7 @@ pub(super) fn run_function<'a>(
         .with_context(|| {
             format!("the run function calls no dispatch loop with the machine; {shapes}")
         })?;
-    let arguments = call
+    let arguments: Vec<Argument> = call
         .arguments
         .iter()
         .map(|argument| match ast::argument_expression(argument) {
@@ -770,6 +844,24 @@ pub(super) fn run_function<'a>(
             _ => Argument::Other,
         })
         .collect();
+    for position in byte_read_arguments(script, function) {
+        if arguments.get(position) == Some(&Argument::Registers) {
+            continue;
+        }
+        let unloaded_field = call.arguments.get(position).is_some_and(|argument| {
+            let Expression::Identifier(name) = ast::argument_expression(argument) else {
+                return false;
+            };
+            matches!(
+                locals.sources.get(&script.binding(name)),
+                Some(Source::Field(_))
+            )
+        });
+        ensure!(
+            !unloaded_field,
+            "dispatch byte-read argument {position} does not receive the selected program"
+        );
+    }
     let members = if indexed_dispatch(script, function).is_some() {
         Members::realm()
     } else {
@@ -1567,9 +1659,21 @@ impl<'a> Locals<'a> {
             Expression::AssignmentExpression(assignment)
                 if assignment.operator == AssignmentOperator::Assign =>
             {
+                let previous = match &assignment.left {
+                    AssignmentTarget::AssignmentTargetIdentifier(name) => {
+                        self.sources.get(&self.script.binding(name)).cloned()
+                    }
+                    _ => None,
+                };
                 let value = self.field_copies(&assignment.right);
                 if let AssignmentTarget::AssignmentTargetIdentifier(name) = &assignment.left {
                     let binding = self.script.binding(name);
+                    if let (Some(Source::Field(field)), Some(Source::Register { index, .. })) =
+                        (&previous, &value)
+                        && *index == RegisterIndex::Field(field.clone())
+                    {
+                        self.self_reads.push(index.clone());
+                    }
                     match &value {
                         Some(value) => self.sources.insert(binding, value.clone()),
                         None => self.sources.remove(&binding),
@@ -1584,7 +1688,16 @@ impl<'a> Locals<'a> {
                 }
                 value
             }
-            Expression::CallExpression(_) => self.register_read_wrapper(expression),
+            Expression::CallExpression(_) => self.register_read_wrapper(expression).or_else(|| {
+                let (callee, _) = ast::direct_call(expression)?;
+                if matches!(
+                    self.sources.get(&self.script.binding(callee)),
+                    Some(Source::Alias(_))
+                ) {
+                    return None;
+                }
+                self.source(expression)
+            }),
             Expression::BinaryExpression(binary) if binary.operator == BinaryOperator::BitwiseXOR => {
                 let Some(Source::Field(field)) = self.source(&binary.left) else {
                     return None;
@@ -5755,6 +5868,155 @@ mod tests {
                 "unknown register-index input must be rejected: {before} -> {after}"
             );
         }
+    }
+
+    fn real_pi_shape_source() -> &'static str {
+        r#"
+            var pk;
+            O._helper = (function() {
+            pk = O._realmRunner = (function(realm, bridge, names) {
+                return (function() {
+                    var _0x38df2b = (a=>a).length + 909940092;
+                    var handlers;
+                    handlers = [noop];
+                    var other = {};
+                    other["_0x42f6f1"] = function() { return 999; };
+                    var is = {};
+                    is["_0x42f6f1"] = function(f5, f6) {
+                        return P(595839, f5, f6);
+                    };
+                    var iO = is;
+                    var P = function(so, sS, sA) {
+                        switch (495 ^ so) {
+                            case 51809: return sS(sA);
+                            case 595600: return sS(sA);
+                            case 899369: return sS(sA);
+                        }
+                    };
+                    var interrupted = delete 0, H3 = iO["_0x42f6f1"];
+                    function noop(m) {}
+                    class M {
+                        constructor() {
+                            this.i = [];
+                            this.o = 3;
+                            this.j = 120;
+                            this.da = this.j ^ 83;
+                            this.pc = 0;
+                            this.key = 1;
+                            var registers = this.i;
+                            registers.G = this.pc;
+                            registers.I = this.key;
+                            registers.N = this.j ^ 216;
+                        }
+                    }
+                    function cells(m) { return []; }
+                    var e;
+                    e = function(sv, sA, so, G0) {
+                        var sS;
+                        switch (sS = [sv, G0], 495 ^ sS[0]) {
+                            case 51809: return sA(so, sS[55711^(50191^(5476^~-2294))]);
+                            case 595600: return sA(so, sS[54058^(28902^(~-47207^7083))]);
+                            case 899369: return sA(so, sS[1]);
+                        }
+                    };
+                    function gbb(hbb, oab, pab, qab, rab) {
+                        var registers, cellIndex, Pab, third, Nab, Qab, Tab, Vab;
+                        registers = oab.i;
+                        cellIndex = oab.o;
+                        Nab = oab.j;
+                        Pab = oab.da;
+                        Tab = () => {
+                            Qab = Nab ^ (909940133 ^ _0x38df2b),
+                            third = e(899270, read, registers, Qab);
+                        };
+                        Vab = () => { Pab = read(registers, Pab); };
+                        write(registers, cellIndex, rab);
+                        (0, Tab)();
+                        (0, Vab)();
+                        return pi(oab, registers, third, Pab);
+                    }
+                    function Bj(registers) { return registers.v; }
+                    function read(registers, index) {}
+                    function write(registers, index, value) {}
+                    function pi(fP, f6, fQ, f8) {
+                        var f5;
+                        for (f5 = [void 0, void 0]; fQ["length"] === 0;) {
+                            f5[0] = H3(Bj, f6);
+                            f5[0] = f8[f5[0]];
+                            (0, handlers[f5[0]])(fP);
+                        }
+                    }
+                    function start(p, g, r, b, extra) {
+                        var f6 = [];
+                        f6[0] = new M(p, g, r, b);
+                        f6[0].extra = extra;
+                        try {
+                            let result = b[29](f6[0].S, () => gbb(
+                                0x10 ^ 0x10, f6[0], 0, null, cells(f6[0])));
+                            return result;
+                        } finally {}
+                    }
+                    return function(r, b) {
+                        return function(p, g) {
+                            return start(p, g, r, b, null);
+                        };
+                    };
+                })()(realm, bridge);
+            })(realm, bridge, names);
+            return {};
+            })();
+        "#
+    }
+
+    #[test]
+    fn real_pi_shape_uses_da_program_and_resolves_unavailable_h3() {
+        let source = real_pi_shape_source();
+        let parsed = ParsedScript::parse("t", source).expect("test script must parse");
+        let definition = crate::vm::Definition::from_script(parsed.script())
+            .expect("the real pi argument shape must produce a definition");
+        assert_eq!(definition.entry, Position::new(0, 0));
+        assert_eq!(definition.run.program, RegisterIndex::Field("da".into()));
+        assert_ne!(
+            definition.run.program,
+            RegisterIndex::Xor {
+                field: "j".into(),
+                xor: 216,
+            },
+            "the third argument's Qab read must not become the program layout fallback"
+        );
+        assert_eq!(
+            definition.run.dispatch.arguments,
+            [
+                Argument::Machine,
+                Argument::Registers,
+                Argument::Other,
+                Argument::Program,
+            ]
+        );
+
+        let machine = crate::vm::Machine::try_new(&definition)
+            .expect("the real pi/H3 shape must construct its machine");
+        assert_eq!(machine.session.layout.program, 83);
+        let instruction = machine
+            .instruction(&[0], definition.entry.pc, definition.entry.key)
+            .expect("H3 must forward Bj and the fourth argument must supply program bytes");
+        assert_eq!(instruction.opcode, 0);
+        assert_eq!(instruction.paths.len(), 1);
+    }
+
+    #[test]
+    fn real_pi_shape_without_da_self_read_rejects_qab_fallback() {
+        let rejected = real_pi_shape_source().replace("(0, Vab)();", "");
+        let parsed = ParsedScript::parse("t", &rejected).expect("decoy script must parse");
+        let error = crate::vm::Definition::from_script(parsed.script())
+            .err()
+            .expect("without the direct Pab self-read, Qab must not become the program fallback");
+        assert!(
+            error
+                .to_string()
+                .contains("dispatch byte-read argument 3 does not receive the selected program"),
+            "unexpected rejection: {error:#}"
+        );
     }
 
     #[test]
