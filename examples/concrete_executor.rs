@@ -256,28 +256,22 @@ fn usage() -> Stage {
 struct NativeMachine<'a>(Machine<'a>);
 
 trait InstructionMachine {
-    fn instruction(
-        &mut self,
-        program: &[u8],
-        pc: u32,
-        key: u8,
-    ) -> Result<Instruction, Cause>;
+    fn instruction(&mut self, program: &[u8], pc: u32, key: u8) -> Result<Instruction, Cause>;
 }
 
 impl InstructionMachine for NativeMachine<'_> {
-    fn instruction(
-        &mut self,
-        program: &[u8],
-        pc: u32,
-        key: u8,
-    ) -> Result<Instruction, Cause> {
+    fn instruction(&mut self, program: &[u8], pc: u32, key: u8) -> Result<Instruction, Cause> {
         self.0
             .instruction(program, pc, key)
             .map_err(|failure| failure.cause)
     }
 }
 
-type ExecutionOutcome = (Vec<StepSummary>, Option<FirstUnsupported>, Option<BudgetExceeded>);
+type ExecutionOutcome = (
+    Vec<StepSummary>,
+    Option<FirstUnsupported>,
+    Option<BudgetExceeded>,
+);
 
 fn walk_bounded(
     machine: &mut impl InstructionMachine,
@@ -340,9 +334,12 @@ fn summarize_step(
     let (exit, next_pc, next_key, unfollowed_reason_kind) = match instruction.paths.first() {
         Some(Path { exit, .. }) => match exit {
             Exit::Next { pc, key } => ("next", Some(*pc), Some(*key), None),
-            Exit::Unfollowed { pc, key, reason } => {
-                ("unfollowed", Some(*pc), Some(*key), Some(categorize_reason(reason)))
-            }
+            Exit::Unfollowed { pc, key, reason } => (
+                "unfollowed",
+                Some(*pc),
+                Some(*key),
+                Some(categorize_reason(reason)),
+            ),
             Exit::Return => ("return", None, None, None),
             Exit::Throw => ("throw", None, None, None),
         },
@@ -399,10 +396,12 @@ fn categorize_reason(reason: &str) -> &'static str {
 }
 
 fn shared_continuation(paths: &[Path]) -> Option<Position> {
-    let [Path {
-        exit: Exit::Next { pc, key },
-        ..
-    }] = paths
+    let [
+        Path {
+            exit: Exit::Next { pc, key },
+            ..
+        },
+    ] = paths
     else {
         return None;
     };
@@ -436,10 +435,7 @@ fn parse_time_budget(argument: Option<&str>) -> std::result::Result<std::time::D
     }
 }
 
-fn validate_artifacts(
-    script: &[u8],
-    snapshot: &Snapshot,
-) -> std::result::Result<Vec<u8>, Stage> {
+fn validate_artifacts(script: &[u8], snapshot: &Snapshot) -> std::result::Result<Vec<u8>, Stage> {
     let source_hash = format!("{:x}", Sha256::digest(script));
     if source_hash != snapshot.artifact.sha256 {
         return Err(Stage::SourceHash);
@@ -505,10 +501,7 @@ fn machine_failure(snapshot: &Snapshot, error: anyhow::Error) -> (Stage, Failure
 }
 
 fn instruction_failure(pc: u32, key: u8, cause: Cause) -> (Stage, FailureSummary) {
-    (
-        Stage::Instruction,
-        failure_summary(pc, key, cause),
-    )
+    (Stage::Instruction, failure_summary(pc, key, cause))
 }
 
 fn failure_summary(pc: u32, key: u8, cause: Cause) -> FailureSummary {
@@ -776,6 +769,30 @@ mod tests {
     }
 
     #[test]
+    fn bounded_walk_executes_entry_before_reporting_first_decoded_step() {
+        let mut machine = SyntheticMachine::new(vec![synthetic_instruction(1, 62, 43, 6, 210)]);
+        let (steps, first_unsupported, budget_exceeded) = walk_bounded(
+            &mut machine,
+            &[0],
+            Position::new(0, 0),
+            1,
+            std::time::Duration::from_secs(30),
+            43,
+        )
+        .expect("synthetic instruction executes");
+
+        assert_eq!(machine.calls, vec![(0, 0)]);
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].pc, 1);
+        assert_eq!(steps[0].key, 62);
+        assert_eq!(steps[0].opcode, 43);
+        assert_eq!(steps[0].next_pc, Some(6));
+        assert_eq!(steps[0].next_key, Some(210));
+        assert!(first_unsupported.is_none());
+        assert!(budget_exceeded.is_none());
+    }
+
+    #[test]
     fn instruction_limit_is_bounded() {
         assert_eq!(parse_instruction_limit(None), Ok(DEFAULT_INSTRUCTIONS));
         assert_eq!(parse_instruction_limit(Some("256")), Ok(256));
@@ -852,6 +869,51 @@ mod tests {
         };
 
         assert_eq!(find_unfollowed_reason_kind(&instruction), None);
+    }
+
+    fn synthetic_instruction(
+        pc: u32,
+        key: u8,
+        opcode: u8,
+        next_pc: u32,
+        next_key: u8,
+    ) -> Instruction {
+        Instruction {
+            pc,
+            key,
+            opcode,
+            paths: vec![Path {
+                conditions: vec![],
+                effects: vec![],
+                exit: Exit::Next {
+                    pc: next_pc,
+                    key: next_key,
+                },
+            }],
+        }
+    }
+
+    struct SyntheticMachine {
+        instructions: std::collections::VecDeque<Instruction>,
+        calls: Vec<(u32, u8)>,
+    }
+
+    impl SyntheticMachine {
+        fn new(instructions: Vec<Instruction>) -> Self {
+            Self {
+                instructions: instructions.into(),
+                calls: vec![],
+            }
+        }
+    }
+
+    impl InstructionMachine for SyntheticMachine {
+        fn instruction(&mut self, _program: &[u8], pc: u32, key: u8) -> Result<Instruction, Cause> {
+            self.calls.push((pc, key));
+            self.instructions.pop_front().ok_or(Cause::Undecoded {
+                reason: "synthetic queue exhausted".into(),
+            })
+        }
     }
 
     fn synthetic_snapshot() -> Snapshot {

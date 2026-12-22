@@ -26,13 +26,17 @@ input never yields ``MATCH``:
 
 Verdicts:
 
-* ``MATCH``                — native entry key and first opcode both agree with Chrome.
+* ``MATCH``                — legacy VM-only evidence: native entry key and first
+  opcode agree, with no payload contract on either side.
 * ``ENTRY_DIVERGENCE``     — native entry key differs from ``gbb_entry.pab_initial``.
 * ``OPCODE_DIVERGENCE``    — entry key agrees but the first native opcode differs.
-* ``PAYLOAD_MATCH``        — entry+opcode match and payload field shapes agree.
+* ``PAYLOAD_MATCH``        — entry+opcode match and complete payload field shapes agree.
 * ``PAYLOAD_DIVERGENCE:<field-index>`` — first payload field mismatch at ``field-index``.
 * ``PAYLOAD_COUNT_DIVERGENCE`` — payload field counts differ.
-* ``PAYLOAD_MISSING``      — one side has a payload section, the other does not.
+* ``PAYLOAD_MISSING``      — one side has payload evidence, the other does not,
+  or native extraction explicitly returned ``missing``.
+* ``PAYLOAD_EXTRACTION_FAILED`` — native extraction returned ``failed``; VM
+  entry/opcode agreement is not full native payload clearance.
 * ``NATIVE_FAILURE:<stage>`` — native replay stopped at a fixed stage. Artifact
   integrity stages (``source_hash``, ``program_decode``, ``program_length``,
   ``program_fingerprint``) are reported verbatim so a hash/FNV mismatch is
@@ -46,6 +50,8 @@ import json
 from pathlib import Path
 from typing import Any
 from tools.profile_lab.payload_projector import VALID_SOURCES, VALID_TYPES
+
+MAX_PAYLOAD_FIELDS = 64
 
 # Stages that indicate an artifact-integrity problem rather than a VM boundary.
 INTEGRITY_STAGES = frozenset({
@@ -89,8 +95,8 @@ def _payload_snapshot_problem(payload: Any) -> str | None:
         return "payload must be an object"
     if payload.get("schema") != "payload-snapshot-v1":
         return "payload.schema must be payload-snapshot-v1"
-    if not _is_int(payload.get("field_count")):
-        return "payload.field_count must be an int"
+    if not _is_int(payload.get("field_count")) or not 0 <= payload["field_count"] <= MAX_PAYLOAD_FIELDS:
+        return f"payload.field_count must be an int in 0..={MAX_PAYLOAD_FIELDS}"
     fields = payload.get("fields")
     if not isinstance(fields, list):
         return "payload.fields must be a list"
@@ -99,6 +105,8 @@ def _payload_snapshot_problem(payload: Any) -> str | None:
     for i, f in enumerate(fields):
         if not isinstance(f, dict):
             return f"payload.fields[{i}] must be an object"
+        if set(f) != {"index", "type", "source"}:
+            return f"payload.fields[{i}] must contain only index/type/source"
         if not _is_int(f.get("index")) or f["index"] != i:
             return f"payload.fields[{i}].index must be {i}"
         if f.get("type") not in VALID_TYPES:
@@ -116,16 +124,25 @@ def _payload_native_problem(payload: Any) -> str | None:
     """Validate the native payload section."""
     if not isinstance(payload, dict):
         return "native payload must be an object"
-    if not _is_int(payload.get("field_count")):
-        return "native payload.field_count must be an int"
+    status = payload.get("status")
+    if not isinstance(status, str) or status not in {"ok", "missing", "failed"}:
+        return "native payload.status must be ok, missing, or failed"
+    if not _is_int(payload.get("field_count")) or not 0 <= payload["field_count"] <= MAX_PAYLOAD_FIELDS:
+        return f"native payload.field_count must be an int in 0..={MAX_PAYLOAD_FIELDS}"
     fields = payload.get("fields")
     if not isinstance(fields, list):
         return "native payload.fields must be a list"
     if len(fields) != payload["field_count"]:
         return "native payload.fields length must equal field_count"
+    if status == "ok" and payload["field_count"] == 0:
+        return "native ok payload must contain fields"
+    if status != "ok" and payload["field_count"] != 0:
+        return "native missing/failed payload cannot contain fields"
     for i, f in enumerate(fields):
         if not isinstance(f, dict):
             return f"native payload.fields[{i}] must be an object"
+        if set(f) != {"index", "type", "source"}:
+            return f"native payload.fields[{i}] must contain only index/type/source"
         if not _is_int(f.get("index")) or f["index"] != i:
             return f"native payload.fields[{i}].index must be {i}"
         if f.get("type") not in VALID_TYPES:
@@ -152,6 +169,12 @@ def _native_problem(result: dict[str, Any]) -> str | None:
         return "entry_pc must be an int"
     if not _is_int(result.get("entry_key")):
         return "entry_key must be an int"
+    # Validate the payload contract before any prefix/fallback early return.
+    payload = result.get("payload")
+    if payload is not None:
+        problem = _payload_native_problem(payload)
+        if problem is not None:
+            return problem
     instructions = result.get("instructions")
     if not isinstance(instructions, list):
         return "instructions must be a list"
@@ -171,12 +194,6 @@ def _native_problem(result: dict[str, Any]) -> str | None:
             return f"instructions[0].{field} must be an int"
     if "prefix" in result:
         return _prefix_problem(result["prefix"], len(instructions))
-    # Validate optional payload section.
-    payload = result.get("payload")
-    if payload is not None:
-        problem = _payload_native_problem(payload)
-        if problem is not None:
-            return problem
     return None
 
 
@@ -269,6 +286,12 @@ def verdict(native_result: dict[str, Any], snapshot: dict[str, Any]) -> dict[str
         "program_fnv1a64": native_result.get("program_fnv1a64"),
         "source_sha256": native_result.get("source_sha256"),
     })
+    native_payload = native_result.get("payload")
+    if native_payload is not None:
+        base.update({
+            "payload_native_status": native_payload["status"],
+            "payload_native_count": native_payload["field_count"],
+        })
 
     if "prefix" in native_result:
         prefix = native_result["prefix"]
@@ -303,8 +326,13 @@ def verdict(native_result: dict[str, Any], snapshot: dict[str, Any]) -> dict[str
     else:
         # Entry+opcode match. Check payload if present on either side.
         chrome_payload = snapshot.get("payload")
-        native_payload = native_result.get("payload")
-        if chrome_payload is None and native_payload is None:
+        native_status = native_payload["status"] if native_payload is not None else None
+        if native_status == "failed":
+            base["verdict"] = "PAYLOAD_EXTRACTION_FAILED"
+        elif native_status == "missing":
+            base["verdict"] = "PAYLOAD_MISSING"
+            base["payload_missing_side"] = "native"
+        elif chrome_payload is None and native_payload is None:
             base["verdict"] = "MATCH"
         elif chrome_payload is None:
             base["verdict"] = "PAYLOAD_MISSING"

@@ -14,6 +14,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
 const MAX_INSTRUCTIONS: usize = 16;
+const MAX_PAYLOAD_FIELDS: usize = 64;
 
 #[derive(Debug, Deserialize)]
 struct Snapshot {
@@ -199,22 +200,32 @@ struct ReplaySummary {
     instructions: Vec<InstructionSummary>,
     prefix: Option<PrefixOutcome>,
     // Serialized maintenance evidence consumed by the differential payload oracle.
-    #[allow(dead_code)]
     payload: Option<PayloadSummary>,
 }
 
 #[derive(Clone, Debug, Serialize)]
 struct PayloadSummary {
+    status: &'static str,
     field_count: usize,
     fields: Vec<PayloadField>,
+}
+
+impl PayloadSummary {
+    fn failed() -> Self {
+        Self {
+            status: "failed",
+            field_count: 0,
+            fields: vec![],
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
 struct PayloadField {
     index: usize,
     #[serde(rename = "type")]
-    field_type: String,
-    source: String,
+    field_type: &'static str,
+    source: &'static str,
 }
 
 #[derive(Debug)]
@@ -282,8 +293,8 @@ fn replay() -> std::result::Result<ReplaySummary, (Stage, FailureSummary)> {
         .as_ref()
         .map(|path| {
             let text = fs::read_to_string(path).map_err(|_| simple_failure(Stage::ReadPrefix))?;
-            let prefix: Prefix = serde_json::from_str(&text)
-                .map_err(|_| simple_failure(Stage::ReadPrefix))?;
+            let prefix: Prefix =
+                serde_json::from_str(&text).map_err(|_| simple_failure(Stage::ReadPrefix))?;
             if prefix.schema != "specialized-replay-prefix-v1" || !valid_prefix_chain(&prefix) {
                 return Err(simple_failure(Stage::ReadPrefix));
             }
@@ -304,30 +315,32 @@ fn replay() -> std::result::Result<ReplaySummary, (Stage, FailureSummary)> {
     }
 
     let mut native = NativeMachine(machine);
-    let prefix_outcome = prefix.as_ref().map(|prefix| {
-        replay_prefix(
-            &mut native,
-            &program,
-            prefix,
-            entry,
-            options.limit,
-        )
-    });
+    let prefix_outcome = prefix
+        .as_ref()
+        .map(|prefix| replay_prefix(&mut native, &program, prefix, entry, options.limit));
     let instructions = if prefix.is_some() {
         prefix_outcome
             .as_ref()
             .map_or_else(Vec::new, PrefixOutcome::compatible_instructions)
     } else {
-        walk_vm(&mut native, &program, entry, options.limit, snapshot.first_opcode)
-            .map_err(|failure| instruction_failure(failure.0, failure.1, failure.2))?
+        walk_vm(
+            &mut native,
+            &program,
+            entry,
+            options.limit,
+            snapshot.first_opcode,
+        )
+        .map_err(|failure| instruction_failure(failure.0, failure.1, failure.2))?
     };
-    let decoded_instructions = prefix_outcome.as_ref().map_or(instructions.len(), |outcome| {
-        outcome.matched
-            + outcome
-                .fallback
-                .as_ref()
-                .map_or(0, |fallback| fallback.instructions.len())
-    });
+    let decoded_instructions = prefix_outcome
+        .as_ref()
+        .map_or(instructions.len(), |outcome| {
+            outcome.matched
+                + outcome
+                    .fallback
+                    .as_ref()
+                    .map_or(0, |fallback| fallback.instructions.len())
+        });
 
     // Extract payload field shapes from the backward recovery, if available.
     // This is maintenance-only: we serialize only index/type/source, never
@@ -350,16 +363,22 @@ fn replay() -> std::result::Result<ReplaySummary, (Stage, FailureSummary)> {
     })
 }
 
-/// Extract payload field shapes from the source's backward recovery.
-/// Returns None if no complete payload template is found.
+/// Extract bounded payload field shapes from the source's backward recovery.
+/// Extraction errors become explicit fixed-status evidence, never raw errors.
 fn extract_payload_summary(source: &Source) -> Option<PayloadSummary> {
     // We need a PreparedSession to access the payload fields. The iframe_url
     // is not used for payload extraction, so we pass a dummy URL.
-    let iframe_url = url::Url::parse("https://challenge.buytea.xyz/resources/js-protected").ok()?;
-    let session = PreparedSession::try_new(source, &iframe_url).ok()?;
+    let iframe_url = match url::Url::parse("https://challenge.buytea.xyz/resources/js-protected") {
+        Ok(url) => url,
+        Err(_) => return Some(PayloadSummary::failed()),
+    };
+    let session = match PreparedSession::try_new(source, &iframe_url) {
+        Ok(session) => session,
+        Err(_) => return Some(PayloadSummary::failed()),
+    };
     let fields = &session.program().payload_fields;
-    if fields.is_empty() {
-        return None;
+    if fields.len() > MAX_PAYLOAD_FIELDS {
+        return Some(PayloadSummary::failed());
     }
     let payload_fields: Vec<PayloadField> = fields
         .iter()
@@ -374,65 +393,80 @@ fn extract_payload_summary(source: &Source) -> Option<PayloadSummary> {
             }
         })
         .collect();
-    Some(PayloadSummary {
-        field_count: payload_fields.len(),
-        fields: payload_fields,
-    })
+    Some(summarize_payload_fields(payload_fields))
+}
+
+fn summarize_payload_fields(fields: Vec<PayloadField>) -> PayloadSummary {
+    if fields.len() > MAX_PAYLOAD_FIELDS {
+        return PayloadSummary::failed();
+    }
+    let field_count = fields.len();
+    PayloadSummary {
+        status: if field_count == 0 { "missing" } else { "ok" },
+        field_count,
+        fields,
+    }
 }
 
 /// Infer the field type from its bootstrap value or expression text.
-fn infer_field_type(field: &cfsolve::challenge::Field) -> String {
+fn infer_field_type(field: &cfsolve::challenge::Field) -> &'static str {
     // If we have a bootstrap value, use its type.
     if let Some(value) = &field.bootstrap_value {
         return match value {
-            JsValue::String(_) => "string".to_owned(),
-            JsValue::Number(_) => "number".to_owned(),
-            JsValue::Bool(_) => "boolean".to_owned(),
-            JsValue::Null => "null".to_owned(),
-            JsValue::Undefined => "undefined".to_owned(),
-            JsValue::Object(_) => "object".to_owned(),
-            JsValue::Array(_) => "array".to_owned(),
+            JsValue::String(_) => "string",
+            JsValue::Number(_) => "number",
+            JsValue::Bool(_) => "boolean",
+            JsValue::Null => "null",
+            JsValue::Undefined => "undefined",
+            JsValue::Object(_) => "object",
+            JsValue::Array(_) => "array",
         };
     }
     // Otherwise infer from the expression text.
     let text = field.text.trim();
     if text.starts_with('"') || text.starts_with('\'') || text.starts_with('`') {
-        "string".to_owned()
+        "string"
     } else if text.parse::<f64>().is_ok() {
-        "number".to_owned()
+        "number"
     } else if text == "true" || text == "false" {
-        "boolean".to_owned()
+        "boolean"
     } else if text == "null" {
-        "null".to_owned()
+        "null"
     } else if text == "undefined" {
-        "undefined".to_owned()
+        "undefined"
     } else if text.starts_with('[') {
-        "array".to_owned()
+        "array"
     } else if text.starts_with('{') {
-        "object".to_owned()
+        "object"
     } else if text.contains("function") || text.contains("=>") {
-        "function".to_owned()
+        "function"
     } else {
-        "unknown".to_owned()
+        "unknown"
     }
 }
 
 /// Infer the field source from its expression text.
-fn infer_field_source(field: &cfsolve::challenge::Field) -> String {
+fn infer_field_source(field: &cfsolve::challenge::Field) -> &'static str {
     let text = field.text.trim();
     if text.contains("challenge_type") || text.contains("chlPage") {
-        "challenge_type".to_owned()
+        "challenge_type"
     } else if text.contains("timestamp") || text.contains("Date.now") || text.contains("started") {
-        "timestamp".to_owned()
+        "timestamp"
     } else if text.contains("opaque") {
-        "opaque".to_owned()
+        "opaque"
     } else if text.contains("vm.factory") || text.contains("vm.") {
-        "vm_call".to_owned()
-    } else if text.starts_with('"') || text.starts_with('\'') || text.parse::<f64>().is_ok()
-        || text == "true" || text == "false" || text == "null" || text == "undefined" {
-        "constant".to_owned()
+        "vm_call"
+    } else if text.starts_with('"')
+        || text.starts_with('\'')
+        || text.parse::<f64>().is_ok()
+        || text == "true"
+        || text == "false"
+        || text == "null"
+        || text == "undefined"
+    {
+        "constant"
     } else {
-        "unknown".to_owned()
+        "unknown"
     }
 }
 
@@ -485,21 +519,11 @@ fn usage() -> Stage {
 struct NativeMachine<'a>(Machine<'a>);
 
 trait InstructionMachine {
-    fn instruction(
-        &mut self,
-        program: &[u8],
-        pc: u32,
-        key: u8,
-    ) -> Result<Instruction, Cause>;
+    fn instruction(&mut self, program: &[u8], pc: u32, key: u8) -> Result<Instruction, Cause>;
 }
 
 impl InstructionMachine for NativeMachine<'_> {
-    fn instruction(
-        &mut self,
-        program: &[u8],
-        pc: u32,
-        key: u8,
-    ) -> Result<Instruction, Cause> {
+    fn instruction(&mut self, program: &[u8], pc: u32, key: u8) -> Result<Instruction, Cause> {
         self.0
             .instruction(program, pc, key)
             .map_err(|failure| failure.cause)
@@ -520,7 +544,11 @@ fn walk_vm(
             .instruction(program, position.pc, position.key)
             .map_err(|cause| (position.pc, position.key, cause))?;
         let next = shared_continuation(&instruction.paths);
-        instructions.push(instruction_summary(index, &instruction, expected_first_opcode));
+        instructions.push(instruction_summary(
+            index,
+            &instruction,
+            expected_first_opcode,
+        ));
         let Some(next) = next else {
             break;
         };
@@ -549,8 +577,6 @@ fn instruction_summary(
 fn valid_prefix_chain(prefix: &Prefix) -> bool {
     !prefix.steps.is_empty()
         && prefix.steps.len() <= 4096
-        && prefix.steps[0].pc == prefix.entry.pc
-        && prefix.steps[0].dispatch_key == prefix.entry.key
         && prefix.steps.iter().enumerate().all(|(index, step)| {
             step.seq == index
                 && (index == 0 || {
@@ -577,11 +603,18 @@ fn replay_prefix(
     let mut position = entry;
     let mut instructions = Vec::with_capacity(prefix.steps.len());
     for step in &prefix.steps {
-        let mismatch = if position.pc != step.pc || position.key != step.dispatch_key {
+        let mismatch = if step.seq != 0
+            && (position.pc != step.pc || position.key != step.dispatch_key)
+        {
             Some("prefix_guard")
         } else {
             match machine.instruction(program, position.pc, position.key) {
                 Err(_) => Some("prefix_instruction"),
+                Ok(instruction)
+                    if instruction.pc != step.pc || instruction.key != step.dispatch_key =>
+                {
+                    Some("prefix_guard")
+                }
                 Ok(instruction) if instruction.opcode != step.opcode => Some("prefix_opcode"),
                 Ok(instruction) => {
                     let next = shared_continuation(&instruction.paths);
@@ -598,19 +631,11 @@ fn replay_prefix(
             }
         };
         if let Some(reason) = mismatch {
-            let (fallback_instructions, failure) = match walk_vm(
-                machine,
-                program,
-                position,
-                fallback_limit,
-                step.opcode,
-            ) {
-                Ok(instructions) => (instructions, None),
-                Err((pc, key, cause)) => (
-                    vec![],
-                    Some(failure_summary(pc, key, cause)),
-                ),
-            };
+            let (fallback_instructions, failure) =
+                match walk_vm(machine, program, position, fallback_limit, step.opcode) {
+                    Ok(instructions) => (instructions, None),
+                    Err((pc, key, cause)) => (vec![], Some(failure_summary(pc, key, cause))),
+                };
             let fallback = FallbackSummary {
                 reason,
                 step_seq: step.seq,
@@ -646,6 +671,7 @@ impl ReplaySummary {
             requested_instructions: self.requested_instructions,
             decoded_instructions: self.decoded_instructions,
             instructions: &self.instructions,
+            payload: self.payload.as_ref(),
             prefix: self.prefix.as_ref().map(|outcome| PrefixReportRef {
                 schema: "specialized-replay-result-v1",
                 status: outcome.status(),
@@ -669,6 +695,7 @@ struct ReplayJson<'a> {
     requested_instructions: usize,
     decoded_instructions: usize,
     instructions: &'a [InstructionSummary],
+    payload: Option<&'a PayloadSummary>,
     prefix: Option<PrefixReportRef<'a>>,
 }
 
@@ -707,10 +734,7 @@ fn ensure_limit(limit: usize) -> std::result::Result<(), Stage> {
     }
 }
 
-fn validate_artifacts(
-    script: &[u8],
-    snapshot: &Snapshot,
-) -> std::result::Result<Vec<u8>, Stage> {
+fn validate_artifacts(script: &[u8], snapshot: &Snapshot) -> std::result::Result<Vec<u8>, Stage> {
     let source_hash = format!("{:x}", Sha256::digest(script));
     if source_hash != snapshot.artifact.sha256 {
         return Err(Stage::SourceHash);
@@ -736,10 +760,12 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 /// Continue only through a single normal `Next` path. Branches and unsupported
 /// handler tails are reported, not guessed at.
 fn shared_continuation(paths: &[Path]) -> Option<Position> {
-    let [Path {
-        exit: Exit::Next { pc, key },
-        ..
-    }] = paths
+    let [
+        Path {
+            exit: Exit::Next { pc, key },
+            ..
+        },
+    ] = paths
     else {
         return None;
     };
@@ -809,10 +835,7 @@ fn machine_failure(error: anyhow::Error) -> (Stage, FailureSummary) {
 }
 
 fn instruction_failure(pc: u32, key: u8, cause: Cause) -> (Stage, FailureSummary) {
-    (
-        Stage::Instruction,
-        failure_summary(pc, key, cause),
-    )
+    (Stage::Instruction, failure_summary(pc, key, cause))
 }
 
 fn failure_summary(pc: u32, key: u8, cause: Cause) -> FailureSummary {
@@ -980,9 +1003,9 @@ mod tests {
               "source_sha256":"00",
               "program_fnv1a64":"cbf29ce484222325",
               "program_decoded_bytes":1,
-              "entry":{"pc":1,"key":0},
+              "entry":{"pc":0,"key":0},
               "steps":[
-                {"seq":0,"pc":1,"dispatch_key":0,"opcode":43,"next_pc":6,"next_key":210},
+                {"seq":0,"pc":1,"dispatch_key":62,"opcode":43,"next_pc":6,"next_key":210},
                 {"seq":1,"pc":6,"dispatch_key":210,"opcode":55,"next_pc":11,"next_key":54}
               ]
             }"#,
@@ -998,9 +1021,6 @@ mod tests {
         let mut wrong_sequence = synthetic_prefix();
         wrong_sequence.steps[1].seq = 2;
         assert!(!valid_prefix_chain(&wrong_sequence));
-        let mut wrong_entry = synthetic_prefix();
-        wrong_entry.entry.pc = 2;
-        assert!(!valid_prefix_chain(&wrong_entry));
         let mut empty = synthetic_prefix();
         empty.steps.clear();
         assert!(!valid_prefix_chain(&empty));
@@ -1046,6 +1066,54 @@ mod tests {
         assert_eq!(outcome.instructions.len(), 2);
         assert_eq!(outcome.status(), "full_match");
         assert_eq!(outcome.compatible_instructions().len(), 2);
+    }
+
+    #[test]
+    fn g0_prefix_executes_entry_before_validating_first_decoded_step() {
+        let prefix = g0_prefix();
+        assert!(valid_prefix_chain(&prefix));
+        assert!(prefix_identity_matches(
+            &prefix,
+            &synthetic_snapshot(),
+            Position::new(0, 0)
+        ));
+        assert!(!prefix_identity_matches(
+            &prefix,
+            &synthetic_snapshot(),
+            Position::new(1, 62)
+        ));
+
+        let mut machine = SyntheticMachine::new(vec![
+            synthetic_instruction(1, 62, 43, 6, 210),
+            synthetic_instruction(6, 210, 55, 11, 54),
+        ]);
+        let outcome = replay_prefix(&mut machine, &[0], &prefix, Position::new(0, 0), 1);
+
+        assert_eq!(machine.calls, vec![(0, 0), (6, 210)]);
+        assert_eq!(outcome.matched, 2);
+        assert!(outcome.fallback.is_none());
+        assert_eq!(outcome.instructions[0].pc, 1);
+        assert_eq!(outcome.instructions[0].key, 62);
+        assert_eq!(outcome.instructions[0].opcode, 43);
+    }
+
+    #[test]
+    fn prefix_replay_rejects_wrong_first_decoded_key() {
+        let mut prefix = synthetic_prefix();
+        prefix.steps.truncate(1);
+        let mut machine = SyntheticMachine::new(vec![
+            synthetic_instruction(1, 62, 43, 6, 210),
+            synthetic_instruction(1, 0, 43, 6, 210),
+        ]);
+        let outcome = replay_prefix(&mut machine, &[0], &prefix, Position::new(1, 0), 1);
+
+        assert_eq!(machine.calls, vec![(1, 0), (1, 0)]);
+        assert_eq!(outcome.matched, 0);
+        let fallback = outcome
+            .fallback
+            .expect("wrong decoded key must be rejected");
+        assert_eq!(fallback.reason, "prefix_guard");
+        assert_eq!(fallback.step_seq, 0);
     }
 
     #[test]
@@ -1115,10 +1183,9 @@ mod tests {
     fn prefix_guard_mismatch_falls_back_to_current_native_position() {
         let mut prefix = synthetic_prefix();
         prefix.steps[0].pc = 2;
-        let mut machine =
-            SyntheticMachine::new(vec![synthetic_instruction(1, 0, 43, 6, 210)]);
+        let mut machine = SyntheticMachine::new(vec![synthetic_instruction(1, 0, 43, 6, 210)]);
         let outcome = replay_prefix(&mut machine, &[0], &prefix, Position::new(1, 0), 1);
-        assert_eq!(machine.calls, vec![(1, 0)]);
+        assert_eq!(machine.calls, vec![(1, 0), (1, 0)]);
         assert_eq!(outcome.fallback.unwrap().reason, "prefix_guard");
     }
 
@@ -1192,6 +1259,78 @@ mod tests {
         assert_eq!(prefix.steps[0].handler.as_deref(), Some("IY[43]"));
     }
 
+    #[test]
+    fn replay_json_includes_payload_status_and_shape_only() {
+        let summary = synthetic_replay_summary(Some(PayloadSummary {
+            status: "ok",
+            field_count: 1,
+            fields: vec![PayloadField {
+                index: 0,
+                field_type: "string",
+                source: "constant",
+            }],
+        }));
+        let encoded = serde_json::to_value(summary.json()).unwrap();
+        assert_eq!(
+            encoded["payload"],
+            serde_json::json!({
+                "status": "ok",
+                "field_count": 1,
+                "fields": [{"index": 0, "type": "string", "source": "constant"}],
+            })
+        );
+    }
+
+    #[test]
+    fn payload_extraction_failure_is_explicit_and_secret_safe() {
+        let source = Source::try_new(r#"const privateToken = "session=abc123";"#).unwrap();
+        let payload = extract_payload_summary(&source).expect("explicit extraction status");
+        assert_eq!(payload.status, "failed");
+        assert_eq!(payload.field_count, 0);
+        assert!(payload.fields.is_empty());
+        let encoded = serde_json::to_string(&payload).unwrap();
+        assert!(!encoded.contains("session=abc123"));
+        assert!(!encoded.contains("privateToken"));
+    }
+
+    #[test]
+    fn payload_shape_summary_distinguishes_missing_and_over_limit() {
+        let missing = summarize_payload_fields(vec![]);
+        assert_eq!(missing.status, "missing");
+        assert_eq!(missing.field_count, 0);
+        assert!(missing.fields.is_empty());
+
+        let oversized = summarize_payload_fields(
+            (0..=MAX_PAYLOAD_FIELDS)
+                .map(|index| PayloadField {
+                    index,
+                    field_type: "string",
+                    source: "constant",
+                })
+                .collect(),
+        );
+        assert_eq!(oversized.status, "failed");
+        assert_eq!(oversized.field_count, 0);
+        assert!(oversized.fields.is_empty());
+    }
+
+    fn synthetic_replay_summary(payload: Option<PayloadSummary>) -> ReplaySummary {
+        ReplaySummary {
+            source_sha256: "00".into(),
+            program_bytes: 1,
+            program_fnv1a64: "af63bd4c8601b7df".into(),
+            entry_pc: 1,
+            entry_key: 0,
+            entry_key_matches_snapshot: true,
+            expected_first_opcode: 43,
+            requested_instructions: 1,
+            decoded_instructions: 0,
+            instructions: vec![],
+            prefix: None,
+            payload,
+        }
+    }
+
     fn synthetic_snapshot() -> Snapshot {
         Snapshot {
             artifact: Artifact {
@@ -1240,6 +1379,13 @@ mod tests {
         }
     }
 
+    fn g0_prefix() -> Prefix {
+        let mut prefix = synthetic_prefix();
+        prefix.entry = PrefixEntry { pc: 0, key: 0 };
+        prefix.steps[0].dispatch_key = 62;
+        prefix
+    }
+
     fn synthetic_instruction(
         pc: u32,
         key: u8,
@@ -1279,23 +1425,16 @@ mod tests {
     }
 
     impl InstructionMachine for SyntheticMachine {
-        fn instruction(
-            &mut self,
-            _program: &[u8],
-            pc: u32,
-            key: u8,
-        ) -> Result<Instruction, Cause> {
+        fn instruction(&mut self, _program: &[u8], pc: u32, key: u8) -> Result<Instruction, Cause> {
             self.calls.push((pc, key));
             if std::mem::take(&mut self.fail_next) {
                 return Err(Cause::Undecoded {
                     reason: "synthetic failure".into(),
                 });
             }
-            self.instructions
-                .pop_front()
-                .ok_or(Cause::Undecoded {
-                    reason: "synthetic queue exhausted".into(),
-                })
+            self.instructions.pop_front().ok_or(Cause::Undecoded {
+                reason: "synthetic queue exhausted".into(),
+            })
         }
     }
 

@@ -363,6 +363,7 @@ def _native_with_payload(fields: list[dict]) -> dict:
     """Build a native ReplaySummary with a payload section."""
     result = _success()
     result["payload"] = {
+        "status": "ok",
         "field_count": len(fields),
         "fields": [
             {"index": i, "type": f["type"], "source": f.get("source", "unknown")}
@@ -465,8 +466,36 @@ def test_payload_missing_both() -> None:
     snapshot = dict(SNAPSHOT)
     native = _success()
     summary = dv.verdict(native, snapshot)
-    # No payload on either side: fall through to entry/opcode comparison.
+    # Legacy results without a payload contract retain VM-only MATCH semantics.
     assert summary["verdict"] == "MATCH"
+
+
+def test_native_payload_missing_is_not_legacy_vm_match() -> None:
+    native = _success()
+    native["payload"] = {"status": "missing", "field_count": 0, "fields": []}
+    summary = dv.verdict(native, dict(SNAPSHOT))
+    assert summary["verdict"] == "PAYLOAD_MISSING"
+    assert summary["payload_missing_side"] == "native"
+    assert summary["payload_native_status"] == "missing"
+    assert summary["payload_native_count"] == 0
+
+
+def test_native_payload_extraction_failure_is_not_native_clearance() -> None:
+    native = _success()
+    native["payload"] = {"status": "failed", "field_count": 0, "fields": []}
+    summary = dv.verdict(native, dict(SNAPSHOT))
+    assert summary["verdict"] == "PAYLOAD_EXTRACTION_FAILED"
+    assert summary["payload_native_status"] == "failed"
+    assert summary["payload_native_count"] == 0
+
+
+def test_native_payload_extraction_failure_wins_over_payload_comparison() -> None:
+    native = _success()
+    native["payload"] = {"status": "failed", "field_count": 0, "fields": []}
+    snapshot = dict(SNAPSHOT, payload=_payload_snapshot(_24_fields()))
+    summary = dv.verdict(native, snapshot)
+    assert summary["verdict"] == "PAYLOAD_EXTRACTION_FAILED"
+    assert summary["verdict"] not in {"MATCH", "PAYLOAD_MATCH"}
 
 
 def test_payload_divergence_first_mismatch_wins() -> None:
@@ -530,6 +559,71 @@ def test_payload_native_invalid_shape() -> None:
     native = _success()
     native["payload"] = {"field_count": "not-an-int", "fields": fields}
     summary = dv.verdict(native, snapshot)
+    assert summary["verdict"] == "NATIVE_INVALID"
+
+
+def test_payload_native_status_is_required_and_bounded() -> None:
+    snapshot = dict(SNAPSHOT, payload=_payload_snapshot(_24_fields()))
+    for status in (None, "unknown", "OK", True, [], {}):
+        native = _native_with_payload(_24_fields())
+        if status is None:
+            del native["payload"]["status"]
+        else:
+            native["payload"]["status"] = status
+        assert dv.verdict(native, snapshot)["verdict"] == "NATIVE_INVALID", status
+
+
+def test_payload_non_ok_status_cannot_smuggle_field_evidence() -> None:
+    for status in ("missing", "failed"):
+        native = _native_with_payload(_24_fields()[:1])
+        native["payload"]["status"] = status
+        summary = dv.verdict(native, dict(SNAPSHOT))
+        assert summary["verdict"] == "NATIVE_INVALID", status
+
+
+def test_payload_ok_requires_nonempty_bounded_shape_metadata() -> None:
+    empty = _success()
+    empty["payload"] = {"status": "ok", "field_count": 0, "fields": []}
+    assert dv.verdict(empty, dict(SNAPSHOT))["verdict"] == "NATIVE_INVALID"
+
+    oversized = _native_with_payload([
+        {"type": "string", "source": "constant"} for _ in range(65)
+    ])
+    assert dv.verdict(oversized, dict(SNAPSHOT))["verdict"] == "NATIVE_INVALID"
+
+
+def test_payload_fields_reject_raw_values_without_echoing_them() -> None:
+    import json
+
+    native = _native_with_payload(_24_fields())
+    native["payload"]["fields"][0]["value"] = "session=abc123"
+    summary = dv.verdict(native, dict(SNAPSHOT, payload=_payload_snapshot(_24_fields())))
+    assert summary["verdict"] == "NATIVE_INVALID"
+    assert "session=abc123" not in json.dumps(summary)
+
+
+def test_payload_snapshot_field_count_is_bounded() -> None:
+    oversized = dict(SNAPSHOT, payload=_payload_snapshot([
+        {"type": "string", "source": "constant"} for _ in range(65)
+    ]))
+    assert dv.verdict(_success(), oversized)["verdict"] == "SNAPSHOT_INVALID"
+
+
+def test_payload_snapshot_rejects_raw_values_without_echoing_them() -> None:
+    import json
+
+    raw = dict(SNAPSHOT, payload=_payload_snapshot(_24_fields()))
+    raw["payload"]["fields"][0]["value"] = "session=abc123"
+    summary = dv.verdict(_native_with_payload(_24_fields()), raw)
+    assert summary["verdict"] == "SNAPSHOT_INVALID"
+    assert "session=abc123" not in json.dumps(summary)
+
+
+def test_prefix_match_still_validates_native_payload_contract() -> None:
+    native = _prefix_result(_prefix_metadata())
+    native["payload"] = {"status": "failed", "field_count": 0, "fields": []}
+    native["payload"]["field_count"] = -1
+    summary = dv.verdict(native, dict(SNAPSHOT))
     assert summary["verdict"] == "NATIVE_INVALID"
 
 

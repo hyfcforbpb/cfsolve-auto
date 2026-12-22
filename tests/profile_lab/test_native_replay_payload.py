@@ -1,10 +1,10 @@
 """End-to-end tests for native replay payload serialization.
 
 These tests validate that:
-1. The native replay emits a payload section when backward recovery finds a template.
+1. The native replay emits explicit ok/missing/failed payload extraction evidence.
 2. The payload section has the correct schema (index/type/source, no names, no raw values).
-3. Missing payload on either side produces PAYLOAD_MISSING, not MATCH.
-4. The workflow gate accepts PAYLOAD_MATCH.
+3. Missing or failed extraction never produces full native clearance.
+4. The workflow gate accepts PAYLOAD_MATCH only for complete agreeing evidence.
 """
 from __future__ import annotations
 
@@ -171,6 +171,7 @@ class TestEndToEndPayload:
         """Both sides have payload -> PAYLOAD_MATCH when shapes agree."""
         native = _success_native()
         native["payload"] = {
+            "status": "ok",
             "field_count": 24,
             "fields": _payload_fields(24),
         }
@@ -188,6 +189,7 @@ class TestEndToEndPayload:
         """Native has payload, Chrome does not -> PAYLOAD_MISSING."""
         native = _success_native()
         native["payload"] = {
+            "status": "ok",
             "field_count": 24,
             "fields": _payload_fields(24),
         }
@@ -209,8 +211,8 @@ class TestEndToEndPayload:
         assert summary["verdict"] == "PAYLOAD_MISSING"
         assert summary["payload_missing_side"] == "native"
 
-    def test_both_without_payload_match(self) -> None:
-        """Neither side has payload -> MATCH (entry+opcode only)."""
+    def test_both_without_payload_legacy_vm_match(self) -> None:
+        """Legacy results without payload contracts retain VM-only MATCH."""
         native = _success_native()
         snapshot = _chrome_snapshot()
         summary = dv.verdict(native, snapshot)
@@ -221,7 +223,7 @@ class TestEndToEndPayload:
         native = _success_native()
         native_fields = _payload_fields(24)
         native_fields[5]["type"] = "boolean"
-        native["payload"] = {"field_count": 24, "fields": native_fields}
+        native["payload"] = {"status": "ok", "field_count": 24, "fields": native_fields}
         snapshot = _chrome_snapshot()
         snapshot["payload"] = {
             "schema": "payload-snapshot-v1",
@@ -237,7 +239,7 @@ class TestEndToEndPayload:
         native = _success_native()
         native_fields = _payload_fields(24)
         native_fields[0]["source"] = "constant"
-        native["payload"] = {"field_count": 24, "fields": native_fields}
+        native["payload"] = {"status": "ok", "field_count": 24, "fields": native_fields}
         snapshot = _chrome_snapshot()
         snapshot["payload"] = {
             "schema": "payload-snapshot-v1",
@@ -251,7 +253,7 @@ class TestEndToEndPayload:
     def test_payload_count_divergence(self) -> None:
         """Different field counts -> PAYLOAD_COUNT_DIVERGENCE."""
         native = _success_native()
-        native["payload"] = {"field_count": 20, "fields": _payload_fields(20)}
+        native["payload"] = {"status": "ok", "field_count": 20, "fields": _payload_fields(20)}
         snapshot = _chrome_snapshot()
         snapshot["payload"] = {
             "schema": "payload-snapshot-v1",
@@ -266,7 +268,7 @@ class TestEndToEndPayload:
     def test_payload_summary_contains_no_raw_values(self) -> None:
         """The verdict summary must never contain raw field values."""
         native = _success_native()
-        native["payload"] = {"field_count": 24, "fields": _payload_fields(24)}
+        native["payload"] = {"status": "ok", "field_count": 24, "fields": _payload_fields(24)}
         snapshot = _chrome_snapshot()
         snapshot["payload"] = {
             "schema": "payload-snapshot-v1",
@@ -286,7 +288,7 @@ class TestEndToEndPayload:
     def test_payload_fields_have_only_allowed_keys(self) -> None:
         """Payload fields must have exactly {index, type, source}."""
         native = _success_native()
-        native["payload"] = {"field_count": 24, "fields": _payload_fields(24)}
+        native["payload"] = {"status": "ok", "field_count": 24, "fields": _payload_fields(24)}
         snapshot = _chrome_snapshot()
         snapshot["payload"] = {
             "schema": "payload-snapshot-v1",
