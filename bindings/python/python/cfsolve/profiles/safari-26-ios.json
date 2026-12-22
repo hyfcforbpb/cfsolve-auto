@@ -100,6 +100,22 @@
           "priority: u=3, i",
           "accept-encoding: gzip, deflate, br, zstd"
         ],
+        "orchestrator_raw_post": [
+          "accept: */*",
+          "content-type: application/octet-stream",
+          "sec-fetch-site: same-origin",
+          "origin",
+          "cf-chl",
+          "content-length",
+          "sec-fetch-mode: cors",
+          "user-agent",
+          "referer",
+          "sec-fetch-dest: empty",
+          "cf-chl-ra: 0",
+          "accept-language: en-US,en;q=0.9",
+          "priority: u=3, i",
+          "accept-encoding: gzip, deflate, br, zstd"
+        ],
         "challenge_post": [
           "accept: */*",
           "content-type: text/plain;charset=UTF-8",
