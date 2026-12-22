@@ -52,6 +52,8 @@ pub(crate) enum RequestKind {
     JsdPost,
     /// The orchestrator's XHR carrying an encoded challenge body.
     OrchestratorPost,
+    /// The orchestrator's XHR carrying a raw binary envelope.
+    OrchestratorRawPost,
     /// The iframe's XHR carrying an encoded challenge body.
     ChallengePost,
     /// An image the challenge iframe loads.
@@ -70,7 +72,8 @@ pub(crate) enum RequestKind {
 impl RequestKind {
     /// Request kinds required in every profile. Profiles may omit hint retries if the browser
     /// has no high-entropy client hints. They may omit a redirect order if the browser
-    /// preserves script headers on redirects.
+    /// preserves script headers on redirects. Raw orchestrator orders are optional for legacy
+    /// profiles that only describe Base64 posts.
     const REQUIRED: [Self; 12] = [
         Self::Navigation,
         Self::Iframe,
@@ -101,7 +104,7 @@ impl RequestKind {
             | Self::JsdScript => &["referer"],
             Self::JsdPost => &["content-type", "content-length", "origin", "referer"],
             Self::CorsScript => &["origin", "referer"],
-            Self::OrchestratorPost | Self::ChallengePost => {
+            Self::OrchestratorPost | Self::OrchestratorRawPost | Self::ChallengePost => {
                 &["content-length", "cf-chl", "origin", "referer"]
             }
             Self::WorkerFetch | Self::WorkerFetchWithoutCredentials => &["sec-fetch-site"],
@@ -326,6 +329,7 @@ mod tests {
         let order = read(orders.clone()).unwrap();
         assert!(order.get(RequestKind::ScriptRedirect).is_none());
         assert!(order.get(RequestKind::NavigationWithHints).is_none());
+        assert!(order.get(RequestKind::OrchestratorRawPost).is_none());
 
         orders
             .as_object_mut()

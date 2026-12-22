@@ -366,7 +366,7 @@ impl BrowserClient {
             request = match slot {
                 Slot::Fixed(name, value) => {
                     // Live13's orchestrator sends Uint8Array, not the legacy text profile.
-                    if kind == RequestKind::OrchestratorPost && name == "content-type" {
+                    if kind == RequestKind::OrchestratorRawPost && name == "content-type" {
                         request.header(name, "application/octet-stream")
                     } else {
                         request.header(name, value)

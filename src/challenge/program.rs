@@ -668,6 +668,11 @@ impl SessionEncoder {
         let (text, raw) = self.codec.formats(payload, self.seed);
         EncodedBody { text, raw }
     }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(codec: Codec, seed: [u8; SEED_LENGTH]) -> Self {
+        Self { codec, seed }
+    }
 }
 
 #[cfg(test)]

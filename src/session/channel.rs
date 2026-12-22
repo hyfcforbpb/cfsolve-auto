@@ -113,14 +113,18 @@ impl Channel<'_> {
         self.post(body, stage).await
     }
 
-    /// Orchestrators send the Live13 Uint8Array envelope; iframe POSTs retain profile selection.
+    /// Only the orchestrator stage sends raw page bytes. Other page stages use Base64 text;
+    /// iframe POSTs retain their profile selection.
     pub(crate) fn select_bytes(
         client: &BrowserClient,
         origin: &Origin<'_>,
+        stage: Stage,
         body: &EncodedBody,
     ) -> Vec<u8> {
-        let orchestrator = matches!(origin, Origin::Page(_));
-        let binary = orchestrator || http::challenge_body_uses_binary(client, false);
+        let binary = match origin {
+            Origin::Page(_) => stage == Stage::Orchestrator,
+            Origin::Iframe(_) => http::challenge_body_uses_binary(client, false),
+        };
         body.bytes(binary).to_vec()
     }
 
@@ -133,10 +137,13 @@ impl Channel<'_> {
         let (url, cf_chl) = (&request.url, &request.cf_chl);
         let name = format!("{}response", stage.prefix());
         let timer = Timer::start();
-        let bytes = Self::select_bytes(client, &self.origin, &body);
+        let bytes = Self::select_bytes(client, &self.origin, stage, &body);
         let response = match self.origin {
             Origin::Iframe(iframe) => {
                 http::post_challenge(client, iframe, url, cf_chl, bytes).await?
+            }
+            Origin::Page(page) if stage == Stage::Orchestrator => {
+                http::post_orchestrator_raw(client, page, url, cf_chl, bytes).await?
             }
             Origin::Page(page) => http::post_orchestrator(client, page, url, cf_chl, bytes).await?,
         };
@@ -185,14 +192,106 @@ impl Channel<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::sync::Arc;
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
 
+    use num_bigint::BigUint;
     use wreq::Client;
 
     use super::*;
+    use crate::challenge::codec::{Codec, KEY_LENGTH, SEED_LENGTH};
     use crate::challenge::program::EncodedBody;
     use crate::engine::Engine;
-    use crate::http::{BrowserClient, Requests};
+    use crate::http::{BrowserClient, Requests, ResponseMetrics};
+    use crate::js::Options;
+    use crate::session::Discard;
+
+    const ALPHABET: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    struct Received {
+        head: String,
+        body: Vec<u8>,
+    }
+
+    fn read_request(stream: &mut TcpStream) -> Received {
+        let mut reader = BufReader::new(stream);
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            let read = reader.read_line(&mut head).unwrap();
+            assert_ne!(read, 0, "the client closed the connection mid-request");
+        }
+        head.truncate(head.len() - 2);
+        let length: usize = head
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .map_or(0, |(_, value)| value.trim().parse().unwrap());
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        Received { head, body }
+    }
+
+    fn serve_rejection() -> (SocketAddr, JoinHandle<Received>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let received = read_request(&mut stream);
+            stream
+                .write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            received
+        });
+        (address, server)
+    }
+
+    fn encoder() -> SessionEncoder {
+        let modulus = BigUint::from(1u8) << (SEED_LENGTH * 8 - 1);
+        let codec = Codec::try_new(ALPHABET, modulus, [7; KEY_LENGTH], 2).unwrap();
+        SessionEncoder::new_for_test(codec, [0x42; SEED_LENGTH])
+    }
+
+    fn request(address: SocketAddr) -> InitialRequest {
+        InitialRequest {
+            url: Url::parse(&format!(
+                "http://{address}/cdn-cgi/challenge-platform/h/g/fo/build/ray/token"
+            ))
+            .unwrap(),
+            cf_chl: "token".to_owned(),
+            options: Options::new(),
+        }
+    }
+
+    async fn post_stage(
+        client: Arc<BrowserClient>,
+        origin: Origin<'_>,
+        address: SocketAddr,
+        stage: Stage,
+        server: JoinHandle<Received>,
+    ) -> Received {
+        let sink = Discard;
+        let request = request(address);
+        let encoder = encoder();
+        let channel = Channel {
+            client: &client,
+            sink: &sink,
+            origin,
+            request: &request,
+            encoder: &encoder,
+        };
+        let result = channel.post(test_body(), stage).await;
+        let received = server.join().unwrap();
+        assert!(result.is_err(), "HTTP 400 stops response decoding");
+        received
+    }
 
     /// Creates a `BrowserClient` whose Profile uses `application/octet-stream` for both
     /// `ChallengePost` and `OrchestratorPost`.
@@ -241,7 +340,7 @@ mod tests {
             navigation: crate::http::ResponseMetrics::default(),
         };
         let origin = Origin::Iframe(&iframe);
-        let bytes = Channel::select_bytes(&client, &origin, &body);
+        let bytes = Channel::select_bytes(&client, &origin, Stage::Initial, &body);
         assert_eq!(bytes, body.bytes(true));
         assert_ne!(bytes, body.bytes(false));
     }
@@ -252,7 +351,7 @@ mod tests {
         let body = test_body();
         let page = Url::parse("https://example.com/page").unwrap();
         let origin = Origin::Page(&page);
-        let bytes = Channel::select_bytes(&client, &origin, &body);
+        let bytes = Channel::select_bytes(&client, &origin, Stage::Orchestrator, &body);
         assert_eq!(bytes, body.bytes(true));
         assert_ne!(bytes, body.bytes(false));
     }
@@ -267,7 +366,7 @@ mod tests {
             navigation: crate::http::ResponseMetrics::default(),
         };
         let origin = Origin::Iframe(&iframe);
-        let bytes = Channel::select_bytes(&client, &origin, &body);
+        let bytes = Channel::select_bytes(&client, &origin, Stage::Initial, &body);
         assert_eq!(bytes, body.bytes(false));
         assert_ne!(bytes, body.bytes(true));
     }
@@ -278,8 +377,101 @@ mod tests {
         let body = test_body();
         let page = Url::parse("https://example.com/page").unwrap();
         let origin = Origin::Page(&page);
-        let bytes = Channel::select_bytes(&client, &origin, &body);
+        let bytes = Channel::select_bytes(&client, &origin, Stage::Orchestrator, &body);
         assert_eq!(bytes, body.bytes(true));
         assert_ne!(bytes, body.bytes(false));
+    }
+
+    #[tokio::test]
+    async fn orchestrator_stage_posts_raw_bytes_with_exact_octet_stream() {
+        let (address, server) = serve_rejection();
+        let page = Url::parse(&format!("http://{address}/page")).unwrap();
+        let received = post_stage(
+            text_client(),
+            Origin::Page(&page),
+            address,
+            Stage::Orchestrator,
+            server,
+        )
+        .await;
+        assert_eq!(received.body, [0x00, 0xFF, 0x80, 0x01]);
+        let headers = received.head.to_ascii_lowercase();
+        assert!(
+            headers.contains("content-type: application/octet-stream\r\n"),
+            "{headers}"
+        );
+        assert!(headers.contains("content-length: 4\r\n"), "{headers}");
+    }
+
+    #[tokio::test]
+    async fn clearance_stage_posts_base64_text_instead_of_raw_bytes() {
+        let (address, server) = serve_rejection();
+        let page = Url::parse(&format!("http://{address}/page")).unwrap();
+        let received = post_stage(
+            text_client(),
+            Origin::Page(&page),
+            address,
+            Stage::Clearance,
+            server,
+        )
+        .await;
+        assert_eq!(received.body, b"base64text");
+        assert_ne!(received.body, [0x00, 0xFF, 0x80, 0x01]);
+        let headers = received.head.to_ascii_lowercase();
+        assert!(
+            headers.contains("content-type: text/plain;charset=utf-8\r\n"),
+            "{headers}"
+        );
+        assert!(headers.contains("content-length: 10\r\n"), "{headers}");
+    }
+
+    #[tokio::test]
+    async fn initial_iframe_stage_posts_base64_text() {
+        let (address, server) = serve_rejection();
+        let iframe = Iframe {
+            url: Url::parse(&format!("http://{address}/iframe?lang=auto")).unwrap(),
+            html: String::new(),
+            navigation: ResponseMetrics::default(),
+        };
+        let received = post_stage(
+            text_client(),
+            Origin::Iframe(&iframe),
+            address,
+            Stage::Initial,
+            server,
+        )
+        .await;
+        assert_eq!(received.body, b"base64text");
+        let headers = received.head.to_ascii_lowercase();
+        assert!(
+            headers.contains("content-type: text/plain;charset=utf-8\r\n"),
+            "{headers}"
+        );
+        assert!(headers.contains("content-length: 10\r\n"), "{headers}");
+    }
+
+    #[tokio::test]
+    async fn initial_iframe_stage_retains_profile_raw_bytes() {
+        let (address, server) = serve_rejection();
+        let iframe = Iframe {
+            url: Url::parse(&format!("http://{address}/iframe?lang=auto")).unwrap(),
+            html: String::new(),
+            navigation: ResponseMetrics::default(),
+        };
+        let received = post_stage(
+            binary_client(),
+            Origin::Iframe(&iframe),
+            address,
+            Stage::Initial,
+            server,
+        )
+        .await;
+        assert_eq!(received.body, [0x00, 0xFF, 0x80, 0x01]);
+        let headers = received.head.to_ascii_lowercase();
+        assert!(
+            headers.contains("content-type: application/octet-stream\r\n"),
+            "{headers}"
+        );
+        assert!(headers.contains("content-length: 4\r\n"), "{headers}");
     }
 }

@@ -19,5 +19,6 @@ pub(crate) use requests::{challenge_body_uses_binary, validate_cleared_origin};
 pub use requests::{
     FetchOptions, GetResponse, Iframe, PageDocument, ScriptLoad, fetch_from_worker, fetch_iframe,
     fetch_image, fetch_jsd_script, fetch_orchestrator, fetch_page_image, fetch_script, get,
-    navigate, open_websocket, post_challenge, post_jsd, post_orchestrator, submit_form,
+    navigate, open_websocket, post_challenge, post_jsd, post_orchestrator, post_orchestrator_raw,
+    submit_form,
 };

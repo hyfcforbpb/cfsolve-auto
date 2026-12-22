@@ -293,9 +293,9 @@ pub(crate) fn challenge_body_uses_binary(client: &BrowserClient, orchestrator: b
         })
 }
 
-/// Posts an encoded challenge body to `post_url` from `document` using `referer`. Does not
+/// Posts a challenge request body to `post_url` from `document` using `referer`. Does not
 /// follow redirects, preserving the response for the caller.
-async fn encoded_post(
+async fn post_body(
     client: &BrowserClient,
     kind: RequestKind,
     document: &Url,
@@ -318,7 +318,7 @@ async fn encoded_post(
     client.send(request, kind, &supplied).await
 }
 
-/// The orchestrator's XHR to its challenge URL on the page's own origin.
+/// The orchestrator's legacy XHR carrying a Base64 challenge body on the page's own origin.
 /// Like [`post_challenge`], the response is returned intact.
 pub async fn post_orchestrator(
     client: &BrowserClient,
@@ -327,7 +327,7 @@ pub async fn post_orchestrator(
     cf_chl: &str,
     encoded_body: Vec<u8>,
 ) -> Result<Response> {
-    encoded_post(
+    post_body(
         client,
         RequestKind::OrchestratorPost,
         page,
@@ -338,6 +338,32 @@ pub async fn post_orchestrator(
     )
     .await
     .context("sending the orchestrator POST")
+}
+
+/// The orchestrator's XHR carrying a raw binary envelope on the page's own origin.
+pub async fn post_orchestrator_raw(
+    client: &BrowserClient,
+    page: &Url,
+    post_url: &Url,
+    cf_chl: &str,
+    raw_body: Vec<u8>,
+) -> Result<Response> {
+    if !client.orders(RequestKind::OrchestratorRawPost) {
+        anyhow::bail!(
+            "the profile has no raw orchestrator POST header order (`orchestrator_raw_post`)"
+        );
+    }
+    post_body(
+        client,
+        RequestKind::OrchestratorRawPost,
+        page,
+        page.as_str(),
+        post_url,
+        cf_chl,
+        raw_body,
+    )
+    .await
+    .context("sending the orchestrator raw POST")
 }
 
 /// Submits a URL-encoded form as a navigation from `referer` to `action`.
@@ -495,7 +521,7 @@ pub async fn post_challenge(
     encoded_body: Vec<u8>,
 ) -> Result<Response> {
     let referer = iframe_referrer(client, iframe);
-    encoded_post(
+    post_body(
         client,
         RequestKind::ChallengePost,
         &iframe.url,
@@ -1337,9 +1363,10 @@ mod tests {
         let bytes = crate::session::Channel::select_bytes(
             &client,
             &crate::session::Origin::Page(&page),
+            crate::Stage::Orchestrator,
             &encoded,
         );
-        let response = post_orchestrator(
+        let response = post_orchestrator_raw(
             &client,
             &page,
             &page.join("/fo/build/ray/token").unwrap(),
