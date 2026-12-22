@@ -263,6 +263,7 @@ mod tests {
     use std::thread;
 
     use super::*;
+    use pyo3::types::PyDict;
 
     #[test]
     fn python_unauthenticated_cleared_get_returns_a_response_without_cookies() {
@@ -290,15 +291,28 @@ mod tests {
 
         Python::initialize();
         Python::attach(|py| {
-            let browser = PyBrowser {
+            let browser = Py::new(py, PyBrowser {
                 inner: Arc::new(cfsolve::Browser::read(profile).unwrap()),
-            };
+            })
+            .unwrap();
             let asyncio = py.import("asyncio").unwrap();
             let event_loop = asyncio.call_method0("new_event_loop").unwrap();
             asyncio
                 .call_method1("set_event_loop", (&event_loop,))
                 .unwrap();
-            let awaitable = browser.get_cleared_unauthenticated(py, &url, None).unwrap();
+            let namespace = PyDict::new(py);
+            py.run(
+                c"async def unauthenticated_get(browser, url):\n    return await browser.get_cleared_unauthenticated(url)",
+                None,
+                Some(&namespace),
+            )
+            .unwrap();
+            let awaitable = namespace
+                .get_item("unauthenticated_get")
+                .unwrap()
+                .unwrap()
+                .call1((browser, &url))
+                .unwrap();
             let response = event_loop
                 .call_method1("run_until_complete", (awaitable,))
                 .unwrap();
