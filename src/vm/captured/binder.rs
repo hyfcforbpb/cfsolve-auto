@@ -1627,11 +1627,10 @@ fn enclosing_body<'ast>(
 
 fn declared_functions<'ast>(
     script: Script<'ast>,
-    body: &'ast FunctionBody<'ast>,
+    _body: &'ast FunctionBody<'ast>,
 ) -> HashMap<SymbolId, &'ast Function<'ast>> {
     script
         .functions()
-        .filter(|function| body.span.contains_inclusive(function.span))
         .filter_map(|function| Some((function.id.as_ref()?.symbol_id(), function)))
         .collect()
 }
