@@ -108,8 +108,8 @@ pub enum ExecutionPractice {
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct AttemptId {
     pub mechanism: MechanismKey,
-    pub claimed_invariant: String,
-    pub semantic_change: String,
+    pub claimed_invariant: SemanticInvariant,
+    pub semantic_change: GenericChangeKind,
     pub base_source_digest: Digest,
     pub sealed_evidence_digest: Digest,
     pub dependency_lock_digest: Digest,
@@ -118,14 +118,33 @@ pub struct AttemptId {
     pub attempt_digest: Digest,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SemanticInvariant {
+    ReadYourWrite,
+    ExactSourceIdentity,
+    ExactStageIdentity,
+    NativeIsolation,
+    FreshSeed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GenericChangeKind {
+    PackageRecapture,
+    StateCodecGeneralization,
+    GeneralMachineSemantics,
+    GeneralProtocolStateMachine,
+}
+
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize)]
 pub struct SemanticNoveltyKey(pub Digest);
 
 impl AttemptId {
     pub fn new(
         gap: &SemanticGap,
-        claimed_invariant: String,
-        semantic_change: String,
+        claimed_invariant: SemanticInvariant,
+        semantic_change: GenericChangeKind,
         base_source_digest: Digest,
         sealed_evidence_digest: Digest,
         dependency_lock_digest: Digest,
@@ -174,8 +193,8 @@ impl AttemptId {
         )?;
         Ok(Self {
             mechanism: self.mechanism.clone(),
-            claimed_invariant: self.claimed_invariant.clone(),
-            semantic_change: self.semantic_change.clone(),
+            claimed_invariant: self.claimed_invariant,
+            semantic_change: self.semantic_change,
             base_source_digest: self.base_source_digest.clone(),
             sealed_evidence_digest: self.sealed_evidence_digest.clone(),
             dependency_lock_digest: self.dependency_lock_digest.clone(),
@@ -739,10 +758,28 @@ mod tests {
     }
 
     fn hypothesis(fill: char) -> AttemptId {
+        let (invariant, change) = match fill {
+            'a' => (
+                SemanticInvariant::ReadYourWrite,
+                GenericChangeKind::PackageRecapture,
+            ),
+            'b' => (
+                SemanticInvariant::ExactSourceIdentity,
+                GenericChangeKind::StateCodecGeneralization,
+            ),
+            'c' => (
+                SemanticInvariant::ExactStageIdentity,
+                GenericChangeKind::GeneralMachineSemantics,
+            ),
+            _ => (
+                SemanticInvariant::NativeIsolation,
+                GenericChangeKind::GeneralProtocolStateMachine,
+            ),
+        };
         AttemptId::new(
             &gap(),
-            format!("invariant-{fill}"),
-            format!("change-{fill}"),
+            invariant,
+            change,
             digest('9'),
             digest(fill),
             digest('8'),
@@ -946,8 +983,8 @@ mod tests {
         );
         let rebased = AttemptId::new(
             &gap(),
-            "invariant-a".to_owned(),
-            "change-a".to_owned(),
+            SemanticInvariant::ReadYourWrite,
+            GenericChangeKind::PackageRecapture,
             digest('f'),
             digest('e'),
             digest('8'),
@@ -1020,7 +1057,8 @@ mod tests {
 
     #[test]
     fn proof_rejects_every_forbidden_executor_shortcut() {
-        let cases: [(ExecutionPractice, fn(&mut ProofBundle)); 5] = [
+        type PracticeMutation = fn(&mut ProofBundle);
+        let cases: [(ExecutionPractice, PracticeMutation); 5] = [
             (ExecutionPractice::ProductionReseed, |proof| {
                 proof.production_reseed_used = true;
             }),
