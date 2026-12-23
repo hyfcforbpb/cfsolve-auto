@@ -257,6 +257,10 @@ fn lexical_and_nested_function_bindings_keep_their_scope() {
             "return Global(\"x\")",
         ),
         (
+            "function f(a) { var x = 'window'; var g = function() { if (a) { var x = 1; } return x; }; return g(); }",
+            "return Const(Undefined)",
+        ),
+        (
             "function f(a) { var g = function() { if (a) { var x = 1; } return x; }; return g(); }",
             "return Const(Undefined)",
         ),
