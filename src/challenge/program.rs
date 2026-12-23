@@ -7,7 +7,8 @@ mod flow_order;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::RangeInclusive;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
+use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use num_bigint::BigUint;
 use oxc::ast::AstKind;
@@ -18,7 +19,9 @@ use oxc::ast::ast::{
 };
 use oxc::ast_visit::{Visit, walk};
 use oxc::semantic::{ScopeFlags, SymbolId};
+use oxc::span::Span;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::challenge::codec::{Codec, KEY_LENGTH, SEED_LENGTH};
@@ -125,6 +128,94 @@ pub struct ExportedField<'program> {
 pub struct PreparedSession<'source> {
     script: Script<'source>,
     program: ExtractedProgram,
+}
+
+/// A captured `initialize_key` call bound to exact source text, a call span, and program bytes.
+#[derive(Clone, Debug)]
+pub struct CapturedInitializeKey {
+    /// Exact call text, without the statement's trailing semicolon.
+    pub text: String,
+    /// The unique matching call expression's byte span in the same parsed source.
+    pub span: Span,
+    /// SHA-256 of the already-decoded literal initial VM program.
+    pub program_sha256: [u8; 32],
+}
+
+impl CapturedInitializeKey {
+    /// Binds one unique matching call whose literal first argument decodes to `program`.
+    pub fn bind(source: &Source, initialize_key: &str, program: &[u8]) -> Result<Self> {
+        let script = source.script();
+        let mut calls = InitializeCalls {
+            script,
+            text: initialize_key,
+            found: Vec::new(),
+        };
+        calls.visit_program(script.program);
+        ensure!(
+            !calls.found.is_empty(),
+            "captured_initialize_key_unbound: no call has the exact supplied text"
+        );
+        ensure!(
+            calls.found.len() == 1,
+            "captured_initialize_key_ambiguous: {} calls have the exact supplied text",
+            calls.found.len()
+        );
+        let (span, literal) = calls.found.pop().expect("one call was checked");
+        let literal = literal.context(
+            "captured_initialize_key_program_literal: the first argument is not a string literal",
+        )?;
+        let decoded = STANDARD
+            .decode(literal.trim())
+            .context("captured_initialize_key_program_literal: invalid base64")?;
+        ensure!(
+            decoded == program,
+            "captured_initialize_key_program_mismatch: literal bytes differ from the supplied program"
+        );
+        Ok(Self {
+            text: initialize_key.to_owned(),
+            span,
+            program_sha256: Sha256::digest(program).into(),
+        })
+    }
+
+    #[must_use]
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    fn validate(&self, source: &Source, program: &[u8]) -> Result<String> {
+        let bound = Self::bind(source, &self.text, program)?;
+        ensure!(
+            bound.span == self.span,
+            "captured_initialize_key_span_mismatch: the binding names a different call"
+        );
+        ensure!(
+            bound.program_sha256 == self.program_sha256,
+            "captured_initialize_key_program_mismatch: the binding names different bytes"
+        );
+        Ok(self.text.clone())
+    }
+}
+
+struct InitializeCalls<'text, 'ast> {
+    script: Script<'ast>,
+    text: &'text str,
+    found: Vec<(Span, Option<String>)>,
+}
+
+impl<'ast> Visit<'ast> for InitializeCalls<'_, 'ast> {
+    fn visit_call_expression(&mut self, call: &CallExpression<'ast>) {
+        if self.script.text(call) == self.text {
+            let literal = call
+                .arguments
+                .first()
+                .and_then(Argument::as_expression)
+                .and_then(ast::static_str)
+                .map(str::to_owned);
+            self.found.push((call.span, literal));
+        }
+        walk::walk_call_expression(self, call);
+    }
 }
 
 /// Why one captured entry cannot yet be promoted to a full first-payload session.
@@ -254,7 +345,7 @@ impl<'source> PreparedSession<'source> {
     /// Extracts the program from `source` fetched at `iframe_url`. Missing or ambiguous
     /// components are errors.
     pub fn try_new(source: &'source Source, iframe_url: &Url) -> Result<Self> {
-        Self::try_new_with_optional_entry(source, iframe_url, None)
+        Self::try_new_internal(source, iframe_url, Installation::Static(None))
     }
 
     /// Extracts the program using an atomic captured initialization root. Capture validation or
@@ -264,24 +355,44 @@ impl<'source> PreparedSession<'source> {
         iframe_url: &Url,
         entry: vm::CapturedEntry,
     ) -> Result<Self> {
-        Self::try_new_with_optional_entry(source, iframe_url, Some(entry))
+        Self::try_new_internal(source, iframe_url, Installation::Static(Some(entry)))
     }
 
-    fn try_new_with_optional_entry(
+    /// Extracts a session using only a complete captured prefix and an explicit initial call.
+    pub fn try_new_with_prefix(
         source: &'source Source,
         iframe_url: &Url,
-        entry: Option<vm::CapturedEntry>,
+        initial_program: &[u8],
+        initialize_key: &CapturedInitializeKey,
+        prefix: &'source vm::CapturedPrefix<'source>,
     ) -> Result<Self> {
-        use base64::Engine;
+        Self::try_new_internal(
+            source,
+            iframe_url,
+            Installation::Captured {
+                program: initial_program,
+                initialize_key,
+                prefix,
+            },
+        )
+    }
 
+    fn try_new_internal(
+        source: &'source Source,
+        iframe_url: &Url,
+        installation: Installation<'_, 'source>,
+    ) -> Result<Self> {
         let script = source.script();
         let request = InitialRequest::from_script(script, iframe_url)?;
-        let runner = vm::runner_name(script).with_context(|| {
-            format!(
-                "the script installs no program runner [{}]",
-                vm::runner_shape_summary(script)
-            )
-        })?;
+        let runner = match &installation {
+            Installation::Static(_) => Some(vm::runner_name(script).with_context(|| {
+                format!(
+                    "the script installs no program runner [{}]",
+                    vm::runner_shape_summary(script)
+                )
+            })?),
+            Installation::Captured { .. } => None,
+        };
         let mut components = Components {
             script,
             options: &request.options,
@@ -298,8 +409,13 @@ impl<'source> PreparedSession<'source> {
         let (backward_templates, backward_diag) = backward.finish();
         components.templates.extend(backward_templates);
         let encoder = candidates::exactly_one(components.encoders, "XHR body encoder")?;
-        let (initial_program, initialize_key) =
-            candidates::exactly_one(components.programs, "literal initial VM program")?;
+        let discovered = match &installation {
+            Installation::Static(_) => Some(candidates::exactly_one(
+                components.programs,
+                "literal initial VM program",
+            )?),
+            Installation::Captured { .. } => None,
+        };
         let payload_fields =
             candidates::exactly_one(components.templates, "first payload template")
                 .with_context(|| backward_diag.shape_summary())?
@@ -317,16 +433,47 @@ impl<'source> PreparedSession<'source> {
             .found
             .context("could not locate encoder's enclosing IIFE")??;
 
-        let initial_program = STANDARD
-            .decode(initial_program.trim())
-            .context("decoding the initial VM program")?;
-        // The program installs the key transform as `window[name] = factory(secret)`.
-        let installed = match entry {
-            Some(entry) => {
-                installed::read_from_entry(source, &initial_program, &root.key_transform, entry)?
+        let captured = matches!(installation, Installation::Captured { .. });
+        let (initialize_key, installed) = match installation {
+            Installation::Static(entry) => {
+                let (initial_program, initialize_key) =
+                    discovered.expect("static extraction discovered a program");
+                let initial_program = STANDARD
+                    .decode(initial_program.trim())
+                    .context("decoding the initial VM program")?;
+                // The program installs the key transform as `window[name] = factory(secret)`.
+                let installed = match entry {
+                    Some(entry) => installed::read_from_entry(
+                        source,
+                        &initial_program,
+                        &root.key_transform,
+                        entry,
+                    )?,
+                    None => installed::read(source, &initial_program, &root.key_transform)?,
+                };
+                (initialize_key, installed)
             }
-            None => installed::read(source, &initial_program, &root.key_transform)?,
+            Installation::Captured {
+                program,
+                initialize_key,
+                prefix,
+            } => {
+                let initialize_key = initialize_key.validate(source, program)?;
+                let listing = source.disassemble_captured_prefix(program, prefix)?;
+                let installed =
+                    installed::read_captured_listing(&listing, &root.key_transform, program)?;
+                (initialize_key, installed)
+            }
         };
+        ensure!(
+            !captured || installed.built.contains_key(&root.key_transform),
+            "captured_installed_key_missing: the captured Listing has no probe-built target transform"
+        );
+        ensure!(
+            !captured || installed.built.len() == 1,
+            "captured_installed_key_ambiguous: the captured Listing has {} proven transforms",
+            installed.built.len()
+        );
         let built = installed.built.get(&root.key_transform).with_context(|| {
             format!(
                 "the initial VM program does not build the key transform {} [{}]",
@@ -368,6 +515,15 @@ impl<'source> PreparedSession<'source> {
     pub fn state(&self) -> Result<ScriptState> {
         ScriptState::from_script(self.script, &self.program.request.options)
     }
+}
+
+enum Installation<'program, 'source> {
+    Static(Option<vm::CapturedEntry>),
+    Captured {
+        program: &'program [u8],
+        initialize_key: &'program CapturedInitializeKey,
+        prefix: &'source vm::CapturedPrefix<'source>,
+    },
 }
 
 /// State contributed by the encoder's enclosing IIFE.
@@ -679,7 +835,7 @@ struct Components<'session, 'a> {
     script: Script<'a>,
     options: &'session Options,
     /// The name the program runner is installed under.
-    runner: String,
+    runner: Option<String>,
     /// Functions whose result is handed straight to `send`.
     encoders: BTreeSet<Binding<'a>>,
     /// Literal programs passed to the runner, each with the source of its first call.
@@ -738,7 +894,10 @@ impl<'a> Visit<'a> for Components<'_, 'a> {
     }
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if vm::calls_runner(call, &self.runner)
+        if self
+            .runner
+            .as_deref()
+            .is_some_and(|runner| vm::calls_runner(call, runner))
             && let Some(program) = call
                 .arguments
                 .first()
@@ -949,7 +1108,7 @@ mod tests {
         let mut components = Components {
             script,
             options: &options,
-            runner: "run".to_owned(),
+            runner: Some("run".to_owned()),
             encoders: BTreeSet::new(),
             programs: BTreeMap::new(),
             templates: Vec::new(),

@@ -447,11 +447,20 @@ pub fn read_captured_prefix<'source>(
     prefix: &'source CapturedPrefix<'source>,
 ) -> Result<Installed> {
     let listing = source.disassemble_captured_prefix(program, prefix)?;
+    read_captured_listing(&listing, target_name, program)
+}
+
+/// Reads one concrete Listing already assembled from a complete captured prefix.
+pub(crate) fn read_captured_listing(
+    listing: &Listing,
+    target_name: &str,
+    program: &[u8],
+) -> Result<Installed> {
     ensure!(
         listing.failures.is_empty(),
         "captured_prefix_failures: installation requires a zero-failure Listing"
     );
-    read_listing(&listing, target_name, &Options::new(), program)
+    read_listing(listing, target_name, &Options::new(), program)
 }
 
 fn read_listing(listing: &Listing, target: &str, options: &Options, program: &[u8]) -> Result<Installed> {

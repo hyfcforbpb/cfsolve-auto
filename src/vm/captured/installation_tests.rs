@@ -600,3 +600,5 @@ fn captured_prefix_installation_failure_never_rescues_a_static_machine() {
             .contains("requires a captured definition")
     );
 }
+
+mod payload_tests;
