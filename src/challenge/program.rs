@@ -130,12 +130,17 @@ pub struct PreparedSession<'source> {
 /// Why one captured entry cannot yet be promoted to a full first-payload session.
 pub const CAPTURED_VALIDATION_REASON: &str = "full Listing, installed-key proof, and payload evaluation require a complete prefix or explicit per-step snapshots; one captured entry is validation-only";
 
+/// Evidence and remaining limits for a complete independent-snapshot prefix.
+pub const CAPTURED_PREFIX_VALIDATION_REASON: &str = "concrete Listing assembled from independent per-step captures with continuous=false; installed-key proof and payload evaluation remain unproven";
+
 /// Native evidence validated at one captured entry, explicitly bounded before installation.
 #[derive(Clone, Debug)]
 pub struct CapturedValidation {
     entry: vm::CapturedEntry,
     decoder: vm::Position,
     instruction: vm::Instruction,
+    listing: Option<vm::Listing>,
+    reason: &'static str,
 }
 
 impl CapturedValidation {
@@ -156,8 +161,16 @@ impl CapturedValidation {
     }
 
     #[must_use]
-    pub const fn full_listing_ready(&self) -> bool {
-        false
+    pub fn full_listing_ready(&self) -> bool {
+        self.listing.as_ref().is_some_and(|listing| {
+            listing.failures.is_empty()
+                && !listing.instructions.is_empty()
+                && listing.functions.first() == Some(&self.entry.position)
+                && listing
+                    .instructions
+                    .values()
+                    .all(|instruction| instruction.paths.len() == 1)
+        })
     }
 
     #[must_use]
@@ -165,9 +178,21 @@ impl CapturedValidation {
         false
     }
 
+    /// Independent snapshots do not establish continuous execution between captured positions.
+    #[must_use]
+    pub const fn continuous(&self) -> bool {
+        false
+    }
+
+    /// The concrete selected-path Listing, present only after complete-prefix validation.
+    #[must_use]
+    pub fn listing(&self) -> Option<&vm::Listing> {
+        self.listing.as_ref()
+    }
+
     #[must_use]
     pub fn reason(&self) -> &'static str {
-        CAPTURED_VALIDATION_REASON
+        self.reason
     }
 }
 
@@ -190,6 +215,39 @@ impl<'source> PreparedSession<'source> {
             entry,
             decoder,
             instruction,
+            listing: None,
+            reason: CAPTURED_VALIDATION_REASON,
+        })
+    }
+
+    /// Validates every atomic step and returns the concrete selected-path Listing.
+    ///
+    /// This proves Listing readiness only. Installation and first-payload evaluation remain later
+    /// gates, and the independent snapshots are not described as continuous replay.
+    pub fn validate_captured_prefix(
+        source: &'source Source,
+        prefix: &'source vm::CapturedPrefix<'source>,
+        program: &[u8],
+    ) -> Result<CapturedValidation> {
+        let listing = source.disassemble_captured_prefix(program, prefix)?;
+        let first = prefix
+            .steps()
+            .first()
+            .context("captured_prefix_empty: at least one captured step is required")?;
+        let entry = first.entry();
+        let machine = source.machine_from_captured(first, program)?;
+        let decoder = machine.decoder_position(program, entry.position.pc, entry.position.key)?;
+        let instruction = listing
+            .instructions
+            .get(&entry.position.pc)
+            .cloned()
+            .context("captured_prefix_entry_mismatch: first instruction is missing")?;
+        Ok(CapturedValidation {
+            entry,
+            decoder,
+            instruction,
+            listing: Some(listing),
+            reason: CAPTURED_PREFIX_VALIDATION_REASON,
         })
     }
 

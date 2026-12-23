@@ -105,18 +105,27 @@ impl Machine<'_> {
             }
         }
         let mut listing = walk.listing;
-        // Discovery order must not affect the output.
-        listing.functions[1..].sort_unstable();
-        listing.hidden.sort_by(|first, second| {
-            (first.compare, &first.string).cmp(&(second.compare, &second.string))
-        });
-        listing.failures.sort_unstable_by_key(|failure| failure.pc);
-        fuse_method_calls(&mut listing);
-        packed_names::fold(&mut listing);
-        encoded_strings::fold(&mut listing);
+        finalize_listing(&mut listing);
         profiling::report("VM");
         Ok(listing)
     }
+}
+
+/// Applies the ordinary deterministic listing folds to an already selected captured path.
+pub(super) fn finalize_captured_listing(listing: &mut Listing) {
+    finalize_listing(listing);
+}
+
+fn finalize_listing(listing: &mut Listing) {
+    // Discovery order must not affect the output.
+    listing.functions[1..].sort_unstable();
+    listing.hidden.sort_by(|first, second| {
+        (first.compare, &first.string).cmp(&(second.compare, &second.string))
+    });
+    listing.failures.sort_unstable_by_key(|failure| failure.pc);
+    fuse_method_calls(listing);
+    packed_names::fold(listing);
+    encoded_strings::fold(listing);
 }
 
 #[derive(Default)]

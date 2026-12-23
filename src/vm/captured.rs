@@ -4,19 +4,170 @@
 //! representation has no recognizer fallback. Every semantic session field is supplied by the
 //! capture. Maps of caches used only to speed up interpretation are initialized empty.
 
+use anyhow::{Context, Result, bail, ensure};
 use oxc::ast::ast::Function;
 
+use super::disassemble;
 use super::extract::Accessors;
 use super::interpret::NativeDispatch;
 use super::machine::Definition;
-use super::output::CapturedEntry;
+use super::output::{CapturedEntry, Exit, Listing, Position};
 use super::registers::Members;
 use super::session::Handler;
 use super::value::Value;
 use super::{HashMap, HashSet};
 use crate::js::ast::{Binding, Script};
+use crate::script::Source;
 
 mod binder;
+
+/// Independent atomic snapshots that form one selected initialization path.
+///
+/// Each definition remains valid only at its own captured entry. The snapshots are deliberately
+/// not merged into a continuous machine session.
+pub struct CapturedPrefix<'ast> {
+    steps: Vec<CapturedDefinition<'ast>>,
+}
+
+impl<'ast> CapturedPrefix<'ast> {
+    /// Checks the cross-step identity invariants available before native instruction decoding.
+    pub fn from_steps(steps: Vec<CapturedDefinition<'ast>>) -> Result<Self> {
+        let Some(first) = steps.first() else {
+            bail!("captured_prefix_empty: at least one captured step is required");
+        };
+        let mut pcs = HashSet::default();
+        for (seq, step) in steps.iter().enumerate() {
+            ensure!(
+                step.source_sha256 == first.source_sha256,
+                "captured_prefix_source_mismatch at seq {seq}"
+            );
+            ensure!(
+                step.program_sha256 == first.program_sha256,
+                "captured_prefix_program_mismatch at seq {seq}"
+            );
+            ensure!(
+                pcs.insert(step.entry.position.pc),
+                "captured_prefix_duplicate_pc at seq {}: pc {}",
+                seq,
+                step.entry.position.pc
+            );
+        }
+        Ok(Self { steps })
+    }
+
+    #[must_use]
+    pub fn steps(&self) -> &[CapturedDefinition<'ast>] {
+        &self.steps
+    }
+
+    /// Atomic per-position snapshots are not a continuous replay session.
+    #[must_use]
+    pub const fn continuous(&self) -> bool {
+        false
+    }
+}
+
+impl Source {
+    /// Assembles the one native path witnessed by a complete captured prefix.
+    ///
+    /// Every step constructs through [`Source::machine_from_captured`]. A nonterminal instruction
+    /// must have exactly one path to the next captured entry; the final instruction must have
+    /// exactly one returning path. No static machine or static entry is consulted.
+    pub fn disassemble_captured_prefix<'source>(
+        &'source self,
+        program: &[u8],
+        prefix: &'source CapturedPrefix<'source>,
+    ) -> Result<Listing> {
+        let first = prefix
+            .steps
+            .first()
+            .context("captured_prefix_empty: at least one captured step is required")?;
+        let mut listing = Listing::default();
+        listing.functions.push(first.entry.position);
+
+        for (seq, captured) in prefix.steps.iter().enumerate() {
+            let entry = captured.entry;
+            let machine = self
+                .machine_from_captured(captured, program)
+                .with_context(|| format!("captured_prefix_machine at seq {seq}"))?;
+            let mut instruction = machine
+                .instruction(program, entry.position.pc, entry.position.key)
+                .with_context(|| format!("captured_prefix_instruction at seq {seq}"))?;
+            ensure!(
+                instruction.pc == entry.position.pc
+                    && instruction.key == entry.position.key
+                    && instruction.opcode == entry.opcode,
+                "captured_prefix_entry_mismatch at seq {seq}"
+            );
+            ensure!(
+                instruction
+                    .paths
+                    .iter()
+                    .all(|path| { !matches!(path.exit, Exit::Unfollowed { .. } | Exit::Throw) }),
+                "captured_prefix_invalid_exit at seq {seq}: Unfollowed and Throw paths are not complete evidence"
+            );
+
+            let next = prefix.steps.get(seq + 1).map(|step| step.entry.position);
+            let mut selected = instruction.paths.into_iter().filter(|path| {
+                match (next, path.exit.continues_at()) {
+                    (Some(expected), Some(actual)) => expected == actual,
+                    (None, None) => path.exit == Exit::Return,
+                    _ => false,
+                }
+            });
+            let Some(path) = selected.next() else {
+                if let Some(expected) = next {
+                    bail!(
+                        "captured_prefix_missing_continuation at seq {seq}: no native path from {} reaches {expected}",
+                        entry.position
+                    );
+                }
+                bail!(
+                    "captured_prefix_incomplete at seq {seq}: final native instruction does not Return"
+                );
+            };
+            ensure!(
+                selected.next().is_none(),
+                "captured_prefix_ambiguous_path at seq {seq}: multiple native paths match the captured continuation"
+            );
+            instruction.paths = vec![path];
+
+            for effect in instruction.effects() {
+                effect.visit_terms(&mut |term| {
+                    if let super::Term::Closure { pc, key, .. } = term {
+                        let entry = Position::new(*pc, *key);
+                        if !listing.functions.contains(&entry) {
+                            listing.functions.push(entry);
+                        }
+                    }
+                });
+            }
+            ensure!(
+                listing
+                    .instructions
+                    .insert(instruction.pc, instruction)
+                    .is_none(),
+                "captured_prefix_duplicate_pc at seq {seq}"
+            );
+        }
+
+        for entry in listing.functions.iter().skip(1) {
+            let instruction = listing.instructions.get(&entry.pc).with_context(|| {
+                format!("captured_prefix_missing_closure: no captured instruction at {entry}")
+            })?;
+            ensure!(
+                instruction.key == entry.key,
+                "captured_prefix_missing_closure: captured key mismatch at {entry}"
+            );
+        }
+        ensure!(
+            listing.failures.is_empty(),
+            "captured_prefix_failures: a complete prefix cannot contain failures"
+        );
+        disassemble::finalize_captured_listing(&mut listing);
+        Ok(listing)
+    }
+}
 
 /// A complete captured VM definition and the session state observed at its entry.
 ///

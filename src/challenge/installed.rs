@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use oxc::syntax::operator::BinaryOperator;
 
 use crate::js::{JsObject, JsValue, Options, Window, json};
@@ -18,7 +18,9 @@ use crate::listing::fold::{Frame, Known};
 use crate::listing::query;
 use crate::script::Source;
 use crate::vm::key_factory::{KeyFactoryError, ProbeEvidence};
-use crate::vm::{self, CapturedEntry, Cause, Constant, Effect, Exit, Listing, Term};
+use crate::vm::{
+    self, CapturedEntry, CapturedPrefix, Cause, Constant, Effect, Exit, Listing, Term,
+};
 
 mod audit;
 
@@ -431,6 +433,24 @@ pub fn read_from_entry(
     entry: CapturedEntry,
 ) -> Result<Installed> {
     let listing = source.disassemble_from_captured_entry(program, entry)?;
+    read_listing(&listing, target_name, &Options::new(), program)
+}
+
+/// Recovers installed values from a complete independent-snapshot captured prefix.
+///
+/// The captured loader validates every native step and final termination before the ordinary
+/// installation reader runs. No static machine or captured-entry fallback is attempted.
+pub fn read_captured_prefix<'source>(
+    source: &'source Source,
+    program: &[u8],
+    target_name: &str,
+    prefix: &'source CapturedPrefix<'source>,
+) -> Result<Installed> {
+    let listing = source.disassemble_captured_prefix(program, prefix)?;
+    ensure!(
+        listing.failures.is_empty(),
+        "captured_prefix_failures: installation requires a zero-failure Listing"
+    );
     read_listing(&listing, target_name, &Options::new(), program)
 }
 

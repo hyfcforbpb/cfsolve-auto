@@ -3,6 +3,7 @@ use oxc::ast::ast::{Expression, Function, MemberExpression, Statement};
 use sha2::{Digest, Sha256};
 
 use super::{CapturedDefinition, CapturedLayout, CapturedSession};
+use crate::challenge::installed;
 use crate::challenge::program::PreparedSession;
 use crate::js::ast::Script;
 use crate::script::Source;
@@ -12,9 +13,9 @@ use crate::vm::machine::Definition;
 use crate::vm::registers::Members;
 use crate::vm::session::{Handler, HandlerFunction};
 use crate::vm::value::Value;
-use crate::vm::{CapturedEntry, HashMap, Position};
+use crate::vm::{CapturedEntry, CapturedPrefix, Exit, HashMap, Position};
 
-const PROGRAM: &[u8] = &[101];
+const PROGRAM: &[u8] = &[101, 0, 0, 0, 0, 101];
 const SOURCE: &str = r#"
     function factory() {
         class Machine { constructor() {} }
@@ -23,6 +24,9 @@ const SOURCE: &str = r#"
         function write(registers, index, value) { registers[index] = value; }
         function handler(machine) {
             machine.R[machine.pcField] = 5;
+        }
+        function terminal_handler(machine) {
+            machine.R[machine.pcField] = NaN;
         }
         function dispatch(machine, registers, program) {
             var opcode;
@@ -40,6 +44,13 @@ fn hash(bytes: impl AsRef<[u8]>) -> [u8; 32] {
     Sha256::digest(bytes.as_ref()).into()
 }
 
+fn expected_error<T, E>(result: Result<T, E>, message: &str) -> E {
+    match result {
+        Ok(_) => panic!("{message}"),
+        Err(error) => error,
+    }
+}
+
 fn named<'a>(script: Script<'a>, name: &str) -> &'a Function<'a> {
     script
         .functions()
@@ -54,7 +65,22 @@ fn entry() -> CapturedEntry {
     }
 }
 
+fn terminal_entry() -> CapturedEntry {
+    CapturedEntry {
+        position: Position::new(5, 2),
+        opcode: 182,
+    }
+}
+
 fn captured(script: Script<'_>, entry: CapturedEntry) -> CapturedDefinition<'_> {
+    captured_with_handler(script, entry, "handler")
+}
+
+fn captured_with_handler<'a>(
+    script: Script<'a>,
+    entry: CapturedEntry,
+    handler_name: &str,
+) -> CapturedDefinition<'a> {
     let body = named(script, "factory").body.as_deref().unwrap();
     let class = script
         .nodes
@@ -62,7 +88,7 @@ fn captured(script: Script<'_>, entry: CapturedEntry) -> CapturedDefinition<'_> 
         .find_map(|node| AstKind::as_class(node.kind()))
         .expect("captured class");
     let dispatch_function = named(script, "dispatch");
-    let handler = named(script, "handler");
+    let handler = named(script, handler_name);
     let accessors = Accessors {
         read: named(script, "read"),
         write: named(script, "write"),
@@ -182,6 +208,14 @@ fn captured(script: Script<'_>, entry: CapturedEntry) -> CapturedDefinition<'_> 
     )
 }
 
+fn captured_prefix<'a>(script: Script<'a>) -> CapturedPrefix<'a> {
+    CapturedPrefix::from_steps(vec![
+        captured(script, entry()),
+        captured_with_handler(script, terminal_entry(), "terminal_handler"),
+    ])
+    .unwrap()
+}
+
 #[test]
 fn prepared_session_captured_validation_preserves_native_instruction_evidence() {
     let source = Source::try_new_captured(SOURCE).unwrap();
@@ -263,4 +297,265 @@ fn prepared_session_captured_validation_rejects_an_entry_mismatch() {
     let error = PreparedSession::validate_captured(&source, &captured, PROGRAM).unwrap_err();
 
     assert!(error.to_string().contains("captured entry opcode"));
+}
+
+#[test]
+fn captured_prefix_assembles_a_concrete_listing_and_truthful_readiness() {
+    let source = Source::try_new_captured(SOURCE).unwrap();
+    let prefix = captured_prefix(source.script());
+    assert!(source.machine().is_err());
+    assert!(!prefix.continuous());
+
+    let listing = source
+        .disassemble_captured_prefix(PROGRAM, &prefix)
+        .unwrap();
+
+    assert_eq!(listing.instructions.len(), 2);
+    assert_eq!(listing.functions.first(), Some(&Position::new(0, 211)));
+    assert!(listing.failures.is_empty());
+    let first = &listing.instructions[&0];
+    assert_eq!(first.paths.len(), 1);
+    assert_eq!(first.paths[0].exit, Exit::Next { pc: 5, key: 2 });
+    let last = &listing.instructions[&5];
+    assert_eq!(last.paths.len(), 1);
+    assert_eq!(last.paths[0].exit, Exit::Return);
+
+    let validation = PreparedSession::validate_captured_prefix(&source, &prefix, PROGRAM).unwrap();
+    assert!(validation.full_listing_ready());
+    assert!(!validation.payload_ready());
+    assert!(!validation.continuous());
+    assert_eq!(validation.listing().unwrap().instructions.len(), 2);
+    assert!(validation.reason().contains("continuous=false"));
+    assert!(source.machine().is_err());
+}
+
+#[test]
+fn captured_prefix_read_captured_prefix_uses_the_existing_listing_reader() {
+    let source = Source::try_new_captured(SOURCE).unwrap();
+    let prefix = captured_prefix(source.script());
+
+    let installed = installed::read_captured_prefix(&source, PROGRAM, "target", &prefix).unwrap();
+
+    assert_eq!(installed.diagnostics.instructions_total, 2);
+    assert_eq!(installed.diagnostics.initialization_instructions, 2);
+    assert!(installed.built.is_empty());
+}
+
+#[test]
+fn captured_prefix_retains_only_the_path_to_the_next_capture() {
+    let text = SOURCE.replace(
+        "        function terminal_handler(machine) {",
+        "        function branch_handler(machine) {\n\
+             if (machine.R[7]) {\n\
+                 machine.R[machine.pcField] = 6;\n\
+             } else {\n\
+                 machine.R[machine.pcField] = 5;\n\
+             }\n\
+         }\n\
+         function terminal_handler(machine) {",
+    );
+    let source = Source::try_new_captured(&text).unwrap();
+    let prefix = CapturedPrefix::from_steps(vec![
+        captured_with_handler(source.script(), entry(), "branch_handler"),
+        captured_with_handler(source.script(), terminal_entry(), "terminal_handler"),
+    ])
+    .unwrap();
+
+    let listing = source
+        .disassemble_captured_prefix(PROGRAM, &prefix)
+        .unwrap();
+
+    assert_eq!(listing.instructions[&0].paths.len(), 1);
+    assert_eq!(
+        listing.instructions[&0].paths[0].exit,
+        Exit::Next { pc: 5, key: 2 }
+    );
+}
+
+#[test]
+fn captured_prefix_rejects_two_paths_to_the_next_capture() {
+    let text = SOURCE.replace(
+        "        function terminal_handler(machine) {",
+        "        function branch_handler(machine) {\n\
+             if (machine.R[7]) {\n\
+                 machine.R[8] = 1;\n\
+                 machine.R[machine.pcField] = 5;\n\
+             } else {\n\
+                 machine.R[8] = 2;\n\
+                 machine.R[machine.pcField] = 5;\n\
+             }\n\
+         }\n\
+         function terminal_handler(machine) {",
+    );
+    let source = Source::try_new_captured(&text).unwrap();
+    let prefix = CapturedPrefix::from_steps(vec![
+        captured_with_handler(source.script(), entry(), "branch_handler"),
+        captured_with_handler(source.script(), terminal_entry(), "terminal_handler"),
+    ])
+    .unwrap();
+
+    let error = expected_error(
+        source.disassemble_captured_prefix(PROGRAM, &prefix),
+        "two matching native paths must fail",
+    );
+
+    assert!(error.to_string().contains("captured_prefix_ambiguous_path"));
+}
+
+#[test]
+fn captured_prefix_rejects_an_empty_prefix() {
+    let error = expected_error(
+        CapturedPrefix::from_steps(Vec::new()),
+        "an empty captured prefix must fail",
+    );
+
+    assert!(error.to_string().contains("captured_prefix_empty"));
+}
+
+#[test]
+fn captured_prefix_rejects_a_missing_terminal_step() {
+    let source = Source::try_new_captured(SOURCE).unwrap();
+    let prefix = CapturedPrefix::from_steps(vec![captured(source.script(), entry())]).unwrap();
+
+    let error = expected_error(
+        source.disassemble_captured_prefix(PROGRAM, &prefix),
+        "a continuing final step must fail",
+    );
+
+    assert!(error.to_string().contains("captured_prefix_incomplete"));
+}
+
+#[test]
+fn captured_prefix_rejects_reordered_steps() {
+    let source = Source::try_new_captured(SOURCE).unwrap();
+    let prefix = CapturedPrefix::from_steps(vec![
+        captured_with_handler(source.script(), terminal_entry(), "terminal_handler"),
+        captured(source.script(), entry()),
+    ])
+    .unwrap();
+
+    let error = expected_error(
+        source.disassemble_captured_prefix(PROGRAM, &prefix),
+        "reordered captured steps must fail",
+    );
+
+    assert!(
+        error
+            .to_string()
+            .contains("captured_prefix_missing_continuation")
+    );
+}
+
+#[test]
+fn captured_prefix_rejects_a_mismatched_next_entry() {
+    let source = Source::try_new_captured(SOURCE).unwrap();
+    let mut terminal = terminal_entry();
+    terminal.position.key = 3;
+    let prefix = CapturedPrefix::from_steps(vec![
+        captured(source.script(), entry()),
+        captured_with_handler(source.script(), terminal, "terminal_handler"),
+    ])
+    .unwrap();
+
+    let error = expected_error(
+        source.disassemble_captured_prefix(PROGRAM, &prefix),
+        "a mismatched continuation key must fail",
+    );
+
+    assert!(
+        error
+            .to_string()
+            .contains("captured_prefix_missing_continuation")
+    );
+    assert!(error.to_string().contains("5:3"));
+}
+
+#[test]
+fn captured_prefix_rejects_a_cross_step_program_mismatch() {
+    let source = Source::try_new_captured(SOURCE).unwrap();
+    let mut terminal = captured_with_handler(source.script(), terminal_entry(), "terminal_handler");
+    terminal.program_sha256[0] ^= 1;
+
+    let error = expected_error(
+        CapturedPrefix::from_steps(vec![captured(source.script(), entry()), terminal]),
+        "different captured programs must fail",
+    );
+
+    assert!(
+        error
+            .to_string()
+            .contains("captured_prefix_program_mismatch")
+    );
+}
+
+#[test]
+fn captured_prefix_rejects_a_native_entry_opcode_mismatch() {
+    let source = Source::try_new_captured(SOURCE).unwrap();
+    let mut terminal = terminal_entry();
+    terminal.opcode = 183;
+    let prefix = CapturedPrefix::from_steps(vec![
+        captured(source.script(), entry()),
+        captured_with_handler(source.script(), terminal, "terminal_handler"),
+    ])
+    .unwrap();
+
+    let error = expected_error(
+        source.disassemble_captured_prefix(PROGRAM, &prefix),
+        "a native opcode mismatch must fail",
+    );
+
+    assert!(format!("{error:#}").contains("captured entry opcode"));
+}
+
+#[test]
+fn captured_prefix_rejects_an_instruction_failure_without_a_partial_listing() {
+    let text = SOURCE.replace(
+        "machine.R[machine.pcField] = 5;",
+        "machine.R[machine.pcField] = 7;",
+    );
+    let source = Source::try_new_captured(&text).unwrap();
+    let terminal = CapturedEntry {
+        position: Position::new(7, 2),
+        opcode: 182,
+    };
+    let prefix = CapturedPrefix::from_steps(vec![
+        captured(source.script(), entry()),
+        captured_with_handler(source.script(), terminal, "terminal_handler"),
+    ])
+    .unwrap();
+
+    let error = expected_error(
+        source.disassemble_captured_prefix(PROGRAM, &prefix),
+        "a native instruction failure must fail the whole prefix",
+    );
+
+    assert!(format!("{error:#}").contains("captured_prefix_machine at seq 1"));
+    assert!(format!("{error:#}").contains("past the end"));
+}
+
+#[test]
+fn captured_prefix_installation_failure_never_rescues_a_static_machine() {
+    let source = Source::try_new_captured(SOURCE).unwrap();
+    let mut steps = vec![
+        captured(source.script(), entry()),
+        captured_with_handler(source.script(), terminal_entry(), "terminal_handler"),
+    ];
+    for step in &mut steps {
+        step.source_sha256[0] ^= 1;
+    }
+    let prefix = CapturedPrefix::from_steps(steps).unwrap();
+    assert!(source.machine().is_err());
+
+    let error = expected_error(
+        installed::read_captured_prefix(&source, PROGRAM, "target", &prefix),
+        "captured installation failure must not use a static machine",
+    );
+
+    assert!(format!("{error:#}").contains("captured source hash"));
+    let static_error = source.machine().map(|_| ()).unwrap_err();
+    assert!(
+        static_error
+            .to_string()
+            .contains("requires a captured definition")
+    );
 }

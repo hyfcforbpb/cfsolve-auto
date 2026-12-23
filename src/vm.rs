@@ -25,7 +25,7 @@ mod registers;
 mod session;
 mod value;
 
-pub use captured::{CapturedDefinition, CapturedLayout, CapturedSession};
+pub use captured::{CapturedDefinition, CapturedLayout, CapturedPrefix, CapturedSession};
 pub use disassemble::catch_frame;
 pub(crate) use extract::{calls_runner, runner_name, runner_shape_summary};
 pub(crate) use interpret::key_factory;
