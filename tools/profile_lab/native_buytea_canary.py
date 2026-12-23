@@ -1267,11 +1267,6 @@ def _run_spawned_attempt(
     return outcome
 
 
-def _is_cancelled() -> bool:
-    task = asyncio.current_task()
-    return task is not None and task.cancelling() > 0
-
-
 async def _negative_control(
     control: Any, target: str, timeout: float | None,
 ) -> dict[str, Any]:
@@ -1288,8 +1283,6 @@ async def _negative_control(
         response = await request if timeout is None else await asyncio.wait_for(request, timeout)
         accepted = _accepted_response(response, target)
     except (asyncio.TimeoutError, TimeoutError):
-        if _is_cancelled():
-            raise
         return {
             "status": "FAILED",
             "category": "negative_control_timeout",
@@ -1297,8 +1290,6 @@ async def _negative_control(
             "negative_control": "INCONCLUSIVE",
         }
     except Exception as exc:
-        if _is_cancelled():
-            raise
         result = _failure(exc)
         result.update(stage="negative_control", negative_control="INCONCLUSIVE")
         return result
@@ -1337,6 +1328,7 @@ def run_canary(
 
     async def _solve() -> dict[str, Any]:
         browsers: list[Any] = []
+        cancelled = False
         try:
             try:
                 profile, answers = await asyncio.to_thread(_profile_loader)
@@ -1369,12 +1361,8 @@ def run_canary(
                     options=native.Options(sink=evidence, raw_sink=False),
                 )
             except (asyncio.TimeoutError, TimeoutError):
-                if _is_cancelled():
-                    raise
                 return {"status": "FAILED", "category": "solve_timeout"}
             except Exception as exc:
-                if _is_cancelled():
-                    raise
                 return _failure(exc)
 
             _apply_freshness(result, evidence, direct_jsd=True)
@@ -1399,16 +1387,12 @@ def run_canary(
                         "stage": "get_cleared",
                     }
             except (asyncio.TimeoutError, TimeoutError):
-                if _is_cancelled():
-                    raise
                 return {
                     "status": "FAILED",
                     "category": "get_cleared_timeout",
                     "stage": "get_cleared",
                 }
             except Exception as exc:
-                if _is_cancelled():
-                    raise
                 result = _failure(exc)
                 result["stage"] = "get_cleared"
                 return result
@@ -1418,8 +1402,6 @@ def run_canary(
                     native.Browser.from_json, dict(profile), None, None,
                 )
             except Exception as exc:
-                if _is_cancelled():
-                    raise
                 result = _failure(exc)
                 result.update(stage="negative_control", negative_control="INCONCLUSIVE")
                 return result
@@ -1436,8 +1418,11 @@ def run_canary(
                 "negative_control": "PASS",
             })
             return result
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         finally:
-            if not _is_cancelled():
+            if not cancelled:
                 for browser in browsers:
                     await _cleanup_browser(browser)
 

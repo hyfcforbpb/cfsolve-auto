@@ -900,6 +900,32 @@ class TestGetClearedDiagnostics:
 
 
 class TestOverallDeadline:
+    def test_python310_task_api_success(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        canary = _import_canary()
+        monkeypatch.setattr(canary.asyncio, "current_task", lambda: object())
+        native = _fake_native(
+            solve_outcome=_cleared_outcome(),
+            get_cleared_response=_ok_response(),
+        )
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=10,
+        )
+        assert result["status"] == "CLEARED"
+
+    def test_python310_task_api_outer_timeout(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        canary = _import_canary()
+        monkeypatch.setattr(canary.asyncio, "current_task", lambda: object())
+        native = _fake_native(
+            solve_outcome=_cleared_outcome(),
+            get_cleared_response=_ok_response(),
+            solve_delay=0.05,
+        )
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=0.01,
+        )
+        assert result["category"] == "overall_timeout"
+        assert result["stage"] == "overall"
+
     def test_solve_candidate_and_control_share_one_budget(self) -> None:
         canary = _import_canary()
         native = _fake_native(
