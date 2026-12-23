@@ -4,8 +4,12 @@
 //! or sign packages, resolve remote artifacts, execute payloads, or claim native acceptance.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+
+#[path = "self_healing.rs"]
+pub mod self_healing;
 
 pub const EXECUTION_PACKAGE_SCHEMA: &str = "native-execution-package-v2";
 
@@ -41,6 +45,12 @@ impl TryFrom<String> for Digest {
 impl From<Digest> for String {
     fn from(value: Digest) -> Self {
         value.0
+    }
+}
+
+impl Default for Digest {
+    fn default() -> Self {
+        Self(format!("sha256:{}", "0".repeat(64)))
     }
 }
 
@@ -161,6 +171,7 @@ pub struct OperationRequirement {
 #[serde(deny_unknown_fields)]
 pub struct NativeExecutionPackage {
     pub schema: String,
+    #[serde(skip)]
     pub package_id: Digest,
     pub compatibility: Compatibility,
     pub sources: Vec<SourceBinding>,
@@ -220,7 +231,14 @@ pub struct NativeSupport {
 #[serde(rename_all = "snake_case")]
 pub enum SemanticGapKind {
     UnsupportedOperation(NativeOperation),
+    EmptyOperationSet,
+    UnknownProgram,
+    MissingRequiredValue,
+    AmbiguousContinuation,
 }
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct MechanismKey(pub Digest);
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -233,9 +251,17 @@ pub struct SemanticGap {
     pub provenance: String,
 }
 
+impl SemanticGap {
+    pub fn mechanism_key(&self) -> Result<MechanismKey, PackageValidationError> {
+        canonical_digest("cfsolve:semantic-mechanism:v1\0", &self.kind).map(MechanismKey)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PackageValidationError {
     InvalidDigest,
+    CanonicalEncoding,
+    PackageIdMismatch,
     UnsupportedSchema,
     CompatibilityMismatch,
     StaticFallbackForbidden,
@@ -276,6 +302,16 @@ impl PreparedPackage {
         {
             return Err(PackageValidationError::StaticFallbackForbidden);
         }
+        if package.operations.is_empty() {
+            return Err(PackageValidationError::SemanticGap(SemanticGap {
+                kind: SemanticGapKind::EmptyOperationSet,
+                program_id: String::new(),
+                pc: 0,
+                key: 0,
+                binding: "operations".to_owned(),
+                provenance: EXECUTION_PACKAGE_SCHEMA.to_owned(),
+            }));
+        }
         if package.compatibility.ir_semantics != support.ir_semantics
             || package.compatibility.engine_semantics_sha256 != support.engine_semantics_sha256
             || package.compatibility.native_abi_sha256 != support.native_abi_sha256
@@ -283,10 +319,27 @@ impl PreparedPackage {
         {
             return Err(PackageValidationError::CompatibilityMismatch);
         }
+        if package.package_id != package.recomputed_package_id()? {
+            return Err(PackageValidationError::PackageIdMismatch);
+        }
 
         check_expected_identity(&package, expected)?;
         check_observed_identity(expected, observed)?;
         for requirement in &package.operations {
+            if !package
+                .programs
+                .iter()
+                .any(|program| program.program_id == requirement.program_id)
+            {
+                return Err(PackageValidationError::SemanticGap(SemanticGap {
+                    kind: SemanticGapKind::UnknownProgram,
+                    program_id: requirement.program_id.clone(),
+                    pc: requirement.pc,
+                    key: requirement.key,
+                    binding: requirement.binding.clone(),
+                    provenance: requirement.provenance.clone(),
+                }));
+            }
             if !support.operations.contains(&requirement.operation) {
                 return Err(PackageValidationError::SemanticGap(SemanticGap {
                     kind: SemanticGapKind::UnsupportedOperation(requirement.operation),
@@ -312,6 +365,58 @@ impl PreparedPackage {
     pub fn identity(&self) -> &ExecutionIdentity {
         &self.identity
     }
+}
+
+impl NativeExecutionPackage {
+    pub fn seal(mut self) -> Result<Self, PackageValidationError> {
+        self.package_id = self.recomputed_package_id()?;
+        Ok(self)
+    }
+
+    pub fn recomputed_package_id(&self) -> Result<Digest, PackageValidationError> {
+        canonical_digest("cfsolve:native-execution-package:v2\0", self)
+    }
+
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, PackageValidationError> {
+        let value =
+            serde_json::to_value(self).map_err(|_| PackageValidationError::CanonicalEncoding)?;
+        serde_json::to_vec(&canonical_json(value))
+            .map_err(|_| PackageValidationError::CanonicalEncoding)
+    }
+}
+
+fn canonical_json(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(object) => {
+            let mut entries: Vec<_> = object
+                .into_iter()
+                .map(|(key, value)| (key, canonical_json(value)))
+                .collect();
+            entries.sort_by(|left, right| left.0.cmp(&right.0));
+            let mut canonical = serde_json::Map::new();
+            for (key, value) in entries {
+                canonical.insert(key, value);
+            }
+            serde_json::Value::Object(canonical)
+        }
+        serde_json::Value::Array(values) => {
+            serde_json::Value::Array(values.into_iter().map(canonical_json).collect())
+        }
+        scalar => scalar,
+    }
+}
+
+pub(crate) fn canonical_digest<T: Serialize>(
+    domain: &str,
+    value: &T,
+) -> Result<Digest, PackageValidationError> {
+    let value =
+        serde_json::to_value(value).map_err(|_| PackageValidationError::CanonicalEncoding)?;
+    let encoded = serde_json::to_vec(&canonical_json(value))
+        .map_err(|_| PackageValidationError::CanonicalEncoding)?;
+    let mut input = domain.as_bytes().to_vec();
+    input.extend_from_slice(&encoded);
+    Digest::new(format!("sha256:{:x}", Sha256::digest(&input)))
 }
 
 fn check_expected_identity(
@@ -421,6 +526,7 @@ pub struct GenerationKey {
     pub engine_semantics_sha256: Digest,
     pub native_abi_sha256: Digest,
     pub ir_semantics: String,
+    pub semantic_compatibility_id: String,
     pub stage_graph_sha256: Digest,
 }
 
@@ -437,6 +543,11 @@ impl GenerationKey {
                 .clone(),
             native_abi_sha256: prepared.package.compatibility.native_abi_sha256.clone(),
             ir_semantics: prepared.package.compatibility.ir_semantics.clone(),
+            semantic_compatibility_id: prepared
+                .package
+                .compatibility
+                .semantic_compatibility_id
+                .clone(),
             stage_graph_sha256: prepared.package.protocol.stage_graph_sha256.clone(),
         }
     }
@@ -450,10 +561,27 @@ pub struct PackageLease {
 }
 
 #[derive(Clone, Debug)]
+struct LeaseRecord {
+    generation_id: u64,
+    attempt_id: String,
+    active: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GenerationLifecycle {
+    Active,
+    Retiring,
+    Drained,
+    Quarantined,
+    Disposed,
+}
+
+#[derive(Clone, Debug)]
 pub struct RollbackReadiness {
     pub target_generation_id: u64,
     pub target_package_id: Digest,
     pub observed_identity: ExecutionIdentity,
+    pub observed_compatibility: Compatibility,
     pub retained_artifacts: bool,
     pub current_proof: bool,
     pub isolated_native_acceptance: bool,
@@ -468,6 +596,7 @@ pub struct ActiveGeneration {
     release_sequence: u64,
     accepting_new: bool,
     lease_count: u64,
+    lifecycle: GenerationLifecycle,
 }
 
 impl ActiveGeneration {
@@ -486,6 +615,10 @@ impl ActiveGeneration {
     pub fn release_sequence(&self) -> u64 {
         self.release_sequence
     }
+
+    pub fn lifecycle(&self) -> GenerationLifecycle {
+        self.lifecycle
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -500,7 +633,14 @@ pub enum RegistryError {
     DuplicateLeaseAttempt,
     UnknownLease,
     LeaseBindingMismatch,
+    LeaseAttemptMismatch,
+    LeaseNotActive,
     IdentityMismatch,
+    RollbackRequired,
+    LeasedGeneration,
+    GenerationActive,
+    GenerationNotDrained,
+    UnknownGeneration,
 }
 
 impl fmt::Display for RegistryError {
@@ -515,11 +655,14 @@ impl std::error::Error for RegistryError {}
 pub struct GenerationRegistry {
     active: u64,
     generations: BTreeMap<u64, ActiveGeneration>,
-    leases: BTreeMap<u64, u64>,
+    leases: BTreeMap<u64, LeaseRecord>,
     lease_attempts: BTreeSet<String>,
     quarantined_packages: BTreeSet<Digest>,
+    quarantined_generations: BTreeSet<u64>,
     next_generation_id: u64,
     next_lease_id: u64,
+    previous_good: Option<u64>,
+    disposed_generations: BTreeSet<u64>,
     release_sequence: u64,
     lease_epoch: u64,
 }
@@ -540,6 +683,7 @@ impl GenerationRegistry {
             release_sequence,
             accepting_new: true,
             lease_count: 0,
+            lifecycle: GenerationLifecycle::Active,
         };
         Ok(Self {
             active: generation_id,
@@ -547,8 +691,11 @@ impl GenerationRegistry {
             leases: BTreeMap::new(),
             lease_attempts: BTreeSet::new(),
             quarantined_packages: BTreeSet::new(),
+            quarantined_generations: BTreeSet::new(),
             next_generation_id: 2,
             next_lease_id: 1,
+            previous_good: None,
+            disposed_generations: BTreeSet::new(),
             release_sequence,
             lease_epoch: 1,
         })
@@ -571,12 +718,19 @@ impl GenerationRegistry {
             return Err(RegistryError::DuplicateLeaseAttempt);
         }
         let active = self.active();
-        if !active.accepting_new || self.quarantined_packages.contains(&active.key.package_id) {
+        if !active.accepting_new || self.quarantined_generations.contains(&self.active) {
             return Err(RegistryError::QuarantinedGeneration);
         }
         let lease_id = self.next_lease_id;
         self.next_lease_id += 1;
-        self.leases.insert(lease_id, self.active);
+        self.leases.insert(
+            lease_id,
+            LeaseRecord {
+                generation_id: self.active,
+                attempt_id: attempt_id.clone(),
+                active: true,
+            },
+        );
         self.lease_attempts.insert(attempt_id.clone());
         let generation = self.active().key.clone();
         let active = self
@@ -596,10 +750,35 @@ impl GenerationRegistry {
         lease: &PackageLease,
         observed: &ExecutionIdentity,
     ) -> Result<(), RegistryError> {
-        let generation_id = self
+        self.validate_lease_record(lease, &lease.attempt_id, observed)
+    }
+
+    pub fn validate_lease_attempt(
+        &self,
+        lease: &PackageLease,
+        attempt_id: &str,
+        observed: &ExecutionIdentity,
+    ) -> Result<(), RegistryError> {
+        self.validate_lease_record(lease, attempt_id, observed)
+    }
+
+    fn validate_lease_record(
+        &self,
+        lease: &PackageLease,
+        attempt_id: &str,
+        observed: &ExecutionIdentity,
+    ) -> Result<(), RegistryError> {
+        let record = self
             .leases
             .get(&lease.lease_id)
             .ok_or(RegistryError::UnknownLease)?;
+        if record.attempt_id != lease.attempt_id || record.attempt_id != attempt_id {
+            return Err(RegistryError::LeaseAttemptMismatch);
+        }
+        if !record.active {
+            return Err(RegistryError::LeaseNotActive);
+        }
+        let generation_id = &record.generation_id;
         let generation = self
             .generations
             .get(generation_id)
@@ -607,10 +786,7 @@ impl GenerationRegistry {
         if lease.generation != generation.key {
             return Err(RegistryError::LeaseBindingMismatch);
         }
-        if self
-            .quarantined_packages
-            .contains(&generation.key.package_id)
-        {
+        if self.quarantined_generations.contains(generation_id) {
             return Err(RegistryError::QuarantinedGeneration);
         }
         if generation.prepared.identity != *observed {
@@ -619,7 +795,80 @@ impl GenerationRegistry {
         Ok(())
     }
 
-    pub fn swap(
+    pub fn release_lease(
+        &mut self,
+        lease: &PackageLease,
+    ) -> Result<GenerationLifecycle, RegistryError> {
+        let (generation_id, released) = {
+            let record = self
+                .leases
+                .get_mut(&lease.lease_id)
+                .ok_or(RegistryError::UnknownLease)?;
+            if record.attempt_id != lease.attempt_id
+                || record.generation_id != lease.generation.generation_id
+            {
+                return Err(RegistryError::LeaseBindingMismatch);
+            }
+            let released = record.active;
+            record.active = false;
+            (record.generation_id, released)
+        };
+        if released {
+            let generation = self
+                .generations
+                .get_mut(&generation_id)
+                .ok_or(RegistryError::UnknownGeneration)?;
+            generation.lease_count -= 1;
+            if generation.lifecycle == GenerationLifecycle::Retiring && generation.lease_count == 0
+            {
+                generation.lifecycle = GenerationLifecycle::Drained;
+            }
+        }
+        self.generation_lifecycle(generation_id)
+    }
+
+    pub fn dispose_drained(
+        &mut self,
+        generation_id: u64,
+    ) -> Result<GenerationLifecycle, RegistryError> {
+        if self.disposed_generations.contains(&generation_id) {
+            return Ok(GenerationLifecycle::Disposed);
+        }
+        if generation_id == self.active {
+            return Err(RegistryError::GenerationActive);
+        }
+        if self.previous_good == Some(generation_id) {
+            return Err(RegistryError::RollbackRequired);
+        }
+        let generation = self
+            .generations
+            .get(&generation_id)
+            .ok_or(RegistryError::UnknownGeneration)?;
+        if generation.lease_count != 0 {
+            return Err(RegistryError::LeasedGeneration);
+        }
+        if generation.lifecycle != GenerationLifecycle::Drained {
+            return Err(RegistryError::GenerationNotDrained);
+        }
+        self.generations.remove(&generation_id);
+        self.disposed_generations.insert(generation_id);
+        Ok(GenerationLifecycle::Disposed)
+    }
+
+    pub fn generation_lifecycle(
+        &self,
+        generation_id: u64,
+    ) -> Result<GenerationLifecycle, RegistryError> {
+        if self.disposed_generations.contains(&generation_id) {
+            return Ok(GenerationLifecycle::Disposed);
+        }
+        self.generations
+            .get(&generation_id)
+            .map(|generation| generation.lifecycle)
+            .ok_or(RegistryError::UnknownGeneration)
+    }
+
+    fn swap(
         &mut self,
         candidate: PreparedPackage,
         expected_generation: u64,
@@ -642,17 +891,21 @@ impl GenerationRegistry {
         self.quarantined_packages.contains(package_id)
     }
 
-    pub(crate) fn quarantine_package(&mut self, package_id: Digest) {
-        if self.active().key.package_id == package_id {
-            self.generations
-                .get_mut(&self.active)
-                .expect("active generation exists")
-                .accepting_new = false;
-        }
+    fn quarantine_package(&mut self, package_id: Digest) {
         self.quarantined_packages.insert(package_id);
     }
 
-    pub fn rollback(
+    fn quarantine_active(&mut self) {
+        self.quarantined_generations.insert(self.active);
+        let active = self
+            .generations
+            .get_mut(&self.active)
+            .expect("active generation exists");
+        active.accepting_new = false;
+        active.lifecycle = GenerationLifecycle::Quarantined;
+    }
+
+    fn rollback(
         &mut self,
         expected_generation: u64,
         expected_lease_epoch: u64,
@@ -669,6 +922,7 @@ impl GenerationRegistry {
         // never permission to walk backward to another unverified generation.
         let rejected = self.active().key.package_id.clone();
         self.quarantine_package(rejected);
+        self.quarantine_active();
         let target = target.ok_or(RegistryError::RollbackNotReady)?;
         self.verify_readiness(&target, &rollback)?;
         Ok(self.install(target, release_sequence))
@@ -710,7 +964,10 @@ impl GenerationRegistry {
         let compatible = candidate.package.compatibility.engine_semantics_sha256
             == target.key.engine_semantics_sha256
             && candidate.package.compatibility.native_abi_sha256 == target.key.native_abi_sha256
-            && candidate.package.compatibility.ir_semantics == target.key.ir_semantics;
+            && candidate.package.compatibility.ir_semantics == target.key.ir_semantics
+            && candidate.package.compatibility.semantic_compatibility_id
+                == target.key.semantic_compatibility_id
+            && rollback.observed_compatibility == target.prepared.package.compatibility;
         if !compatible {
             return Err(RegistryError::IncompatibleGeneration);
         }
@@ -721,7 +978,9 @@ impl GenerationRegistry {
             || rollback.same_unresolved_mechanism
             || rollback.target_package_id != target.key.package_id
             || rollback.observed_identity != target.prepared.identity
-            || self.quarantined_packages.contains(&target.key.package_id)
+            || self
+                .quarantined_generations
+                .contains(&rollback.target_generation_id)
         {
             return Err(RegistryError::RollbackNotReady);
         }
@@ -729,10 +988,17 @@ impl GenerationRegistry {
     }
 
     fn install(&mut self, prepared: PreparedPackage, release_sequence: u64) -> GenerationKey {
-        self.generations
+        let previous = self
+            .generations
             .get_mut(&self.active)
-            .expect("active generation exists")
-            .accepting_new = false;
+            .expect("active generation exists");
+        previous.accepting_new = false;
+        previous.lifecycle = if previous.lease_count == 0 {
+            GenerationLifecycle::Drained
+        } else {
+            GenerationLifecycle::Retiring
+        };
+        self.previous_good = Some(self.active);
         let generation_id = self.next_generation_id;
         self.next_generation_id += 1;
         let key = GenerationKey::new(generation_id, &prepared);
@@ -742,6 +1008,7 @@ impl GenerationRegistry {
             release_sequence,
             accepting_new: true,
             lease_count: 0,
+            lifecycle: GenerationLifecycle::Active,
         };
         self.generations.insert(generation_id, active);
         self.active = generation_id;
@@ -825,6 +1092,8 @@ pub(crate) mod tests {
                 operation: NativeOperation::ReadCell,
             }],
         }
+        .seal()
+        .unwrap()
     }
 
     pub(crate) fn identity() -> ExecutionIdentity {
@@ -874,8 +1143,9 @@ pub(crate) mod tests {
         profile_fill: char,
     ) -> PreparedPackage {
         let mut package = package();
-        package.package_id = digest(package_fill);
+        package.operations[0].provenance = format!("synthetic-capture-{package_fill}");
         package.profile.profile_binding_id = profile_id.to_owned();
+        let package = package.seal().unwrap();
         let mut identity = identity();
         identity.profile.binding_id = profile_id.to_owned();
         identity.profile.content_sha256 = digest(profile_fill);
@@ -887,6 +1157,7 @@ pub(crate) mod tests {
             target_generation_id: registry.active().key().generation_id,
             target_package_id: registry.active().key().package_id.clone(),
             observed_identity: registry.active().prepared().identity().clone(),
+            observed_compatibility: registry.active().prepared().package().compatibility.clone(),
             retained_artifacts: true,
             current_proof: true,
             isolated_native_acceptance: true,
@@ -975,6 +1246,73 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn package_id_uses_canonical_contents_and_binds_every_identity_plane() {
+        let expected = Digest::new(
+            "sha256:351cbab383860b544c7a78234316dd5eac06d6e780a315ecb001631583a21bcb".to_owned(),
+        )
+        .unwrap();
+        assert_eq!(package().recomputed_package_id().unwrap(), expected);
+
+        let mut source_changed = package();
+        source_changed.sources[0].source_binding_id = "source-test-v2".to_owned();
+        let mut program_changed = package();
+        program_changed.programs[0].program_binding_id = "program-test-v2".to_owned();
+        let mut profile_changed = package();
+        profile_changed.profile.profile_binding_id = "profile-test-v2".to_owned();
+        let mut stage_changed = package();
+        stage_changed.protocol.stages[0].header_order_digest = digest('f');
+        for changed in [
+            source_changed,
+            program_changed,
+            profile_changed,
+            stage_changed,
+        ] {
+            assert_ne!(changed.seal().unwrap().package_id, expected);
+        }
+    }
+
+    #[test]
+    fn wrong_claimed_package_id_is_rejected() {
+        let mut package = package();
+        package.package_id = digest('f');
+
+        assert_eq!(
+            PreparedPackage::new(package, &identity(), &identity(), &support()).unwrap_err(),
+            PackageValidationError::PackageIdMismatch
+        );
+    }
+
+    #[test]
+    fn empty_operations_return_a_typed_gap() {
+        let mut package = package();
+        package.operations.clear();
+        let package = package.seal().unwrap();
+
+        assert!(matches!(
+            PreparedPackage::new(package, &identity(), &identity(), &support()),
+            Err(PackageValidationError::SemanticGap(SemanticGap {
+                kind: SemanticGapKind::EmptyOperationSet,
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn operation_with_unknown_program_returns_a_typed_gap() {
+        let mut package = package();
+        package.operations[0].program_id = "missing".to_owned();
+        let package = package.seal().unwrap();
+
+        assert!(matches!(
+            PreparedPackage::new(package, &identity(), &identity(), &support()),
+            Err(PackageValidationError::SemanticGap(SemanticGap {
+                kind: SemanticGapKind::UnknownProgram,
+                ..
+            }))
+        ));
+    }
+
+    #[test]
     fn schema_rejects_unknown_fields() {
         let mut encoded = serde_json::to_value(package()).unwrap();
         encoded["executable_recognizer"] = serde_json::Value::Bool(true);
@@ -1032,5 +1370,106 @@ pub(crate) mod tests {
         registry
             .validate_lease(&new_lease, &candidate_identity)
             .unwrap();
+    }
+
+    #[test]
+    fn lease_attempt_identity_is_checked_against_the_registry() {
+        let mut registry = GenerationRegistry::bootstrap(prepared(), 1).unwrap();
+        let lease = registry.acquire_lease("attempt-old").unwrap();
+        let tampered = PackageLease {
+            attempt_id: "tampered".to_owned(),
+            ..lease.clone()
+        };
+
+        assert_eq!(
+            registry.validate_lease_attempt(&tampered, "tampered", &identity()),
+            Err(RegistryError::LeaseAttemptMismatch)
+        );
+        assert_eq!(
+            registry.validate_lease_attempt(&lease, "wrong-attempt", &identity()),
+            Err(RegistryError::LeaseAttemptMismatch)
+        );
+        registry
+            .validate_lease_attempt(&lease, "attempt-old", &identity())
+            .unwrap();
+    }
+
+    #[test]
+    fn lease_release_drains_and_disposes_after_rollback_retention() {
+        let mut registry = GenerationRegistry::bootstrap(prepared(), 1).unwrap();
+        let first = registry.active().key().clone();
+        let lease = registry.acquire_lease("attempt-old").unwrap();
+        let second = registry
+            .swap(
+                prepared_variant('f', "profile-test-v2", 'f'),
+                first.generation_id,
+                1,
+                2,
+                readiness(&registry),
+            )
+            .unwrap();
+        assert_eq!(
+            registry.dispose_drained(first.generation_id),
+            Err(RegistryError::RollbackRequired)
+        );
+        registry
+            .swap(
+                prepared_variant('a', "profile-test-v3", 'a'),
+                second.generation_id,
+                2,
+                3,
+                readiness(&registry),
+            )
+            .unwrap();
+        assert_eq!(
+            registry.dispose_drained(first.generation_id),
+            Err(RegistryError::LeasedGeneration)
+        );
+
+        assert_eq!(
+            registry.release_lease(&lease),
+            Ok(GenerationLifecycle::Drained)
+        );
+        assert_eq!(
+            registry.dispose_drained(first.generation_id),
+            Ok(GenerationLifecycle::Disposed)
+        );
+        assert_eq!(
+            registry.generation_lifecycle(first.generation_id),
+            Ok(GenerationLifecycle::Disposed)
+        );
+    }
+
+    #[test]
+    fn rollback_requires_exact_semantic_compatibility() {
+        let mut registry = GenerationRegistry::bootstrap(prepared(), 1).unwrap();
+        let old = registry.active().key().clone();
+        let old_identity = registry.active().prepared().identity().clone();
+        let new = registry
+            .swap(
+                prepared_variant('f', "profile-test-v2", 'f'),
+                old.generation_id,
+                1,
+                2,
+                readiness(&registry),
+            )
+            .unwrap();
+        let mut rollback = RollbackReadiness {
+            target_generation_id: old.generation_id,
+            target_package_id: old.package_id,
+            observed_identity: old_identity,
+            observed_compatibility: package().compatibility,
+            retained_artifacts: true,
+            current_proof: true,
+            isolated_native_acceptance: true,
+            revoked: false,
+            same_unresolved_mechanism: false,
+        };
+        rollback.observed_compatibility.semantic_compatibility_id = "incompatible".to_owned();
+
+        assert_eq!(
+            registry.rollback(new.generation_id, 2, 3, rollback),
+            Err(RegistryError::IncompatibleGeneration)
+        );
     }
 }

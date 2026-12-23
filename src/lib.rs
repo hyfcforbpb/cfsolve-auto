@@ -51,7 +51,7 @@ mod profiling;
 mod random_id;
 mod resource_timing;
 #[doc(hidden)]
-pub mod self_healing;
+pub use execution_package::self_healing;
 #[cfg(feature = "internals")]
 #[doc(hidden)]
 pub mod session;
