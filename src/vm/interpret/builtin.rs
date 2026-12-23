@@ -53,6 +53,7 @@ builtins! {
     Bind => "Function.prototype.bind",
     ReflectApply => "Reflect.apply",
     Construct => "Reflect.construct",
+    DefineProperty => "Reflect.defineProperty",
     Pow => "Math.pow",
     Min => "Math.min",
     Max => "Math.max",
@@ -189,6 +190,77 @@ impl<'ast> Run<'ast, '_> {
                     ))),
                 }
             }
+            Builtin::DefineProperty => {
+                let [target, key, descriptor] = arguments.as_slice() else {
+                    return Err(Stop::throw(Value::string(
+                        "TypeError: Reflect.defineProperty expects three arguments",
+                    )));
+                };
+                if matches!(target, Value::Function(_) | Value::Array(_) | Value::Object(_)) {
+                    let (has_value, data, accessor) = {
+                        let Value::Object(properties) = descriptor else {
+                            return Err(Stop::throw(Value::string(
+                                "TypeError: property descriptor must be an object",
+                            )));
+                        };
+                        let properties = properties.borrow();
+                        let has = |name: &str| {
+                            properties.iter().any(|(property, _)| property == name)
+                        };
+                        (
+                            has("value"),
+                            has("value") || has("writable"),
+                            has("get") || has("set"),
+                        )
+                    };
+                    if data && accessor {
+                        return Err(Stop::throw(Value::string(
+                            "TypeError: descriptor cannot be both data and accessor",
+                        )));
+                    }
+                    if accessor {
+                        return Err(Stop::unsupported(
+                            "defineProperty accessors on ordinary objects",
+                        ));
+                    }
+                    if !has_value {
+                        return Err(Stop::unsupported(
+                            "defineProperty without a captured data value",
+                        ));
+                    }
+                    let value = self.get(descriptor, &Key::name("value"))?;
+                    self.set(target, &Key::from(key.clone()), value)?;
+                    return Ok(Value::Bool(true));
+                }
+                if !matches!(target, Value::Registers) {
+                    return Err(Stop::unsupported("defineProperty on this target"));
+                }
+                let register = self.register(&Key::from(key.clone()))?;
+                if let Value::Object(properties) = descriptor {
+                    let properties = properties.borrow();
+                    let has = |name: &str| {
+                        properties.iter().any(|(property, _)| property == name)
+                    };
+                    if (has("value") || has("writable")) && (has("get") || has("set")) {
+                        return Err(Stop::throw(Value::string(
+                            "TypeError: descriptor cannot be both data and accessor",
+                        )));
+                    }
+                }
+                let get = self.get(descriptor, &Key::name("get"))?;
+                let set = self.get(descriptor, &Key::name("set"))?;
+                if !matches!(get, Value::Function(_) | Value::Undefined)
+                    || !matches!(set, Value::Function(_) | Value::Undefined)
+                {
+                    return Err(Stop::throw(Value::string(
+                        "TypeError: accessor must be a function or undefined",
+                    )));
+                }
+                let get = (!matches!(get, Value::Undefined)).then_some(get);
+                let set = (!matches!(set, Value::Undefined)).then_some(set);
+                self.set_register_descriptor(register, (get, set));
+                Ok(Value::Bool(true))
+            }
             Builtin::Slice => {
                 let Value::Array(elements) = &this else {
                     return self.apply(Value::symbolic(global()), this, arguments);
@@ -290,33 +362,43 @@ impl<'ast> Run<'ast, '_> {
                     Value::String(string) => {
                         name == "length" || index().is_some_and(|index| index < string.len())
                     }
-                    Value::Function(callable) => match name.as_str() {
-                        "length" | "name" => true,
-                        "arguments" | "caller" => match &**callable {
-                            Callable::Script { function, .. } => !self
-                                .session
-                                .script
-                                .scoping
-                                .scope_flags(function.scope_id())
-                                .is_strict_mode(),
-                            _ => false,
-                        },
-                        "prototype" => match &**callable {
-                            Callable::Script { .. } => true,
-                            Callable::Standard(path) => {
-                                path != "Proxy" && CONSTRUCTORS.contains(&path.as_str())
+                    Value::Function(callable) => {
+                        let address = self.function_property_owner_id(callable);
+                        let custom = self
+                            .function_properties
+                            .get(&address)
+                            .is_some_and(|properties| properties.contains_key(&name));
+                        custom
+                            || match name.as_str() {
+                                "length" | "name" => true,
+                                "arguments" | "caller" => match &**callable {
+                                    Callable::Script { function, .. } => !self
+                                        .session
+                                        .script
+                                        .scoping
+                                        .scope_flags(function.scope_id())
+                                        .is_strict_mode(),
+                                    _ => false,
+                                },
+                                "prototype" => match &**callable {
+                                    Callable::Script { .. } => true,
+                                    Callable::Standard(path) => {
+                                        path != "Proxy" && CONSTRUCTORS.contains(&path.as_str())
+                                    }
+                                    Callable::Builtin(builtin) => {
+                                        builtin.path() != "Proxy"
+                                            && CONSTRUCTORS.contains(&builtin.path())
+                                    }
+                                    _ => false,
+                                },
+                                _ => false,
                             }
-                            Callable::Builtin(builtin) => {
-                                builtin.path() != "Proxy" && CONSTRUCTORS.contains(&builtin.path())
-                            }
-                            _ => false,
-                        },
-                        _ => false,
-                    },
+                    }
                     Value::Registers => index().is_some_and(|index| {
-                        u8::try_from(index)
-                            .ok()
-                            .is_some_and(|register| self.registers.contains_key(&register))
+                        u8::try_from(index).ok().is_some_and(|register| {
+                            self.registers.contains_key(&register)
+                                || self.register_descriptors.contains_key(&register)
+                        })
                     }),
                     Value::Set(_)
                     | Value::Map(_)
@@ -624,7 +706,7 @@ fn is_standard_function(path: &str) -> bool {
     }
 }
 
-const CONSTRUCTORS: &[&str] = &[
+pub(super) const CONSTRUCTORS: &[&str] = &[
     "Array",
     "ArrayBuffer",
     "BigInt",
@@ -834,6 +916,212 @@ mod tests {
         assert!(matches!(
             &elements.borrow()[..],
             [Value::Number(1.0), Value::Number(2.0), Value::Number(3.0)]
+        ));
+    }
+
+    #[test]
+    fn function_define_property_writes_length_and_custom_values() {
+        let parsed = ParsedScript::parse("t", "function f(a, b) {}").expect("function fixture parses");
+        let session = Session::empty(parsed.script());
+        let mut run = Run::method(&session);
+        let function = Value::function(Callable::Script {
+            name: Some("f"),
+            function: session.declared("f"),
+            scope: None,
+        });
+        let define = member("Reflect", "defineProperty");
+        let has_own = member("Object.prototype", "hasOwnProperty");
+        for (key, value) in [("length", 3.0), ("custom", 42.0)] {
+            let descriptor = Value::Object(Rc::new(RefCell::new(vec![(
+                "value".into(),
+                Value::Number(value),
+            )])));
+            let result = run.apply(
+                define.clone(),
+                Value::Undefined,
+                vec![function.clone(), Value::string(key), descriptor],
+            );
+            assert!(
+                matches!(result, Ok(Value::Bool(true))),
+                "function data defineProperty must return true"
+            );
+            let Ok(read) = run.get(&function, &Key::name(key)) else {
+                panic!("reading function data property failed")
+            };
+            assert_eq!(read.number(), Some(value));
+            assert!(matches!(
+                run.apply(has_own.clone(), function.clone(), vec![Value::string(key)]),
+                Ok(Value::Bool(true))
+            ));
+        }
+    }
+
+    #[test]
+    fn ordinary_define_property_writes_data_values() {
+        let parsed = ParsedScript::parse("t", "").expect("an empty script parses");
+        let session = Session::empty(parsed.script());
+        let mut run = Run::method(&session);
+        let define = member("Reflect", "defineProperty");
+        let object = Value::Object(Rc::default());
+        let descriptor = Value::Object(Rc::new(RefCell::new(vec![(
+            "value".into(),
+            Value::Number(42.0),
+        )])));
+        let result = run.apply(
+            define,
+            Value::Undefined,
+            vec![object.clone(), Value::string("answer"), descriptor],
+        );
+        assert!(
+            matches!(result, Ok(Value::Bool(true))),
+            "ordinary data defineProperty must return true"
+        );
+        let Ok(value) = run.get(&object, &Key::name("answer")) else {
+            panic!("reading the defined data property failed")
+        };
+        assert_eq!(value.number(), Some(42.0));
+    }
+
+    #[test]
+    fn ordinary_define_property_rejects_accessor_descriptors() {
+        let parsed = ParsedScript::parse("t", "function read() { return 41; }")
+            .expect("accessor fixture parses");
+        let session = Session::empty(parsed.script());
+        let mut run = Run::method(&session);
+        let define = member("Reflect", "defineProperty");
+        let object = Value::Object(Rc::default());
+        let getter = Value::function(Callable::Script {
+            name: Some("read"),
+            function: session.declared("read"),
+            scope: None,
+        });
+        for (properties, mixed) in [
+            (vec![("get".into(), getter.clone())], false),
+            (
+                vec![
+                    ("get".into(), getter),
+                    ("value".into(), Value::Number(42.0)),
+                ],
+                true,
+            ),
+        ] {
+            let descriptor = Value::Object(Rc::new(RefCell::new(properties)));
+            let result = run.apply(
+                define.clone(),
+                Value::Undefined,
+                vec![object.clone(), Value::string("answer"), descriptor],
+            );
+            match result {
+                Err(stop) if mixed => assert!(matches!(*stop, Stop::Throw(_))),
+                Err(stop) => assert!(matches!(*stop, Stop::Unsupported(_))),
+                Ok(_) => panic!("accessor descriptor was miscompiled as a data property"),
+            }
+        }
+    }
+
+    #[test]
+    fn array_define_property_writes_an_index_value() {
+        let parsed = ParsedScript::parse("t", "").expect("an empty script parses");
+        let session = Session::empty(parsed.script());
+        let mut run = Run::method(&session);
+        let array = Value::array(Vec::new());
+        let descriptor = Value::Object(Rc::new(RefCell::new(vec![(
+            "value".into(),
+            Value::Number(42.0),
+        )])));
+        let result = run.apply(
+            member("Reflect", "defineProperty"),
+            Value::Undefined,
+            vec![array.clone(), Value::Number(0.0), descriptor],
+        );
+        assert!(matches!(result, Ok(Value::Bool(true))));
+        let Ok(value) = run.get(&array, &Key::from(Value::Number(0.0))) else {
+            panic!("reading the defined array element failed")
+        };
+        assert_eq!(value.number(), Some(42.0));
+    }
+
+    #[test]
+    fn register_accessors_define_use_and_roll_back_properties() {
+        let parsed = ParsedScript::parse(
+            "t",
+            "function read() { return 41; } function write(value) { this[7] = value; }",
+        )
+        .expect("accessor fixtures parse");
+        let session = Session::empty(parsed.script());
+        let mut run = Run::method(&session);
+        let has_own = member("Object.prototype", "hasOwnProperty");
+        let define = member("Reflect", "defineProperty");
+        let descriptor = Value::Object(Rc::new(RefCell::new(vec![
+            (
+                "get".into(),
+                Value::function(Callable::Script {
+                    name: Some("read"),
+                    function: session.declared("read"),
+                    scope: None,
+                }),
+            ),
+            (
+                "set".into(),
+                Value::function(Callable::Script {
+                    name: Some("write"),
+                    function: session.declared("write"),
+                    scope: None,
+                }),
+            ),
+        ])));
+        let key = Key::from(Value::Number(7.0));
+        assert!(!matches!(
+            run.apply(has_own.clone(), Value::Registers, vec![Value::Number(7.0)]),
+            Ok(Value::Bool(true))
+        ));
+        let checkpoint = run.checkpoint();
+        let result = run.apply(
+            define,
+            Value::Undefined,
+            vec![Value::Registers, Value::Number(7.0), descriptor],
+        );
+        assert!(
+            matches!(result, Ok(Value::Bool(true))),
+            "register accessor defineProperty must return true"
+        );
+        assert!(matches!(
+            run.apply(has_own, Value::Registers, vec![Value::Number(7.0)]),
+            Ok(Value::Bool(true))
+        ));
+        let Ok(read) = run.get(&Value::Registers, &key) else {
+            panic!("register getter failed")
+        };
+        assert_eq!(read.number(), Some(41.0));
+        if let Err(stop) = run.set(&Value::Registers, &key, Value::Number(23.0)) {
+            panic!(
+                "register setter failed: {}",
+                match *stop {
+                    Stop::Throw(value) => format!("throw {}", value.expr()),
+                    Stop::Unsupported(reason) => reason,
+                }
+            );
+        }
+        assert_eq!(run.register_value(7).number(), Some(23.0));
+        run.restore(checkpoint);
+        assert!(!matches!(
+            run.apply(member("Object.prototype", "hasOwnProperty"), Value::Registers, vec![
+                Value::Number(7.0)
+            ]),
+            Ok(Value::Bool(true))
+        ));
+
+        let mixed = Value::Object(Rc::new(RefCell::new(vec![
+            ("value".into(), Value::Number(0.0)),
+            ("get".into(), Value::Undefined),
+        ])));
+        assert!(matches!(
+            run.apply(
+                member("Reflect", "defineProperty"),
+                Value::Undefined,
+                vec![Value::Registers, Value::Number(8.0), mixed],
+            ),
+            Err(stop) if matches!(*stop, Stop::Throw(_))
         ));
     }
 

@@ -1691,6 +1691,7 @@ fn native_builtin(path: &str) -> Option<Builtin> {
         "Function.prototype.bind" => Builtin::Bind,
         "Reflect.apply" => Builtin::ReflectApply,
         "Reflect.construct" => Builtin::Construct,
+        "Reflect.defineProperty" => Builtin::DefineProperty,
         "Math.pow" => Builtin::Pow,
         "Math.min" => Builtin::Min,
         "Math.max" => Builtin::Max,
