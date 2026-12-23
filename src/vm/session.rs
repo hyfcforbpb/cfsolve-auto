@@ -72,6 +72,10 @@ pub(crate) struct Session<'ast> {
     pub captured_register_descriptors: HashMap<u8, RegisterDescriptor<'ast>>,
     /// Function data properties retained by a native continuation, keyed by same-machine identity.
     pub captured_function_properties: FunctionProperties<'ast>,
+    /// Current function allocation to its original allocation across continuations.
+    pub captured_function_roots: HashMap<usize, Rc<()>>,
+    /// Retained function values backing every current/original allocation against address reuse.
+    pub captured_function_owner_values: HashMap<usize, Value<'ast>>,
     /// Function used to decrypt string records stored in registers.
     pub record_decoder: Option<&'ast Function<'ast>>,
     /// The register file's reader and writer, which the run function calls.
@@ -389,6 +393,8 @@ impl<'ast> Session<'ast> {
             captured_cells: None,
             captured_register_descriptors: HashMap::default(),
             captured_function_properties: HashMap::default(),
+            captured_function_roots: HashMap::default(),
+            captured_function_owner_values: HashMap::default(),
             record_decoder: None,
             accessors: None,
             intrinsics: Intrinsics::default(),

@@ -12,6 +12,8 @@ use crate::vm::value::{Callable, Env, Scope, Value};
 #[derive(Default)]
 pub(super) struct Copies<'ast> {
     values: HashMap<usize, Value<'ast>>,
+    /// Original function allocations retained so their addresses cannot be reused.
+    original_functions: HashMap<usize, Rc<Callable<'ast>>>,
     /// Captured scopes, or `None` if the scope chain contains no variables.
     pub(super) scopes: HashMap<usize, Option<Scope<'ast>>>,
 }
@@ -34,6 +36,9 @@ trait Copier<'ast>: Sized {
     fn values(&mut self) -> &mut HashMap<usize, Value<'ast>>;
     /// Copies a function's captured scope, or returns `None` if it needs no copy.
     fn captured(&mut self, scope: &Scope<'ast>) -> Option<Scope<'ast>>;
+
+    /// Retains an original function allocation for identity-preserving continuations.
+    fn retain_function(&mut self, original: usize, function: &Rc<Callable<'ast>>);
 
     fn copy(&mut self, value: &Value<'ast>) -> Value<'ast> {
         if let Some(frozen) = self.frozen()
@@ -65,6 +70,7 @@ trait Copier<'ast>: Sized {
                 |copier, (name, value)| (name.clone(), copier.copy(value)),
             ),
             Value::Function(callable) => {
+                self.retain_function(address, callable);
                 let copied = match &**callable {
                     Callable::Script {
                         name,
@@ -182,6 +188,13 @@ impl<'ast> Copier<'ast> for Isolation<'_, '_, 'ast> {
         *copied.borrow_mut() = Env { variables, outer };
         Some(copied)
     }
+
+    fn retain_function(&mut self, original: usize, function: &Rc<Callable<'ast>>) {
+        self.copies
+            .original_functions
+            .entry(original)
+            .or_insert_with(|| function.clone());
+    }
 }
 
 /// Deep-copies a run's state for another path to resume from (see
@@ -191,6 +204,7 @@ impl<'ast> Copier<'ast> for Isolation<'_, '_, 'ast> {
 pub(super) struct Fork<'frozen, 'ast> {
     frozen: Option<&'frozen Frozen>,
     values: HashMap<usize, Value<'ast>>,
+    original_functions: HashMap<usize, Rc<Callable<'ast>>>,
     scopes: HashMap<usize, Scope<'ast>>,
     /// Every scope copied, for breaking cycles when the copy is dropped.
     pub(super) copied: Vec<Scope<'ast>>,
@@ -208,6 +222,12 @@ impl<'ast> Copier<'ast> for Fork<'_, 'ast> {
     fn captured(&mut self, scope: &Scope<'ast>) -> Option<Scope<'ast>> {
         Some(self.scope(scope))
     }
+
+    fn retain_function(&mut self, original: usize, function: &Rc<Callable<'ast>>) {
+        self.original_functions
+            .entry(original)
+            .or_insert_with(|| function.clone());
+    }
 }
 
 impl<'frozen, 'ast> Fork<'frozen, 'ast> {
@@ -215,6 +235,7 @@ impl<'frozen, 'ast> Fork<'frozen, 'ast> {
         Self {
             frozen,
             values: HashMap::default(),
+            original_functions: HashMap::default(),
             scopes: HashMap::default(),
             copied: Vec::new(),
         }
@@ -284,16 +305,37 @@ impl<'frozen, 'ast> Fork<'frozen, 'ast> {
     /// Copies the run's [`Copies`], mapping session objects to copies of their run copies.
     pub(super) fn copies(&mut self, copies: &Copies<'ast>) -> Copies<'ast> {
         let values = self.map(&copies.values);
+        let mut original_functions = copies.original_functions.clone();
+        original_functions.extend(self.original_functions.clone());
         let mut scopes = copies.scopes.clone();
         for scope in scopes.values_mut().flatten() {
             *scope = self.scope(scope);
         }
-        Copies { values, scopes }
+        Copies {
+            values,
+            original_functions,
+            scopes,
+        }
     }
 
 }
 
-impl Copies<'_> {
+impl<'ast> Copies<'ast> {
+    /// Yields each copied function address and its immediate original address.
+    pub(super) fn function_copies(
+        &self,
+    ) -> impl Iterator<Item = (usize, usize, Rc<Callable<'ast>>, Rc<Callable<'ast>>)> + '_ {
+        self.values.iter().filter_map(|(original, value)| match value {
+            Value::Function(callable) => Some((
+                Rc::as_ptr(callable).addr(),
+                *original,
+                callable.clone(),
+                self.original_functions[original].clone(),
+            )),
+            _ => None,
+        })
+    }
+
     /// Returns the original allocation identity for a possibly copied function address.
     pub(super) fn function_owner(&self, address: usize) -> usize {
         self.values

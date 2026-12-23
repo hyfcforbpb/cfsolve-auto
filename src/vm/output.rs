@@ -210,6 +210,19 @@ impl Position {
     }
 }
 
+/// Why a native continuation is valid at its destination.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ContinuationProvenance {
+    /// Captured or continued instruction entry whose native run produced the state.
+    pub source: Position,
+    /// The selected unique native result. Equivalent branch results deduplicate at index zero.
+    pub selected_path: usize,
+    /// Branch conditions and native decisions that produced this state.
+    pub branch_witness: Vec<(Term, bool)>,
+    /// The only program whose decoder and handlers may consume the continuation.
+    pub program_sha256: [u8; 32],
+}
+
 /// An atomically captured initialization root and the opcode observed at that root.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CapturedEntry {

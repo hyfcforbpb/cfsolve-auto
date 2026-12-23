@@ -8,15 +8,20 @@ use oxc::ast::ast::{Class, Function, FunctionBody, Statement};
 use oxc::semantic::SymbolId;
 use sha2::{Digest, Sha256};
 
+use self::continuation::{ContinuationCapsule, ContinuationStep};
 use super::HashMap;
 use super::captured::CapturedDefinition;
 use super::dispatch::{Decoded, Dispatch};
 use super::extract::{self, RunFunction};
-use super::interpret::{self, Decrypted, Invocation, MAXIMUM_PATHS, NativeDispatch, Way};
+use super::interpret::{self, Decrypted, Invocation, MAXIMUM_PATHS, NativeDispatch, Run, Way};
 use super::output::{Cause, Failure, Instruction, Position};
 use super::session::Session;
 use super::value::Value;
 use crate::js::ast::Script;
+
+#[path = "captured/continuation.rs"]
+#[allow(dead_code)]
+pub(crate) mod continuation;
 
 /// The VM class, enclosing function body, run function layout, opcode decoder, and statements
 /// executed before its scope is entered, in the script that defines them.
@@ -196,6 +201,109 @@ impl<'definition> Machine<'definition> {
             .load(program)
             .map_err(|cause| Failure { pc, key, cause })?;
         self.decode(&loaded, pc, key, &[])
+    }
+
+    /// Executes one concrete captured instruction and materializes its selected continuation.
+    #[allow(dead_code)]
+    pub(crate) fn native_instruction(
+        &self,
+        program: &[u8],
+        pc: u32,
+        key: u8,
+    ) -> Result<ContinuationStep<'definition>, Failure> {
+        let fail = |cause| Failure { pc, key, cause };
+        let Some(program_sha256) = self.captured_program else {
+            return Err(fail(Cause::Undecoded {
+                reason: "native continuation requires captured state".into(),
+            }));
+        };
+        if self.captured_position != Some(Position::new(pc, key)) {
+            return Err(fail(Cause::Undecoded {
+                reason: "captured state is only valid at its captured entry position".into(),
+            }));
+        }
+        let loaded = self.load(program).map_err(fail)?;
+        if pc as usize >= loaded.program.len() {
+            return Err(fail(Cause::PastEnd));
+        }
+        let Decoded {
+            pc: handler_pc,
+            opcode,
+            key: next,
+        } = self.decode_bytes(&loaded, pc, key)?;
+        let handler = self
+            .session
+            .handlers
+            .get(&opcode)
+            .ok_or_else(|| fail(Cause::NoHandler { opcode }))?;
+        let invocation = Invocation {
+            session: &self.session,
+            program: loaded.program,
+            fields: &loaded.fields,
+            decrypted: &loaded.decrypted,
+            pc: handler_pc,
+            key: next,
+            handler: handler.function,
+            handler_arguments: &handler.arguments,
+            known: &[],
+        };
+        Run::native_continuation(
+            &invocation,
+            Position::new(pc, key),
+            opcode,
+            Position::new(handler_pc, next),
+            program_sha256,
+        )
+        .map_err(|reason| {
+            fail(Cause::Faults {
+                opcode,
+                reasons: vec![reason],
+            })
+        })
+    }
+
+    /// Transitions to exactly the state produced by a previous native instruction.
+    #[allow(dead_code)]
+    pub(crate) fn continue_native(
+        &mut self,
+        program: &[u8],
+        capsule: ContinuationCapsule<'definition>,
+    ) -> Result<ContinuationStep<'definition>> {
+        let expected = self
+            .captured_program
+            .context("native continuation requires a captured program")?;
+        ensure!(
+            capsule.provenance.program_sha256 == expected
+                && Sha256::digest(program).as_slice() == expected,
+            "continuation program does not match the captured program"
+        );
+        ensure!(
+            self.captured_position == Some(capsule.provenance.source),
+            "continuation source {} is not the machine's current captured position",
+            capsule.provenance.source
+        );
+        let position = capsule.position;
+        let layout = self.session.layout;
+        let state = [layout.pc, layout.key, layout.program, layout.cells];
+        let mut initial: Vec<_> = capsule
+            .registers
+            .iter()
+            .filter(|(register, _)| !state.contains(register))
+            .map(|(register, value)| (*register, value.clone()))
+            .collect();
+        initial.sort_unstable_by_key(|(register, _)| *register);
+        self.session.initial = initial;
+        self.session.captured_tags = Some(capsule.tags.clone());
+        self.session.captured_register_descriptors = capsule.register_descriptors.clone();
+        self.session.captured_function_properties = capsule.function_properties.clone();
+        self.session.captured_function_roots = capsule.function_roots.clone();
+        self.session.captured_function_owner_values = capsule.function_owner_values.clone();
+        self.session.captured_cells = Some(capsule.cells.clone());
+        self.session.fields = capsule.fields.clone();
+        self.session.bindings.extend(capsule.globals.clone());
+        self.captured_position = Some(position);
+        self.native_instruction(program, position.pc, position.key)
+            .map_err(anyhow::Error::new)
     }
 
     /// Returns the post-decode handler position without exploring beyond the captured entry.

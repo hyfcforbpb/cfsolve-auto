@@ -269,7 +269,9 @@ impl<'ast> Run<'ast, '_> {
                 .and_then(|name| builtin::method("Set.prototype", name))
                 .ok_or_else(|| unsupported("set member", key))?,
             Value::Function(function) => {
-                let address = self.function_property_owner_id(function);
+                let Some(address) = self.function_property_owner_id(function) else {
+                    return Err(Stop::unsupported("function property owner retention is missing"));
+                };
                 if let Some(name) = name
                     && let Some(value) = self
                         .function_properties
@@ -388,16 +390,16 @@ impl<'ast> Run<'ast, '_> {
                 let name = key
                     .property()
                     .ok_or_else(|| unsupported("function property", key))?;
-                self.set_function_property(function, name, value);
+                self.set_function_property(function, name, value)?;
             }
             Value::RegisterSlots(Slots::Tags) => {
                 let register = self.register(key)?;
-                self.tags.insert(register, value);
+                self.set_tag(register, value);
             }
             // Value storage helpers write the tag before writing the value.
             Value::RegisterSlots(Slots::Values) => {
                 let register = self.register(key)?;
-                let tag = self.tags.remove(&register).and_then(|tag| tag.number());
+                let tag = self.consume_tag(register).and_then(|tag| tag.number());
                 let tag = tag.map_or(Stored::Plain, Stored::of);
                 let value = match (tag, &value) {
                     // `read` decrypts on every access, but caching the decrypted value has the same

@@ -363,7 +363,11 @@ impl<'ast> Run<'ast, '_> {
                         name == "length" || index().is_some_and(|index| index < string.len())
                     }
                     Value::Function(callable) => {
-                        let address = self.function_property_owner_id(callable);
+                        let Some(address) = self.function_property_owner_id(callable) else {
+                            return Err(Stop::unsupported(
+                                "function property owner retention is missing",
+                            ));
+                        };
                         let custom = self
                             .function_properties
                             .get(&address)

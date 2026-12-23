@@ -15,6 +15,8 @@ use super::explore::Invocation;
 use super::frozen::{self, Frozen};
 use super::trace::Trace;
 use crate::js::ast::{Binding, Script};
+use crate::vm::machine::continuation::{ContinuationCapsule, ContinuationState, ContinuationStep};
+use crate::vm::output::ContinuationProvenance;
 use crate::vm::output::{Constant, Effect, Exit, Path, Position, Term};
 pub(super) use crate::vm::session::{FunctionProperties, RegisterDescriptor};
 use crate::vm::session::{self, Session};
@@ -60,10 +62,16 @@ pub(crate) struct Run<'ast, 'session> {
     pub(super) registers: HashMap<u8, Value<'ast>>,
     /// Tags written before their register values; see [`crate::vm::registers`].
     pub(super) tags: HashMap<u8, Value<'ast>>,
+    /// Actual tags consumed by value writes, retained for continuation restoration.
+    pub(super) consumed_tags: HashMap<u8, Value<'ast>>,
     /// Accessor properties defined on the register file by `Reflect.defineProperty`.
     pub(super) register_descriptors: HashMap<u8, RegisterDescriptor<'ast>>,
     /// Data properties defined on function objects by `Reflect.defineProperty`.
     pub(super) function_properties: FunctionProperties<'ast>,
+    /// Current function allocation to its original allocation across continuations.
+    pub(super) function_roots: HashMap<usize, Rc<()>>,
+    /// Retained function values backing every current/original allocation against address reuse.
+    pub(super) function_owner_values: HashMap<usize, Value<'ast>>,
     /// Instance fields this run has read or written.
     pub(super) fields: HashMap<String, Value<'ast>>,
     /// Session bindings this run has read or written.
@@ -230,6 +238,8 @@ pub(super) struct Checkpoint {
 /// The value held at a map key before a write.
 enum Undo<'ast> {
     Register(u8, Option<Value<'ast>>),
+    Tag(u8, Option<Value<'ast>>),
+    ConsumedTag(u8, Option<Value<'ast>>),
     #[allow(dead_code)] // Reflect.defineProperty is added by the following builtin commit.
     Descriptor(u8, Option<RegisterDescriptor<'ast>>),
     FunctionProperty(usize, String, Option<Value<'ast>>),
@@ -320,8 +330,11 @@ impl<'ast, 'session> Run<'ast, 'session> {
             decrypted: None,
             registers: HashMap::default(),
             tags: HashMap::default(),
+            consumed_tags: HashMap::default(),
             register_descriptors: HashMap::default(),
             function_properties: HashMap::default(),
+            function_roots: session.captured_function_roots.clone(),
+            function_owner_values: session.captured_function_owner_values.clone(),
             fields: HashMap::default(),
             globals: HashMap::default(),
             unavailable: Cow::Borrowed(&session.unavailable),
@@ -512,6 +525,178 @@ impl<'ast, 'session> Run<'ast, 'session> {
             conditions,
             effects: self.effects,
             exit,
+        })
+    }
+
+    /// Accepts one uniquely emitted continuation without using an expected destination to select it.
+    #[allow(dead_code)]
+    pub(in crate::vm) fn native_continuation(
+        invocation: &Invocation<'session, 'ast>,
+        source: Position,
+        opcode: u8,
+        decoder: Position,
+        program_sha256: [u8; 32],
+    ) -> Result<ContinuationStep<'ast>, String> {
+        let handler = match invocation.handler {
+            session::HandlerFunction::Function(function) => Callable::Script {
+                name: None,
+                function,
+                scope: None,
+            },
+            session::HandlerFunction::Arrow(arrow) => Callable::Arrow {
+                arrow,
+                this: Value::Undefined,
+                scope: None,
+            },
+        };
+        let mut decisions = Vec::new();
+        let mut selected: Option<ContinuationStep<'ast>> = None;
+        let mut faults = Vec::new();
+        for _ in 0..4096 {
+            let (mut run, outcome) = loop {
+                let mut run = Self::handler(invocation, decisions.clone());
+                let outcome = run.invoke(
+                    &handler,
+                    Value::Undefined,
+                    invocation.handler_arguments.to_vec(),
+                );
+                if run.thawed {
+                    for scope in run.scopes() {
+                        scope.borrow_mut().variables.clear();
+                    }
+                    continue;
+                }
+                break (run, outcome);
+            };
+            decisions = mem::take(&mut run.branches.decisions);
+            decisions.truncate(run.branches.decided);
+            match run.finish_continuation(outcome, source, opcode, decoder, program_sha256) {
+                Ok(step) => {
+                    if let Some(previous) = &selected {
+                        if !previous.equivalent(&step) {
+                            let difference = previous
+                                .capsule
+                                .first_difference(&step.capsule)
+                                .or_else(|| previous.effect_difference(&step))
+                                .unwrap_or_else(|| "instruction effects differ".into());
+                            return Err(format!(
+                                "native continuation is ambiguous at {}: {difference}; \
+                                 effect-sensitive deduplication rejects the transition",
+                                previous.capsule.position,
+                            ));
+                        }
+                    } else {
+                        selected = Some(step);
+                    }
+                }
+                Err(fault) => faults.push(fault),
+            }
+            while decisions.last() == Some(&false) {
+                decisions.pop();
+            }
+            let Some(last) = decisions.last_mut() else {
+                if !faults.is_empty() {
+                    return Err(format!(
+                        "native continuation has failing paths: {}",
+                        faults.join("; ")
+                    ));
+                }
+                return selected.ok_or_else(|| "native handler produced no continuation".into());
+            };
+            *last = false;
+        }
+        Err("native continuation exceeds 4096 handler attempts".into())
+    }
+
+    /// Retains concrete state that ordinary `Path`/`Way` output drops.
+    #[allow(dead_code)]
+    fn finish_continuation(
+        mut self,
+        outcome: Evaluation<'ast, Value<'ast>>,
+        source: Position,
+        opcode: u8,
+        decoder: Position,
+        program_sha256: [u8; 32],
+    ) -> Result<ContinuationStep<'ast>, String> {
+        let registers = self.registers.clone();
+        let register_descriptors = self.register_descriptors.clone();
+        let function_properties = self.function_properties.clone();
+        let mut function_roots = self.function_roots.clone();
+        let mut function_owner_values = self.function_owner_values.clone();
+        if let Some(copies) = &self.copies {
+            for (copy, original, copied_function, original_function) in copies.function_copies() {
+                let root = function_roots
+                    .entry(original)
+                    .or_insert_with(|| Rc::new(()))
+                    .clone();
+                function_roots.insert(copy, root);
+                function_owner_values.insert(copy, Value::Function(copied_function));
+                function_owner_values.insert(original, Value::Function(original_function));
+            }
+        }
+        // Values writes temporarily consume a tag to decode the stored value. The raw parallel
+        // tag slot still exists afterward, so restore entry tags and overlay explicit tag writes.
+        let mut tags = self.session.captured_tags.clone().unwrap_or_default();
+        tags.extend(self.consumed_tags.clone());
+        tags.extend(self.tags.clone());
+        let mut globals = self.session.bindings.clone();
+        globals.extend(self.globals.clone());
+        let mut fields = self.session.fields.clone();
+        fields.extend(self.fields.clone());
+        let captured_cells = self.session.captured_cells.clone().unwrap_or_default();
+        let cells = captured_cells
+            .iter()
+            .map(|(cell, value)| (*cell, self.isolate(value)))
+            .collect();
+        let path = self.finish(outcome)?;
+        if path
+            .effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::NewCell(_) | Effect::SetCell(_, _)))
+        {
+            return Err(
+                "native continuation cannot recover a direct cell-slot write from Path effects"
+                    .into(),
+            );
+        }
+        let position = match &path.exit {
+            Exit::Next { pc, key } => Position::new(*pc, *key),
+            exit => {
+                return Err(format!(
+                    "native continuation requires Exit::Next, got {exit:?}"
+                ));
+            }
+        };
+        let provenance = ContinuationProvenance {
+            source,
+            selected_path: 0,
+            branch_witness: path.conditions.clone(),
+            program_sha256,
+        };
+        let capsule = ContinuationCapsule::new(
+            position,
+            provenance,
+            ContinuationState {
+                registers,
+                tags,
+                register_descriptors,
+                function_properties,
+                function_roots,
+                function_owner_values,
+                cells,
+                fields,
+                globals,
+            },
+        )?;
+        Ok(ContinuationStep {
+            instruction: crate::vm::output::Instruction {
+                pc: source.pc,
+                key: source.key,
+                opcode,
+                paths: vec![path],
+            },
+            decoder,
+            capsule,
         })
     }
 
@@ -787,6 +972,21 @@ impl<'ast, 'session> Run<'ast, 'session> {
         self.journal.record(Undo::Register(register, old));
     }
 
+    pub(super) fn set_tag(&mut self, register: u8, value: Value<'ast>) {
+        let old = self.tags.insert(register, value);
+        self.journal.record(Undo::Tag(register, old));
+    }
+
+    pub(super) fn consume_tag(&mut self, register: u8) -> Option<Value<'ast>> {
+        let old = self.tags.remove(&register);
+        if let Some(tag) = &old {
+            self.journal.record(Undo::Tag(register, old.clone()));
+            let consumed = self.consumed_tags.insert(register, tag.clone());
+            self.journal.record(Undo::ConsumedTag(register, consumed));
+        }
+        old
+    }
+
     #[allow(dead_code)] // Reflect.defineProperty is added by the following builtin commit.
     pub(super) fn set_register_descriptor(
         &mut self,
@@ -797,11 +997,24 @@ impl<'ast, 'session> Run<'ast, 'session> {
         self.journal.record(Undo::Descriptor(register, old));
     }
 
-    pub(super) fn function_property_owner_id(&self, callable: &Rc<Callable<'ast>>) -> usize {
+    pub(super) fn function_property_owner_id(&mut self, callable: &Rc<Callable<'ast>>) -> Option<usize> {
         let address = Rc::as_ptr(callable).addr();
-        self.copies
+        let original = self
+            .copies
             .as_ref()
-            .map_or(address, |copies| copies.function_owner(address))
+            .map_or(address, |copies| copies.function_owner(address));
+        if original == address {
+            self.function_roots.entry(address).or_insert_with(|| Rc::new(()));
+            self.function_owner_values
+                .entry(address)
+                .or_insert_with(|| Value::Function(callable.clone()));
+        }
+        if !self.function_owner_values.contains_key(&original) {
+            return None;
+        }
+        self.function_roots
+            .get(&original)
+            .map(|root| Rc::as_ptr(root).addr())
     }
 
     pub(super) fn set_function_property(
@@ -809,8 +1022,11 @@ impl<'ast, 'session> Run<'ast, 'session> {
         function: &Rc<Callable<'ast>>,
         name: String,
         value: Value<'ast>,
-    ) {
+    ) -> Evaluation<'ast, ()> {
         let address = self.function_property_owner_id(function);
+        let Some(address) = address else {
+            return Err(Stop::unsupported("function property owner retention is missing"));
+        };
         let old = self
             .function_properties
             .entry(address)
@@ -818,6 +1034,7 @@ impl<'ast, 'session> Run<'ast, 'session> {
             .insert(name.clone(), value);
         self.journal
             .record(Undo::FunctionProperty(address, name, old));
+        Ok(())
     }
 
     pub(super) fn set_field(&mut self, name: String, value: Value<'ast>) {
@@ -857,6 +1074,8 @@ impl<'ast, 'session> Run<'ast, 'session> {
         for undo in undone {
             match undo {
                 Undo::Register(key, old) => restore(&mut self.registers, key, old),
+                Undo::Tag(key, old) => restore(&mut self.tags, key, old),
+                Undo::ConsumedTag(key, old) => restore(&mut self.consumed_tags, key, old),
                 Undo::Descriptor(key, old) => restore(&mut self.register_descriptors, key, old),
                 Undo::FunctionProperty(address, name, old) => {
                     let mut remove = old.is_none();
@@ -974,8 +1193,11 @@ impl<'ast, 'session> Run<'ast, 'session> {
             decided: self.branches.decisions[..self.branches.decided].to_vec(),
             registers: fork.map(&self.registers),
             tags: fork.map(&self.tags),
+            consumed_tags: fork.map(&self.consumed_tags),
             register_descriptors: fork.descriptors(&self.register_descriptors),
             function_properties: fork.function_properties(&self.function_properties),
+            function_roots: self.function_roots.clone(),
+            function_owner_values: self.function_owner_values.clone(),
             fields: fork.map(&self.fields),
             globals: fork.map(&self.globals),
             copies: self.copies.as_ref().map(|copies| fork.copies(copies)),
@@ -1011,8 +1233,11 @@ impl<'ast, 'session> Run<'ast, 'session> {
         let mut run = Self::invoked(invocation, decisions, copies);
         run.registers = fork.map(&snapshot.registers);
         run.tags = fork.map(&snapshot.tags);
+        run.consumed_tags = fork.map(&snapshot.consumed_tags);
         run.register_descriptors = fork.descriptors(&snapshot.register_descriptors);
         run.function_properties = fork.function_properties(&snapshot.function_properties);
+        run.function_roots = snapshot.function_roots.clone();
+        run.function_owner_values = snapshot.function_owner_values.clone();
         run.fields = fork.map(&snapshot.fields);
         run.globals = fork.map(&snapshot.globals);
         run.closed = snapshot
@@ -1052,8 +1277,11 @@ pub(super) struct Snapshot<'ast> {
     decided: Vec<bool>,
     registers: HashMap<u8, Value<'ast>>,
     tags: HashMap<u8, Value<'ast>>,
+    consumed_tags: HashMap<u8, Value<'ast>>,
     register_descriptors: HashMap<u8, RegisterDescriptor<'ast>>,
     function_properties: FunctionProperties<'ast>,
+    function_roots: HashMap<usize, Rc<()>>,
+    function_owner_values: HashMap<usize, Value<'ast>>,
     fields: HashMap<String, Value<'ast>>,
     globals: HashMap<Binding<'ast>, Value<'ast>>,
     copies: Option<Copies<'ast>>,
@@ -1109,6 +1337,51 @@ mod tests {
     use super::super::access::Key;
     use super::*;
     use crate::js::ast::ParsedScript;
+    use crate::vm::registers::Slots;
+
+    #[test]
+    fn checkpoint_restores_pending_and_consumed_tag_history() {
+        let parsed = ParsedScript::parse("tag-rollback", "").unwrap();
+        let session = Session::empty(parsed.script());
+        let mut run = Run::method(&session);
+        run.tags.insert(7, Value::Number(1.0));
+        run.consumed_tags.insert(7, Value::Number(2.0));
+        let checkpoint = run.checkpoint();
+
+        for register in [7, 9] {
+            let key = Key::Value(Value::Number(f64::from(register)));
+            let tagged = run.set(
+                &Value::RegisterSlots(Slots::Tags),
+                &key,
+                Value::Number(8.0),
+            );
+            if let Err(stop) = tagged {
+                match *stop {
+                    Stop::Unsupported(reason) => panic!("tag write unsupported: {reason}"),
+                    Stop::Throw(value) => panic!("tag write threw {}", value.expr()),
+                }
+            }
+            let written = run.set(
+                &Value::RegisterSlots(Slots::Values),
+                &key,
+                Value::Number(42.0),
+            );
+            if let Err(stop) = written {
+                match *stop {
+                    Stop::Unsupported(reason) => panic!("value write unsupported: {reason}"),
+                    Stop::Throw(value) => panic!("value write threw {}", value.expr()),
+                }
+            }
+            assert_eq!(run.consumed_tags.get(&register).and_then(Value::number), Some(8.0));
+        }
+        run.restore(checkpoint);
+
+        assert_eq!(run.tags.get(&7).and_then(Value::number), Some(1.0));
+        assert_eq!(run.consumed_tags.get(&7).and_then(Value::number), Some(2.0));
+        assert!(!run.tags.contains_key(&9));
+        assert!(!run.consumed_tags.contains_key(&9));
+        assert!(!run.registers.contains_key(&9));
+    }
 
     #[test]
     fn closure_function_properties_work_across_copied_owners() {
