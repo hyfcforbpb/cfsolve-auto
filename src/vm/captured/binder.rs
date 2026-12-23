@@ -1357,6 +1357,20 @@ impl<'ast> ValueConverter<'_, 'ast> {
                         .or_insert_with(|| Value::Object(Rc::default()));
                 }
             }
+            Some("map") => {
+                if let Some(identity) = value["identity"].as_str() {
+                    self.objects
+                        .entry(identity.into())
+                        .or_insert_with(|| Value::Map(Rc::default()));
+                }
+            }
+            Some("set") => {
+                if let Some(identity) = value["identity"].as_str() {
+                    self.objects
+                        .entry(identity.into())
+                        .or_insert_with(|| Value::Set(Rc::default()));
+                }
+            }
             _ => {}
         }
         match value {
@@ -1433,6 +1447,14 @@ impl<'ast> ValueConverter<'_, 'ast> {
                 );
                 Ok(Value::Namespace(Rc::default()))
             }
+            "call" => {
+                let target = self.value(&value["target"])?;
+                ensure!(
+                    matches!(target, Value::Function(_)),
+                    "captured call wrapper target is not a function"
+                );
+                Ok(Value::function(Callable::Call(target)))
+            }
             "function" => {
                 if value["native"] == true {
                     let identity = value["identity"].as_str().unwrap_or("");
@@ -1486,6 +1508,82 @@ impl<'ast> ValueConverter<'_, 'ast> {
                         "script function is unavailable: {error}"
                     )))),
                 }
+            }
+            "map" => {
+                ensure!(
+                    matches!(value["className"].as_str(), Some("Map" | "WeakMap")),
+                    "captured map has an unproven class"
+                );
+                let identity = required_string(value, "identity")?.to_owned();
+                if self.complete.contains(&identity) {
+                    return self
+                        .objects
+                        .get(&identity)
+                        .cloned()
+                        .context("completed map identity is missing");
+                }
+                let elements = match self.objects.get(&identity) {
+                    Some(Value::Map(elements)) => elements.clone(),
+                    _ => {
+                        let elements = Rc::new(RefCell::new(Vec::new()));
+                        self.objects
+                            .insert(identity.clone(), Value::Map(elements.clone()));
+                        elements
+                    }
+                };
+                let result = (|| {
+                    let mut converted = Vec::new();
+                    for item in required_array(value, "items")? {
+                        let key = self.value(&item["key"])?;
+                        let value = self.value(&item["value"])?;
+                        converted.push((key, value));
+                    }
+                    *elements.borrow_mut() = converted;
+                    self.complete.insert(identity.clone());
+                    Ok(Value::Map(elements.clone()))
+                })();
+                if result.is_err() {
+                    self.complete.remove(&identity);
+                    self.objects.remove(&identity);
+                }
+                result
+            }
+            "set" => {
+                ensure!(
+                    matches!(value["className"].as_str(), Some("Set" | "WeakSet")),
+                    "captured set has an unproven class"
+                );
+                let identity = required_string(value, "identity")?.to_owned();
+                if self.complete.contains(&identity) {
+                    return self
+                        .objects
+                        .get(&identity)
+                        .cloned()
+                        .context("completed set identity is missing");
+                }
+                let elements = match self.objects.get(&identity) {
+                    Some(Value::Set(elements)) => elements.clone(),
+                    _ => {
+                        let elements = Rc::new(RefCell::new(Vec::new()));
+                        self.objects
+                            .insert(identity.clone(), Value::Set(elements.clone()));
+                        elements
+                    }
+                };
+                let result = (|| {
+                    let mut converted = Vec::new();
+                    for item in required_array(value, "items")? {
+                        converted.push(self.value(item)?);
+                    }
+                    *elements.borrow_mut() = converted;
+                    self.complete.insert(identity.clone());
+                    Ok(Value::Set(elements.clone()))
+                })();
+                if result.is_err() {
+                    self.complete.remove(&identity);
+                    self.objects.remove(&identity);
+                }
+                result
             }
             "array" => {
                 let identity = required_string(value, "identity")?.to_owned();
@@ -1584,6 +1682,7 @@ fn native_builtin(path: &str) -> Option<Builtin> {
         "Array.prototype.push" => Builtin::Push,
         "Array.prototype.pop" => Builtin::Pop,
         "Array.isArray" => Builtin::IsArray,
+        "Object.prototype.hasOwnProperty" => Builtin::HasOwnProperty,
         "String.prototype.charCodeAt" => Builtin::CharCodeAt,
         "String.prototype.repeat" => Builtin::Repeat,
         "Function.prototype.call" => Builtin::Call,
@@ -1604,11 +1703,18 @@ fn native_builtin(path: &str) -> Option<Builtin> {
         "Set.prototype.has" => Builtin::Has,
         "Set.prototype.add" => Builtin::Add,
         "Set.prototype.delete" => Builtin::Delete,
+        "WeakSet.prototype.has" => Builtin::Has,
+        "WeakSet.prototype.add" => Builtin::Add,
+        "WeakSet.prototype.delete" => Builtin::Delete,
         "Map" => Builtin::Map,
         "Map.prototype.get" => Builtin::MapGet,
         "Map.prototype.set" => Builtin::MapSet,
         "Map.prototype.has" => Builtin::MapHas,
         "Map.prototype.delete" => Builtin::MapDelete,
+        "WeakMap.prototype.get" => Builtin::MapGet,
+        "WeakMap.prototype.set" => Builtin::MapSet,
+        "WeakMap.prototype.has" => Builtin::MapHas,
+        "WeakMap.prototype.delete" => Builtin::MapDelete,
         "Int32Array" => Builtin::Int32Array,
         "Uint8Array" => Builtin::Uint8Array,
         _ => return None,
@@ -1936,13 +2042,15 @@ mod tests {
     use crate::script::Source;
     use crate::vm::Machine;
     use crate::vm::extract::Argument as DispatchArgument;
+    use crate::vm::interpret::Run;
     use crate::vm::output::{Constant, Effect, Term};
+    use crate::vm::session::Session;
     use crate::vm::value::Value;
 
     const SOURCE: &str = r#"
 function factory() {
     var d6 = [];
-    var shared,uB;
+    var shared,uB,Lj,c1,rL,uz,rM,m,mHas,wmHas,mGet;
     var captured = 2;
     class wF {}
     class wu {}
@@ -1978,6 +2086,17 @@ function factory() {
             Ok(_) => panic!("{message}"),
             Err(error) => error,
         }
+    }
+
+    fn binding_value<'ast>(captured: &CapturedDefinition<'ast>, name: &str) -> Value<'ast> {
+        let script = captured.definition.script;
+        captured
+            .session
+            .bindings
+            .iter()
+            .find(|(binding, _)| script.name(**binding) == name)
+            .map(|(_, value)| value.clone())
+            .unwrap_or_else(|| panic!("captured binding {name} is missing"))
     }
 
     fn span(source: &str, marker: &str) -> (usize, usize) {
@@ -2876,6 +2995,291 @@ function factory() {
             panic!("typed array is not numeric items")
         };
         assert!(matches!(&elements.borrow()[..], [Value::Number(7.0), Value::Number(-2.0)]));
+    }
+
+    #[test]
+    fn json_binder_preserves_nested_weak_set_identity_cycles_and_calls() {
+        let source = Source::try_new_captured(SOURCE).unwrap();
+        let program = [182];
+        let mut capture = capture(&program, &spans(SOURCE), SOURCE);
+        let fields = capture["closures"][0]["fields"].as_array_mut().unwrap();
+        fields.push(json!({"key":{"kind":"name","name":"uB"},"value":{
+            "kind":"array","identity":"ub-array","length":1,"items":[
+                {"rawIndex":0,"value":{"kind":"object_reference","identity":"weak-set"}}
+            ],"fields":[]
+        }}));
+        fields.push(json!({"key":{"kind":"name","name":"shared"},"value":{
+            "kind":"object","identity":"shared","className":"Object","fields":[]
+        }}));
+        fields.push(json!({"key":{"kind":"name","name":"Lj"},"value":{
+            "kind":"set","identity":"weak-set","className":"WeakSet",
+            "items":[{"kind":"object_reference","identity":"ub-array"}]
+        }}));
+        for (name, target) in [("c1", "has"), ("uz", "add")] {
+            fields.push(json!({"key":{"kind":"name","name":name},"value":{
+                "kind":"call","target":{
+                    "kind":"function","native":true,"name":target,
+                    "identity":format!("WeakSet.prototype.{target}"),
+                    "path":["WeakSet","prototype",target],
+                    "proof":{"equals":format!("WeakSet.prototype.{target}")}
+                }
+            }}));
+        }
+        fields.push(json!({"key":{"kind":"name","name":"rL"},"value":{
+            "kind":"function","native":true,"name":"isArray",
+            "identity":"Array.isArray","path":["Array","isArray"],
+            "proof":{"equals":"Array.isArray"}
+        }}));
+
+        let captured = CapturedDefinition::from_json(
+            &source,
+            SOURCE,
+            &capture,
+            &spans(SOURCE),
+            &function_spans(SOURCE),
+        )
+        .unwrap();
+        let Value::Array(nested) = binding_value(&captured, "uB") else {
+            panic!("uB is not a captured array")
+        };
+        let Value::Set(members) = binding_value(&captured, "Lj") else {
+            panic!("Lj is not a captured set")
+        };
+        {
+            let nested = nested.borrow();
+            let Value::Set(nested_set) = &nested[0] else {
+                panic!("nested WeakSet was converted to another value kind")
+            };
+            assert!(Rc::ptr_eq(nested_set, &members));
+        }
+        {
+            let members = members.borrow();
+            let Value::Array(owner) = &members[0] else {
+                panic!("WeakSet back-reference is missing")
+            };
+            assert!(Rc::ptr_eq(owner, &nested));
+        }
+        let Value::Object(shared) = binding_value(&captured, "shared") else {
+            panic!("shared object missing")
+        };
+        for (name, expected) in [("c1", "has"), ("uz", "add")] {
+            let Value::Function(callable) = binding_value(&captured, name) else {
+                panic!("{name} is not a function")
+            };
+            let crate::vm::value::Callable::Call(target) = &*callable else {
+                panic!("{name} is not a call wrapper")
+            };
+            let Value::Function(target) = target else {
+                panic!("{name} target is not a function")
+            };
+            match expected {
+                "has" => assert!(matches!(
+                    &**target,
+                    crate::vm::value::Callable::Builtin(crate::vm::interpret::Builtin::Has)
+                )),
+                "add" => assert!(matches!(
+                    &**target,
+                    crate::vm::value::Callable::Builtin(crate::vm::interpret::Builtin::Add)
+                )),
+                _ => unreachable!(),
+            }
+        }
+        assert!(matches!(
+            binding_value(&captured, "rL"),
+            Value::Function(callable)
+                if matches!(&*callable, crate::vm::value::Callable::Builtin(
+                    crate::vm::interpret::Builtin::IsArray
+                ))
+        ));
+
+        let session = Session::from_captured(&captured.definition, &captured.session).unwrap();
+        let mut run = Run::method(&session);
+        let receiver = Value::Set(members.clone());
+        let has = binding_value(&captured, "c1");
+        let add = binding_value(&captured, "uz");
+        let key = Value::Object(shared);
+        assert!(matches!(
+            run.apply(
+                has.clone(),
+                Value::Undefined,
+                vec![receiver.clone(), key.clone()]
+            ),
+            Ok(Value::Bool(false))
+        ));
+        assert!(matches!(
+            run.apply(add, Value::Undefined, vec![receiver.clone(), key.clone()]),
+            Ok(Value::Set(returned)) if Rc::ptr_eq(&returned, &members)
+        ));
+        assert!(matches!(
+            run.apply(has, Value::Undefined, vec![receiver, key]),
+            Ok(Value::Bool(true))
+        ));
+    }
+
+    #[test]
+    fn json_binder_preserves_map_identities_cycles_and_native_has() {
+        let source = Source::try_new_captured(SOURCE).unwrap();
+        let program = [182];
+        let mut capture = capture(&program, &spans(SOURCE), SOURCE);
+        let fields = capture["closures"][0]["fields"].as_array_mut().unwrap();
+        fields.push(json!({"key":{"kind":"name","name":"uB"},"value":{
+            "kind":"array","identity":"ub-array","length":2,"items":[
+                {"rawIndex":0,"value":{"kind":"object_reference","identity":"map"}},
+                {"rawIndex":1,"value":{"kind":"object_reference","identity":"weak-map"}}
+            ],"fields":[]
+        }}));
+        fields.push(json!({"key":{"kind":"name","name":"shared"},"value":{
+            "kind":"object","identity":"shared","className":"Object","fields":[]
+        }}));
+        fields.push(json!({"key":{"kind":"name","name":"m"},"value":{
+            "kind":"map","identity":"map","className":"Map",
+            "items":[{"key":{"kind":"object_reference","identity":"shared"},
+                "value":{"kind":"object_reference","identity":"map"}}]
+        }}));
+        fields.push(json!({"key":{"kind":"name","name":"rM"},"value":{
+            "kind":"map","identity":"weak-map","className":"WeakMap",
+            "items":[{"key":{"kind":"object_reference","identity":"shared"},
+                "value":{"kind":"object_reference","identity":"weak-map"}}]
+        }}));
+        for (name, identity) in [
+            ("mHas", "Map.prototype.has"),
+            ("wmHas", "WeakMap.prototype.has"),
+        ] {
+            fields.push(json!({"key":{"kind":"name","name":name},"value":{
+                "kind":"call","target":{
+                    "kind":"function","native":true,"name":"has","identity":identity,
+                    "path":identity.split('.').collect::<Vec<_>>(),
+                    "proof":{"equals":identity}
+                }
+            }}));
+        }
+
+        let captured = CapturedDefinition::from_json(
+            &source,
+            SOURCE,
+            &capture,
+            &spans(SOURCE),
+            &function_spans(SOURCE),
+        )
+        .unwrap();
+        let Value::Array(nested) = binding_value(&captured, "uB") else {
+            panic!("uB is not a captured array")
+        };
+        let Value::Object(shared) = binding_value(&captured, "shared") else {
+            panic!("shared object missing")
+        };
+        let Value::Map(map) = binding_value(&captured, "m") else {
+            panic!("m is not a captured map")
+        };
+        let Value::Map(weak_map) = binding_value(&captured, "rM") else {
+            panic!("rM is not a captured map")
+        };
+        {
+            let nested = nested.borrow();
+            assert!(matches!(&nested[0], Value::Map(value) if Rc::ptr_eq(value, &map)));
+            assert!(matches!(&nested[1], Value::Map(value) if Rc::ptr_eq(value, &weak_map)));
+        }
+        assert!(
+            matches!(&map.borrow()[..], [(Value::Object(key), Value::Map(value))]
+                if Rc::ptr_eq(key, &shared) && Rc::ptr_eq(value, &map))
+        );
+        assert!(
+            matches!(&weak_map.borrow()[..], [(Value::Object(key), Value::Map(value))]
+                if Rc::ptr_eq(key, &shared) && Rc::ptr_eq(value, &weak_map))
+        );
+        for name in ["mHas", "wmHas"] {
+            let Value::Function(callable) = binding_value(&captured, name) else {
+                panic!("{name} is not a function")
+            };
+            let crate::vm::value::Callable::Call(target) = &*callable else {
+                panic!("{name} is not a call wrapper")
+            };
+            assert!(matches!(
+                target,
+                Value::Function(target)
+                    if matches!(&**target, crate::vm::value::Callable::Builtin(
+                        crate::vm::interpret::Builtin::MapHas
+                    ))
+            ));
+        }
+
+        let session = Session::from_captured(&captured.definition, &captured.session).unwrap();
+        let mut run = Run::method(&session);
+        for (name, receiver) in [("mHas", map), ("wmHas", weak_map)] {
+            let has = binding_value(&captured, name);
+            assert!(matches!(
+                run.apply(
+                    has.clone(),
+                    Value::Undefined,
+                    vec![Value::Map(receiver.clone()), Value::Object(shared.clone())]
+                ),
+                Ok(Value::Bool(true))
+            ));
+            assert!(matches!(
+                run.apply(
+                    has,
+                    Value::Undefined,
+                    vec![Value::Map(receiver), Value::Object(Rc::default())]
+                ),
+                Ok(Value::Bool(false))
+            ));
+        }
+    }
+
+    #[test]
+    fn json_binder_stops_when_an_unavailable_map_entry_is_read() {
+        let text = SOURCE.replace(
+            "yw.i[8]=yw.i[121]+yw.i[209][0].value+yw.i.C.value+captured;",
+            "yw.i[8]=mGet(m,shared).value;",
+        );
+        let source = Source::try_new_captured(&text).unwrap();
+        let program = [182];
+        let mut capture = capture(&program, &spans(&text), &text);
+        let fields = capture["closures"][0]["fields"].as_array_mut().unwrap();
+        fields.push(json!({"key":{"kind":"name","name":"uB"},"value":{
+            "kind":"array","identity":"ub-array","length":1,"items":[
+                {"rawIndex":0,"value":{"kind":"object_reference","identity":"map"}}
+            ],"fields":[]
+        }}));
+        fields.push(json!({"key":{"kind":"name","name":"shared"},"value":{
+            "kind":"object","identity":"shared","className":"Object","fields":[]
+        }}));
+        fields.push(json!({"key":{"kind":"name","name":"m"},"value":{
+            "kind":"map","identity":"map","className":"Map",
+            "items":[{"key":{"kind":"object_reference","identity":"shared"},
+                "value":{"kind":"unavailable","reason":"map_value_unavailable"}}]
+        }}));
+        fields.push(json!({"key":{"kind":"name","name":"mGet"},"value":{
+            "kind":"call","target":{
+                "kind":"function","native":true,"name":"get","identity":"Map.prototype.get",
+                "path":["Map","prototype","get"],"proof":{"equals":"Map.prototype.get"}
+            }
+        }}));
+
+        let captured = CapturedDefinition::from_json(
+            &source,
+            &text,
+            &capture,
+            &spans(&text),
+            &function_spans(&text),
+        )
+        .unwrap();
+        let Value::Map(entries) = binding_value(&captured, "m") else {
+            panic!("m is not a captured map")
+        };
+        assert!(
+            matches!(&entries.borrow()[..], [(_, Value::Unavailable(reason))]
+                if reason.contains("map_value_unavailable"))
+        );
+
+        let instruction = Machine::from_captured(&captured, &program)
+            .unwrap()
+            .instruction(&program, 0, 0)
+            .unwrap();
+        assert!(matches!(
+            &instruction.paths[0].exit,
+            crate::vm::Exit::Unfollowed { reason, .. } if reason.contains("map_value_unavailable")
+        ));
     }
 
     #[test]

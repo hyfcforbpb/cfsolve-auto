@@ -228,6 +228,64 @@ fn captured_machine_executes_real_register_tag_and_cell_state() {
 }
 
 #[test]
+fn captured_decoder_uses_entry_registers_in_switch_discriminants() {
+    let source = SOURCE
+        .replace(
+            "opcode = program[registers[machine.pcField]] ^ registers[machine.keyField];",
+            "opcode = decode(registers) ^ program[registers[machine.pcField]] ^ registers[machine.keyField];",
+        )
+        .replace(
+            "        function dispatch(machine, registers, program) {",
+            "        function decode(registers) {\n\
+            switch (registers[7]) { case 41: return 0; default: return 1; }\n\
+        }\n\
+        function dispatch(machine, registers, program) {",
+        );
+    let parsed = ParsedScript::parse("captured", &source).unwrap();
+    let captured = captured(parsed.script(), valid_entry());
+
+    let machine = Machine::from_captured(&captured, PROGRAM).unwrap();
+    let instruction = machine.instruction(PROGRAM, 0, 0).unwrap();
+
+    assert_eq!(instruction.opcode, 0);
+    assert_eq!(instruction.paths[0].exit, Exit::Return);
+}
+
+#[test]
+fn captured_decoder_uses_entry_registers_in_the_next_key() {
+    let source = SOURCE.replace(
+        "opcode = program[registers[machine.pcField]] ^ registers[machine.keyField];",
+        "opcode = (registers[machine.keyField] = registers[7] - 41, \
+         program[registers[machine.pcField]] ^ registers[machine.keyField]);",
+    );
+    let parsed = ParsedScript::parse("captured", &source).unwrap();
+    let captured = captured(parsed.script(), valid_entry());
+
+    let machine = Machine::from_captured(&captured, PROGRAM).unwrap();
+    let instruction = machine.instruction(PROGRAM, 0, 0).unwrap();
+
+    assert_eq!(instruction.opcode, 0);
+    assert_eq!(instruction.paths[0].exit, Exit::Return);
+}
+
+#[test]
+fn captured_decoder_preserves_reentry_pc_for_the_handler() {
+    let source = SOURCE
+        .replace(
+            "opcode = program[registers[machine.pcField]] ^ registers[machine.keyField];",
+            "opcode = (registers[machine.pcField] = 5, program[0] ^ registers[machine.keyField]);",
+        )
+        .replace("machine.R[0] = NaN;", "machine.R[0] = machine.R[0];");
+    let parsed = ParsedScript::parse("captured", &source).unwrap();
+    let captured = captured(parsed.script(), valid_entry());
+    let machine = Machine::from_captured(&captured, PROGRAM).unwrap();
+
+    assert_eq!(machine.decoder_position(PROGRAM, 0, 0).unwrap(), Position::new(5, 0));
+    let instruction = machine.instruction(PROGRAM, 0, 0).unwrap();
+    assert_eq!(instruction.paths[0].exit, Exit::Next { pc: 5, key: 0 });
+}
+
+#[test]
 fn captured_machine_rejects_a_different_program_before_decoding() {
     let parsed = ParsedScript::parse("captured", SOURCE).unwrap();
     let captured = captured(parsed.script(), valid_entry());
