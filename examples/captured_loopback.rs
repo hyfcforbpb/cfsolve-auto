@@ -26,14 +26,49 @@ use url::Url;
 
 #[path = "../src/deflate.rs"]
 mod deflate;
-#[path = "../src/error.rs"]
-mod error;
 #[path = "../src/performance_clock.rs"]
 mod performance_clock;
 #[path = "../src/resource_timing.rs"]
 mod resource_timing;
 #[path = "../src/challenge/codec.rs"]
 mod native_codec;
+#[path = "../src/session/sink.rs"]
+mod sink;
+#[path = "../src/session/timing.rs"]
+mod timing;
+#[path = "../src/session/channel.rs"]
+mod session;
+
+use sink::Sink;
+
+mod error {
+    use std::{error::Error as StdError, fmt};
+
+    use crate::session::Stage;
+
+    #[derive(Debug)]
+    pub(crate) struct Refused {
+        stage: Stage,
+        message: String,
+    }
+
+    impl Refused {
+        pub(crate) fn new(stage: Stage, message: impl Into<String>) -> Self {
+            Self {
+                stage,
+                message: message.into(),
+            }
+        }
+    }
+
+    impl fmt::Display for Refused {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str(&self.message)
+        }
+    }
+
+    impl StdError for Refused {}
+}
 
 mod js {
     pub use cfsolve::js::{JsObject, JsValue, Options, Payload};
@@ -116,50 +151,28 @@ mod http {
     }
 }
 
-mod session {
-    use std::sync::Arc;
-
-    use anyhow::Result;
-    use url::Url;
-
-    use crate::challenge::program::SessionEncoder;
-    use crate::challenge::source::InitialRequest;
-    use crate::http::BrowserClient;
-    use crate::js::Payload;
-
-    #[path = "../../src/session/sink.rs"]
-    pub(crate) mod sink;
-    #[path = "../../src/session/timing.rs"]
-    pub(crate) mod timing;
-    #[path = "../../src/session/channel.rs"]
-    pub(crate) mod channel;
-
-    pub(crate) use channel::Stage;
-    pub(crate) use sink::{Discard, Sink, SinkFailed};
-
-    /// Calls the actual crate-private method inside its native module visibility boundary.
-    pub(crate) async fn submit(
-        client: &Arc<BrowserClient>,
-        sink: &dyn Sink,
-        page: Url,
-        request: InitialRequest,
-        encoder: SessionEncoder,
-        plaintext: Payload,
-        stage: Stage,
-    ) -> Result<Vec<u8>> {
-        let channel = channel::Channel {
-            client,
-            sink,
-            origin: channel::Origin::Page(&page),
-            request: &request,
-            encoder: &encoder,
-        };
-        let submission = channel::Submission {
-            plaintext,
-            send_at: 0,
-        };
-        Ok(channel.submit(&submission, stage).await?.program)
-    }
+/// Calls the actual crate-private method inside its native module visibility boundary.
+async fn submit(
+    client: &Arc<http::BrowserClient>,
+    sink: &dyn Sink,
+    page: Url,
+    request: challenge::source::InitialRequest,
+    encoder: challenge::program::SessionEncoder,
+    plaintext: Payload,
+    stage: session::Stage,
+) -> Result<Vec<u8>> {
+    let channel = session::Channel {
+        client,
+        sink,
+        origin: session::Origin::Page(&page),
+        request: &request,
+        encoder: &encoder,
+    };
+    let submission = session::Submission {
+        plaintext,
+        send_at: 0,
+    };
+    Ok(channel.submit(&submission, stage).await?.program)
 }
 
 const ALPHABET: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -223,17 +236,17 @@ impl Scenario {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RequestFailure {
-    WrongWire,
-    WrongLength,
-    WrongBody,
+    Wire,
+    Length,
+    Body,
 }
 
 impl RequestFailure {
     fn name(self) -> &'static str {
         match self {
-            Self::WrongWire => "wrong-wire",
-            Self::WrongLength => "wrong-length",
-            Self::WrongBody => "wrong-body",
+            Self::Wire => "wrong-wire",
+            Self::Length => "wrong-length",
+            Self::Body => "wrong-body",
         }
     }
 }
@@ -265,7 +278,7 @@ enum ResponseMode {
 
 struct DiscardArtifacts;
 
-impl session::Sink for DiscardArtifacts {
+impl Sink for DiscardArtifacts {
     fn artifact(&self, _: &str, _: &[u8]) -> Result<()> {
         Ok(())
     }
@@ -413,7 +426,7 @@ async fn run(scenario: Scenario) -> Report {
             }
         }
         Scenario::Timeout => {
-            if matches!(result, Err(_)) && observed.failure.is_none() {
+            if result.is_err() && observed.failure.is_none() {
                 report.failure = Some("timeout");
             } else {
                 report.failure = Some("unexpected-native-result");
@@ -447,7 +460,7 @@ async fn submit_native(
         } else {
             session::Stage::Orchestrator
         };
-        session::submit(
+        submit(
             &client,
             &DiscardArtifacts,
             page,
@@ -487,7 +500,7 @@ fn serve(listener: TcpListener, config: ServerConfig) {
         .set_write_timeout(Some(Duration::from_secs(2)))
         .expect("write timeout");
     let failure = read_and_validate(&mut stream, &config);
-    if failure == Some(RequestFailure::WrongWire) && config.response == ResponseMode::Stall {
+    if failure == Some(RequestFailure::Wire) && config.response == ResponseMode::Stall {
         return;
     }
     {
@@ -526,10 +539,10 @@ fn read_and_validate(stream: &mut TcpStream, config: &ServerConfig) -> Option<Re
     let mut head = String::new();
     while !head.ends_with("\r\n\r\n") {
         if head.len() > 16 * 1024 {
-            return Some(RequestFailure::WrongWire);
+            return Some(RequestFailure::Wire);
         }
         match reader.read_line(&mut head) {
-            Ok(0) | Err(_) => return Some(RequestFailure::WrongWire),
+            Ok(0) | Err(_) => return Some(RequestFailure::Wire),
             Ok(_) => {}
         }
     }
@@ -560,7 +573,7 @@ fn read_and_validate(stream: &mut TcpStream, config: &ServerConfig) -> Option<Re
     let read_length = declared_length.unwrap_or(0).min(MAX_REQUEST_BYTES + 1);
     let mut body = vec![0; read_length];
     if reader.read_exact(&mut body).is_err() || body.len() > MAX_REQUEST_BYTES {
-        return Some(RequestFailure::WrongLength);
+        return Some(RequestFailure::Length);
     }
     {
         let mut observed = config.observation.lock().expect("observation lock");
@@ -580,13 +593,13 @@ fn read_and_validate(stream: &mut TcpStream, config: &ServerConfig) -> Option<Re
         || headers.contains_key("cookie")
         || headers.contains_key("transfer-encoding")
     {
-        return Some(RequestFailure::WrongWire);
+        return Some(RequestFailure::Wire);
     }
     if declared_length != Some(body.len()) || declared_length != Some(config.expected_length) {
-        return Some(RequestFailure::WrongLength);
+        return Some(RequestFailure::Length);
     }
     if body != config.expected_body {
-        return Some(RequestFailure::WrongBody);
+        return Some(RequestFailure::Body);
     }
     None
 }
