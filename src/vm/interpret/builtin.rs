@@ -42,6 +42,8 @@ builtins! {
     Push => "Array.prototype.push",
     Pop => "Array.prototype.pop",
     IsArray => "Array.isArray",
+    Sort => "Array.prototype.sort",
+    HasOwnProperty => "Object.prototype.hasOwnProperty",
     CharCodeAt => "String.prototype.charCodeAt",
     Repeat => "String.prototype.repeat",
     /// `Function.prototype.call`, `apply`, and `bind`, plus `Reflect.apply` and
@@ -237,6 +239,86 @@ impl<'ast> Run<'ast, '_> {
                 value if value.is_symbolic() => symbolic(self, global()),
                 _ => Ok(Value::Bool(false)),
             },
+            Builtin::Sort => {
+                let Value::Array(elements) = &this else {
+                    return self.apply(Value::symbolic(global()), this, arguments);
+                };
+                let comparator = argument(0);
+                if !matches!(comparator, Value::Function(_)) {
+                    return Err(Stop::unsupported("sort without a comparator"));
+                }
+                self.writable(&this)?;
+                let mut sorted = elements.borrow().clone();
+                for index in 1..sorted.len() {
+                    let mut current = index;
+                    while current > 0 {
+                        let order = self.apply(
+                            comparator.clone(),
+                            Value::Undefined,
+                            vec![sorted[current - 1].clone(), sorted[current].clone()],
+                        )?;
+                        let order = order.number().ok_or_else(|| {
+                            Stop::unsupported("a nonnumeric sort comparator result")
+                        })?;
+                        if order.is_nan() || order <= 0.0 {
+                            break;
+                        }
+                        sorted.swap(current - 1, current);
+                        current -= 1;
+                    }
+                }
+                *elements.borrow_mut() = sorted;
+                Ok(this.clone())
+            }
+            Builtin::HasOwnProperty => {
+                let name = Key::from(argument(0))
+                    .property()
+                    .ok_or_else(|| Stop::unsupported("an own property key"))?;
+                let index = || {
+                    convert::index(js::string_number(&name))
+                        .filter(|index| index.to_string() == name)
+                };
+                let owns = match &this {
+                    Value::Array(elements) => {
+                        name == "length"
+                            || index().is_some_and(|index| index < elements.borrow().len())
+                    }
+                    Value::Object(properties) => properties
+                        .borrow()
+                        .iter()
+                        .any(|(property, _)| property == &name),
+                    Value::String(string) => {
+                        name == "length" || index().is_some_and(|index| index < string.len())
+                    }
+                    Value::Function(callable) => match name.as_str() {
+                        "length" | "name" => true,
+                        "prototype" => match &**callable {
+                            Callable::Script { .. } => true,
+                            Callable::Standard(path) => CONSTRUCTORS.contains(&path.as_str()),
+                            Callable::Builtin(builtin) => CONSTRUCTORS.contains(&builtin.path()),
+                            _ => false,
+                        },
+                        _ => false,
+                    },
+                    Value::Registers => index().is_some_and(|index| {
+                        u8::try_from(index)
+                            .ok()
+                            .is_some_and(|register| self.registers.contains_key(&register))
+                    }),
+                    Value::Set(_)
+                    | Value::Map(_)
+                    | Value::Bool(_)
+                    | Value::Number(_)
+                    | Value::Symbol(_) => false,
+                    Value::Undefined | Value::Null => {
+                        return Err(Stop::throw(Value::string(
+                            "TypeError: hasOwnProperty of null or undefined",
+                        )));
+                    }
+                    _ => return Err(Stop::unsupported("own properties of this value")),
+                };
+                Ok(Value::Bool(owns))
+            }
             Builtin::Pow | Builtin::Min | Builtin::Max | Builtin::Floor if registers_decide => {
                 symbolic(self, global())
             }
@@ -604,7 +686,14 @@ mod tests {
     #[test]
     fn math_follows_javascript() {
         let parsed = ParsedScript::parse("t", "").expect("an empty script parses");
-        let session = Session::empty(parsed.script());
+        let mut session = Session::empty(parsed.script());
+        session.layout = crate::vm::session::Layout {
+            pc: 0,
+            key: 1,
+            program: 2,
+            cells: 3,
+            special: 0,
+        };
         let mut run = Run::method(&session);
         let mut call = |builtin, arguments: &[f64]| {
             let arguments = arguments.iter().copied().map(Value::Number).collect();
@@ -617,6 +706,77 @@ mod tests {
         assert!(call(Builtin::Pow, &[1.0, f64::INFINITY]).is_nan());
         assert!(call(Builtin::Pow, &[2.0]).is_nan());
         assert!(call(Builtin::Floor, &[]).is_nan());
+    }
+
+    #[test]
+    fn own_property_checks_array_indices_and_object_names() {
+        let parsed = ParsedScript::parse("t", "").expect("an empty script parses");
+        let mut session = Session::empty(parsed.script());
+        session.layout = crate::vm::session::Layout {
+            pc: 0,
+            key: 1,
+            program: 2,
+            cells: 3,
+            special: 0,
+        };
+        let mut run = Run::method(&session);
+        run.start_at(0, 9);
+        let has_own = member("Object.prototype", "hasOwnProperty");
+        let mut owns = |this, key| {
+            matches!(
+                run.apply(has_own.clone(), this, vec![key]),
+                Ok(Value::Bool(true))
+            )
+        };
+        let array = Value::array(vec![Value::Number(10.0), Value::Undefined]);
+        assert!(owns(array.clone(), Value::Number(0.0)));
+        assert!(owns(array.clone(), Value::string("length")));
+        assert!(!owns(array, Value::Number(2.0)));
+        let object = Value::Object(Rc::new(RefCell::new(vec![(
+            "answer".into(),
+            Value::Number(42.0),
+        )])));
+        assert!(owns(object.clone(), Value::string("answer")));
+        assert!(!owns(object, Value::string("missing")));
+        let function = Value::function(Callable::Builtin(Builtin::Array));
+        assert!(owns(function.clone(), Value::string("length")));
+        assert!(owns(function.clone(), Value::string("name")));
+        assert!(owns(function.clone(), Value::string("prototype")));
+        assert!(!owns(function, Value::string("custom")));
+        let method = Value::function(Callable::Standard("Math.pow".into()));
+        assert!(!owns(method, Value::string("prototype")));
+        let bound = Value::function(Callable::Bind(Value::Undefined));
+        assert!(!owns(bound, Value::string("prototype")));
+        assert!(owns(Value::Registers, Value::Number(0.0)));
+        assert!(owns(Value::Registers, Value::Number(1.0)));
+        assert!(!owns(Value::Registers, Value::Number(17.0)));
+    }
+
+    #[test]
+    fn sort_runs_the_supplied_numeric_comparator() {
+        let parsed = ParsedScript::parse("t", "function compare(a, b) { return a - b; }")
+            .expect("comparator parses");
+        let session = Session::empty(parsed.script());
+        let mut run = Run::method(&session);
+        let comparator = Value::function(Callable::Script {
+            name: Some("compare"),
+            function: session.declared("compare"),
+            scope: None,
+        });
+        let sort = member("Array.prototype", "sort");
+        let array = Value::array(vec![
+            Value::Number(3.0),
+            Value::Number(1.0),
+            Value::Number(2.0),
+        ]);
+        let sorted = run.apply(sort, array, vec![comparator]);
+        let Ok(Value::Array(elements)) = sorted else {
+            panic!("comparator sort failed")
+        };
+        assert!(matches!(
+            &elements.borrow()[..],
+            [Value::Number(1.0), Value::Number(2.0), Value::Number(3.0)]
+        ));
     }
 
     /// Checks `SameValueZero` membership: the set contains 1, "1", NaN, and 0 after duplicate
