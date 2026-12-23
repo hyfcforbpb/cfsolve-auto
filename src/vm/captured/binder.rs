@@ -1681,6 +1681,7 @@ fn native_builtin(path: &str) -> Option<Builtin> {
         "Array.prototype.slice" => Builtin::Slice,
         "Array.prototype.push" => Builtin::Push,
         "Array.prototype.pop" => Builtin::Pop,
+        "Array.prototype.sort" => Builtin::Sort,
         "Array.isArray" => Builtin::IsArray,
         "Object.prototype.hasOwnProperty" => Builtin::HasOwnProperty,
         "String.prototype.charCodeAt" => Builtin::CharCodeAt,
@@ -3401,6 +3402,87 @@ function factory() {
             "selector mask mismatch must fail",
         );
         assert!(format!("{error:#}").contains("selector"), "{error:#}");
+    }
+
+    #[test]
+    fn json_binder_calls_bound_array_sort_with_a_stable_numeric_comparator() {
+        let comparator_source = "(T4,T5)=>T4-T5";
+        let text = SOURCE.replace(
+            "var captured = 2;",
+            &format!("var captured = 2; var JE,compare={comparator_source};"),
+        );
+        let source = Source::try_new_captured(&text).unwrap();
+        let program = [182];
+        let comparator_start = text.find(comparator_source).unwrap();
+        let mut functions = function_spans(&text);
+        functions["functions"].as_array_mut().unwrap().push(json!({
+            "id":12,"kind":"ArrowFunctionExpression","name":null,
+            "start":comparator_start,"param_start":comparator_start,
+            "end":comparator_start+comparator_source.len()
+        }));
+        let mut capture = capture(&program, &spans(&text), &text);
+        let fields = capture["closures"][0]["fields"].as_array_mut().unwrap();
+        fields.push(json!({"key":{"kind":"name","name":"JE"},"value":{
+            "kind":"call","target":{
+                "kind":"function","native":true,"name":"sort",
+                "identity":"Array.prototype.sort","path":["Array","prototype","sort"],
+                "proof":{"equals":"Array.prototype.sort"}
+            },"proof":{"runtimeName":"bound call"}
+        }}));
+        fields.push(json!({"key":{"kind":"name","name":"compare"},"value":{
+            "kind":"function","native":false,"identity":"object#sort-comparator","name":null,
+            "functionLocation":location(&text, comparator_start),"proof":{"toString":true}
+        }}));
+
+        let captured = CapturedDefinition::from_json(
+            &source,
+            &text,
+            &capture,
+            &spans(&text),
+            &functions,
+        )
+        .unwrap();
+        let sort = binding_value(&captured, "JE");
+        let Value::Function(wrapper) = &sort else {
+            panic!("JE is not a bound call wrapper")
+        };
+        let crate::vm::value::Callable::Call(target) = &**wrapper else {
+            panic!("JE is not a bound call wrapper")
+        };
+        assert!(matches!(
+            target,
+            Value::Function(target)
+                if matches!(&**target, crate::vm::value::Callable::Builtin(
+                    crate::vm::interpret::Builtin::Sort
+                ))
+        ));
+
+        let comparator = binding_value(&captured, "compare");
+        let session = Session::from_captured(&captured.definition, &captured.session).unwrap();
+        let mut run = Run::method(&session);
+        let array = Value::array(vec![
+            Value::Number(3.0),
+            Value::Number(-0.0),
+            Value::Number(1.0),
+            Value::Number(0.0),
+            Value::Number(2.0),
+        ]);
+        let Value::Array(original) = &array else {
+            unreachable!()
+        };
+        let elements = match run.apply(sort, Value::Undefined, vec![array.clone(), comparator]) {
+            Ok(Value::Array(elements)) => elements,
+            Ok(_) => panic!("bound Array.prototype.sort returned a non-array"),
+            Err(_) => panic!("bound Array.prototype.sort returned an error"),
+        };
+        assert!(Rc::ptr_eq(original, &elements));
+        assert!(matches!(&elements.borrow()[..], [
+            Value::Number(first),
+            Value::Number(second),
+            Value::Number(1.0),
+            Value::Number(2.0),
+            Value::Number(3.0)
+        ] if first.is_sign_negative() && second.is_sign_positive()));
     }
 
     #[test]
