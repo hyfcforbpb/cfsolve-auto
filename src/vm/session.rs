@@ -29,6 +29,9 @@ use super::value::{Callable, Value};
 use super::{HashMap, HashSet, convert};
 use crate::js::ast::{self, Binding, Script};
 
+pub(in crate::vm) type RegisterDescriptor<'ast> = (Option<Value<'ast>>, Option<Value<'ast>>);
+pub(in crate::vm) type FunctionProperties<'ast> = HashMap<usize, HashMap<String, Value<'ast>>>;
+
 pub(crate) struct Session<'ast> {
     /// The script defining the VM, which resolves its bindings.
     pub script: Script<'ast>,
@@ -65,6 +68,10 @@ pub(crate) struct Session<'ast> {
     pub captured_tags: Option<HashMap<u8, Value<'ast>>>,
     /// Concrete closure cells captured at the entry. `None` retains symbolic legacy cells.
     pub captured_cells: Option<HashMap<u32, Value<'ast>>>,
+    /// Register accessors retained by a native continuation.
+    pub captured_register_descriptors: HashMap<u8, RegisterDescriptor<'ast>>,
+    /// Function data properties retained by a native continuation, keyed by same-machine identity.
+    pub captured_function_properties: FunctionProperties<'ast>,
     /// Function used to decrypt string records stored in registers.
     pub record_decoder: Option<&'ast Function<'ast>>,
     /// The register file's reader and writer, which the run function calls.
@@ -380,6 +387,8 @@ impl<'ast> Session<'ast> {
             initial: Vec::new(),
             captured_tags: None,
             captured_cells: None,
+            captured_register_descriptors: HashMap::default(),
+            captured_function_properties: HashMap::default(),
             record_decoder: None,
             accessors: None,
             intrinsics: Intrinsics::default(),

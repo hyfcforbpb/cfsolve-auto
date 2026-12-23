@@ -16,6 +16,7 @@ use super::frozen::{self, Frozen};
 use super::trace::Trace;
 use crate::js::ast::{Binding, Script};
 use crate::vm::output::{Constant, Effect, Exit, Path, Position, Term};
+pub(super) use crate::vm::session::{FunctionProperties, RegisterDescriptor};
 use crate::vm::session::{self, Session};
 use crate::vm::value::{Callable, Env, Scope, Value};
 use crate::vm::{HashMap, convert, disassemble};
@@ -59,6 +60,10 @@ pub(crate) struct Run<'ast, 'session> {
     pub(super) registers: HashMap<u8, Value<'ast>>,
     /// Tags written before their register values; see [`crate::vm::registers`].
     pub(super) tags: HashMap<u8, Value<'ast>>,
+    /// Accessor properties defined on the register file by `Reflect.defineProperty`.
+    pub(super) register_descriptors: HashMap<u8, RegisterDescriptor<'ast>>,
+    /// Data properties defined on function objects by `Reflect.defineProperty`.
+    pub(super) function_properties: FunctionProperties<'ast>,
     /// Instance fields this run has read or written.
     pub(super) fields: HashMap<String, Value<'ast>>,
     /// Session bindings this run has read or written.
@@ -225,6 +230,9 @@ pub(super) struct Checkpoint {
 /// The value held at a map key before a write.
 enum Undo<'ast> {
     Register(u8, Option<Value<'ast>>),
+    #[allow(dead_code)] // Reflect.defineProperty is added by the following builtin commit.
+    Descriptor(u8, Option<RegisterDescriptor<'ast>>),
+    FunctionProperty(usize, String, Option<Value<'ast>>),
     Field(String, Option<Value<'ast>>),
     Global(Binding<'ast>, Option<Value<'ast>>),
 }
@@ -305,13 +313,15 @@ impl<'ast, 'session> Run<'ast, 'session> {
         decisions: Vec<bool>,
         copies: Option<Copies<'ast>>,
     ) -> Self {
-        Self {
+        let mut run = Self {
             session,
             program,
             constructed: None,
             decrypted: None,
             registers: HashMap::default(),
             tags: HashMap::default(),
+            register_descriptors: HashMap::default(),
+            function_properties: HashMap::default(),
             fields: HashMap::default(),
             globals: HashMap::default(),
             unavailable: Cow::Borrowed(&session.unavailable),
@@ -336,7 +346,23 @@ impl<'ast, 'session> Run<'ast, 'session> {
             trace: Trace::new(false),
             setup_writes: Vec::new(),
             setup_attempted: Vec::new(),
+        };
+        for (register, (getter, setter)) in session.captured_register_descriptors.clone() {
+            let getter = getter.map(|value| run.isolate(&value));
+            let setter = setter.map(|value| run.isolate(&value));
+            run.register_descriptors.insert(register, (getter, setter));
         }
+        for (address, properties) in session.captured_function_properties.clone() {
+            let properties = properties
+                .into_iter()
+                .map(|(name, value)| {
+                    let value = run.isolate(&value);
+                    (name, value)
+                })
+                .collect();
+            run.function_properties.insert(address, properties);
+        }
+        run
     }
 
     /// A run for isolated dynamic-source evaluation with step and call-depth budgets.
@@ -761,6 +787,39 @@ impl<'ast, 'session> Run<'ast, 'session> {
         self.journal.record(Undo::Register(register, old));
     }
 
+    #[allow(dead_code)] // Reflect.defineProperty is added by the following builtin commit.
+    pub(super) fn set_register_descriptor(
+        &mut self,
+        register: u8,
+        descriptor: RegisterDescriptor<'ast>,
+    ) {
+        let old = self.register_descriptors.insert(register, descriptor);
+        self.journal.record(Undo::Descriptor(register, old));
+    }
+
+    pub(super) fn function_property_owner_id(&self, callable: &Rc<Callable<'ast>>) -> usize {
+        let address = Rc::as_ptr(callable).addr();
+        self.copies
+            .as_ref()
+            .map_or(address, |copies| copies.function_owner(address))
+    }
+
+    pub(super) fn set_function_property(
+        &mut self,
+        function: &Rc<Callable<'ast>>,
+        name: String,
+        value: Value<'ast>,
+    ) {
+        let address = self.function_property_owner_id(function);
+        let old = self
+            .function_properties
+            .entry(address)
+            .or_default()
+            .insert(name.clone(), value);
+        self.journal
+            .record(Undo::FunctionProperty(address, name, old));
+    }
+
     pub(super) fn set_field(&mut self, name: String, value: Value<'ast>) {
         if self.journal.recording() {
             let old = self.fields.insert(name.clone(), value);
@@ -798,6 +857,19 @@ impl<'ast, 'session> Run<'ast, 'session> {
         for undo in undone {
             match undo {
                 Undo::Register(key, old) => restore(&mut self.registers, key, old),
+                Undo::Descriptor(key, old) => restore(&mut self.register_descriptors, key, old),
+                Undo::FunctionProperty(address, name, old) => {
+                    let mut remove = old.is_none();
+                    if let Some(old) = old {
+                        if let Some(properties) = self.function_properties.get_mut(&address) {
+                            properties.insert(name.clone(), old);
+                        }
+                        remove = false;
+                    }
+                    if remove && let Some(properties) = self.function_properties.get_mut(&address) {
+                        properties.remove(&name);
+                    }
+                }
                 Undo::Field(key, old) => restore(&mut self.fields, key, old),
                 Undo::Global(key, old) => restore(&mut self.globals, key, old),
             }
@@ -902,6 +974,8 @@ impl<'ast, 'session> Run<'ast, 'session> {
             decided: self.branches.decisions[..self.branches.decided].to_vec(),
             registers: fork.map(&self.registers),
             tags: fork.map(&self.tags),
+            register_descriptors: fork.descriptors(&self.register_descriptors),
+            function_properties: fork.function_properties(&self.function_properties),
             fields: fork.map(&self.fields),
             globals: fork.map(&self.globals),
             copies: self.copies.as_ref().map(|copies| fork.copies(copies)),
@@ -937,6 +1011,8 @@ impl<'ast, 'session> Run<'ast, 'session> {
         let mut run = Self::invoked(invocation, decisions, copies);
         run.registers = fork.map(&snapshot.registers);
         run.tags = fork.map(&snapshot.tags);
+        run.register_descriptors = fork.descriptors(&snapshot.register_descriptors);
+        run.function_properties = fork.function_properties(&snapshot.function_properties);
         run.fields = fork.map(&snapshot.fields);
         run.globals = fork.map(&snapshot.globals);
         run.closed = snapshot
@@ -976,6 +1052,8 @@ pub(super) struct Snapshot<'ast> {
     decided: Vec<bool>,
     registers: HashMap<u8, Value<'ast>>,
     tags: HashMap<u8, Value<'ast>>,
+    register_descriptors: HashMap<u8, RegisterDescriptor<'ast>>,
+    function_properties: FunctionProperties<'ast>,
     fields: HashMap<String, Value<'ast>>,
     globals: HashMap<Binding<'ast>, Value<'ast>>,
     copies: Option<Copies<'ast>>,
@@ -1024,4 +1102,74 @@ fn restore<K: Eq + Hash, V>(map: &mut HashMap<K, V>, key: K, old: Option<V>) {
         Some(old) => map.insert(key, old),
         None => map.remove(&key),
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::access::Key;
+    use super::*;
+    use crate::js::ast::ParsedScript;
+
+    #[test]
+    fn closure_function_properties_work_across_copied_owners() {
+        let parsed = ParsedScript::parse("closure-owner", "var f = function () {};").unwrap();
+        let function = parsed
+            .script()
+            .functions()
+            .find(|function| function.id.is_none())
+            .expect("anonymous function fixture");
+        let session = Session::empty(parsed.script());
+        let mut run = Run::new(&session, &[], Vec::new(), Some(Copies::default()));
+        let owner = Value::function(Callable::Script {
+            name: None,
+            function,
+            scope: Some(Env::scope(
+                HashMap::from_iter([(Binding::Global("captured"), Value::Number(1.0))]),
+                None,
+            )),
+        });
+        let copied = run.isolate(&owner);
+        let (Value::Function(first_rc), Value::Function(copied_rc)) = (&owner, &copied) else {
+            panic!("function owners")
+        };
+        assert!(!Rc::ptr_eq(first_rc, copied_rc));
+        assert_eq!(
+            run.function_property_owner_id(first_rc),
+            run.function_property_owner_id(copied_rc)
+        );
+
+        let written = run.set(&owner, &Key::name("length"), Value::Number(42.0));
+        assert!(matches!(written, Ok(())));
+        let read = run.get(&copied, &Key::name("length"));
+        assert!(matches!(read, Ok(Value::Number(42.0))));
+    }
+
+    #[test]
+    fn factory_function_instances_do_not_share_properties() {
+        let parsed = ParsedScript::parse("factory-owners", "var f = function () {};").unwrap();
+        let function = parsed
+            .script()
+            .functions()
+            .find(|function| function.id.is_none())
+            .expect("anonymous function fixture");
+        let session = Session::empty(parsed.script());
+        let mut run = Run::new(&session, &[], Vec::new(), Some(Copies::default()));
+        let owner = |captured| {
+            Value::function(Callable::Script {
+                name: None,
+                function,
+                scope: Some(Env::scope(
+                    HashMap::from_iter([(Binding::Global("captured"), Value::Number(captured))]),
+                    None,
+                )),
+            })
+        };
+        let first = owner(1.0);
+        let second = owner(2.0);
+
+        let written = run.set(&first, &Key::name("marker"), Value::Number(42.0));
+        assert!(matches!(written, Ok(())));
+        let read = run.get(&second, &Key::name("marker"));
+        assert!(matches!(read, Ok(Value::Undefined)));
+    }
 }

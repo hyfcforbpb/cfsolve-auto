@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::frozen::{self, Frozen};
+use super::run::{FunctionProperties, RegisterDescriptor};
 use crate::vm::HashMap;
 use crate::vm::value::{Callable, Env, Scope, Value};
 
@@ -251,6 +252,35 @@ impl<'frozen, 'ast> Fork<'frozen, 'ast> {
         copied
     }
 
+    /// Copies register accessor descriptors, preserving absent getter/setter entries.
+    pub(super) fn descriptors(
+        &mut self,
+        map: &HashMap<u8, RegisterDescriptor<'ast>>,
+    ) -> HashMap<u8, RegisterDescriptor<'ast>> {
+        let mut copied = map.clone();
+        for (getter, setter) in copied.values_mut() {
+            if let Some(value) = getter {
+                *getter = Some(self.copy(value));
+            }
+            if let Some(value) = setter {
+                *setter = Some(self.copy(value));
+            }
+        }
+        copied
+    }
+
+    /// Copies data properties defined on function objects.
+    pub(super) fn function_properties(
+        &mut self,
+        map: &FunctionProperties<'ast>,
+    ) -> FunctionProperties<'ast> {
+        let mut copied = map.clone();
+        for properties in copied.values_mut() {
+            *properties = self.map(properties);
+        }
+        copied
+    }
+
     /// Copies the run's [`Copies`], mapping session objects to copies of their run copies.
     pub(super) fn copies(&mut self, copies: &Copies<'ast>) -> Copies<'ast> {
         let values = self.map(&copies.values);
@@ -259,5 +289,21 @@ impl<'frozen, 'ast> Fork<'frozen, 'ast> {
             *scope = self.scope(scope);
         }
         Copies { values, scopes }
+    }
+
+}
+
+impl Copies<'_> {
+    /// Returns the original allocation identity for a possibly copied function address.
+    pub(super) fn function_owner(&self, address: usize) -> usize {
+        self.values
+            .iter()
+            .find_map(|(original, value)| match value {
+                Value::Function(callable) if Rc::as_ptr(callable).addr() == address => {
+                    Some(*original)
+                }
+                _ => None,
+            })
+            .unwrap_or(address)
     }
 }

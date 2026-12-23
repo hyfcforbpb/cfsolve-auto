@@ -140,6 +140,17 @@ impl<'ast> Run<'ast, '_> {
                         "captured register {register} is unavailable"
                     )));
                 }
+                if let Some((getter, _)) = self.register_descriptors.get(&register).cloned()
+                    && matches!(object, Value::Registers)
+                {
+                    let Some(getter) = getter else {
+                        return Ok(Value::Undefined);
+                    };
+                    let descriptor = self.register_descriptors.remove(&register).expect("descriptor");
+                    let result = self.apply(getter, Value::Registers, Vec::new());
+                    self.register_descriptors.insert(register, descriptor);
+                    return result;
+                }
                 self.register_value(register)
             }
             Value::RegisterSlots(Slots::Tags) => {
@@ -257,14 +268,48 @@ impl<'ast> Run<'ast, '_> {
             Value::Set(_) => name
                 .and_then(|name| builtin::method("Set.prototype", name))
                 .ok_or_else(|| unsupported("set member", key))?,
-            Value::Function(function) => match (&**function, name) {
-                (_, Some("call")) => Value::function(Callable::Call(object.clone())),
-                (_, Some("apply")) => Value::function(Callable::Apply(object.clone())),
-                (_, Some("bind")) => Value::function(Callable::Bind(object.clone())),
-                (Callable::Builtin(function), Some(name)) => builtin::member(function.path(), name),
-                (Callable::Standard(path), Some(name)) => builtin::member(path, name),
-                _ => return Err(unsupported("function member", key)),
-            },
+            Value::Function(function) => {
+                let address = self.function_property_owner_id(function);
+                if let Some(name) = name
+                    && let Some(value) = self
+                        .function_properties
+                        .get(&address)
+                        .and_then(|properties| properties.get(name))
+                {
+                    return Ok(value.clone());
+                }
+                match (&**function, name) {
+                    (_, Some("call")) => Value::function(Callable::Call(object.clone())),
+                    (_, Some("apply")) => Value::function(Callable::Apply(object.clone())),
+                    (_, Some("bind")) => Value::function(Callable::Bind(object.clone())),
+                    (_, Some("length")) => Value::Number(callable_arity(function)),
+                    (Callable::Script { name, .. }, Some("name")) => {
+                        Value::string(name.unwrap_or(""))
+                    }
+                    (Callable::Standard(path), Some("name")) => Value::string(path),
+                    (Callable::Builtin(builtin), Some("name")) => Value::string(builtin.path()),
+                    (_, Some("name")) => Value::string(""),
+                    (_, Some("prototype")) if has_constructor_prototype(function) => {
+                        Value::Object(Rc::default())
+                    }
+                    (Callable::Script { function, .. }, Some("arguments" | "caller"))
+                        if !self
+                            .session
+                            .script
+                            .scoping
+                            .scope_flags(function.scope_id())
+                            .is_strict_mode() =>
+                    {
+                        Value::Null
+                    }
+                    (Callable::Builtin(function), Some(name)) => {
+                        builtin::member(function.path(), name)
+                    }
+                    (Callable::Standard(path), Some(name)) => builtin::member(path, name),
+                    (_, Some(_)) => Value::Undefined,
+                    (_, None) => return Err(unsupported("function member", key)),
+                }
+            }
             Value::Symbolic(expr) => match (&**expr, name) {
                 (Term::Global(path), Some(name)) => builtin::member(path, name),
                 (_, Some("call")) => Value::function(Callable::Call(object.clone())),
@@ -323,8 +368,28 @@ impl<'ast> Run<'ast, '_> {
                     | Member::SpecialValue,
                 ) => {}
                 Some(_) => return Err(unsupported("register file member", key)),
-                None => self.write_register(self.register(key)?, value),
+                None => {
+                    let register = self.register(key)?;
+                    if let Some((_, setter)) = self.register_descriptors.get(&register).cloned() {
+                        let Some(setter) = setter else {
+                            return Err(Stop::throw(Value::string(
+                                "TypeError: setter is undefined",
+                            )));
+                        };
+                        let descriptor = self.register_descriptors.remove(&register).expect("descriptor");
+                        let result = self.apply(setter, Value::Registers, vec![value]);
+                        self.register_descriptors.insert(register, descriptor);
+                        return result.map(|_| ());
+                    }
+                    self.write_register(register, value)
+                }
             },
+            Value::Function(function) => {
+                let name = key
+                    .property()
+                    .ok_or_else(|| unsupported("function property", key))?;
+                self.set_function_property(function, name, value);
+            }
             Value::RegisterSlots(Slots::Tags) => {
                 let register = self.register(key)?;
                 self.tags.insert(register, value);
@@ -510,6 +575,73 @@ fn stored(tag: Stored, value: Value<'_>) -> Value<'_> {
         Stored::Plain | Stored::Record => value,
     }
 }
+
+fn callable_arity(callable: &Callable<'_>) -> f64 {
+    match callable {
+        Callable::Script { function, .. } => function.params.items.len() as f64,
+        Callable::Arrow { arrow, .. } => arrow.params.items.len() as f64,
+        Callable::Bound {
+            target, arguments, ..
+        } => (value_arity(target) - arguments.len() as f64).max(0.0),
+        Callable::Call(_) | Callable::Apply(_) | Callable::Bind(_) => 1.0,
+        Callable::Standard(_) | Callable::Builtin(_) => 0.0,
+    }
+}
+
+fn value_arity(value: &Value<'_>) -> f64 {
+    match value {
+        Value::Function(callable) => callable_arity(callable),
+        _ => 0.0,
+    }
+}
+
+fn has_constructor_prototype(callable: &Callable<'_>) -> bool {
+    match callable {
+        Callable::Script { .. } => true,
+        Callable::Standard(path) => {
+            path != "Proxy" && CONSTRUCTORS.contains(&path.as_str())
+        }
+        Callable::Builtin(builtin) => {
+            builtin.path() != "Proxy" && CONSTRUCTORS.contains(&builtin.path())
+        }
+        _ => false,
+    }
+}
+
+const CONSTRUCTORS: &[&str] = &[
+    "Array",
+    "ArrayBuffer",
+    "BigInt",
+    "Boolean",
+    "DataView",
+    "Date",
+    "Error",
+    "Float32Array",
+    "Float64Array",
+    "Function",
+    "Int16Array",
+    "Int32Array",
+    "Int8Array",
+    "Map",
+    "Number",
+    "Object",
+    "Promise",
+    "Proxy",
+    "RangeError",
+    "RegExp",
+    "Set",
+    "String",
+    "Symbol",
+    "TextDecoder",
+    "TextEncoder",
+    "TypeError",
+    "Uint16Array",
+    "Uint32Array",
+    "Uint8Array",
+    "Uint8ClampedArray",
+    "WeakMap",
+    "WeakSet",
+];
 
 pub(super) fn unsupported<'a>(what: &str, key: &Key<'_, '_>) -> Box<Stop<'a>> {
     Stop::unsupported(&format!("{what} {}", key.expr()))
