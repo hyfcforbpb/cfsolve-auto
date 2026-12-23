@@ -127,7 +127,72 @@ pub struct PreparedSession<'source> {
     program: ExtractedProgram,
 }
 
+/// Why one captured entry cannot yet be promoted to a full first-payload session.
+pub const CAPTURED_VALIDATION_REASON: &str = "full Listing, installed-key proof, and payload evaluation require a complete prefix or explicit per-step snapshots; one captured entry is validation-only";
+
+/// Native evidence validated at one captured entry, explicitly bounded before installation.
+#[derive(Clone, Debug)]
+pub struct CapturedValidation {
+    entry: vm::CapturedEntry,
+    decoder: vm::Position,
+    instruction: vm::Instruction,
+}
+
+impl CapturedValidation {
+    #[must_use]
+    pub fn entry(&self) -> vm::CapturedEntry {
+        self.entry
+    }
+
+    /// The post-decode position and key at which the native handler starts.
+    #[must_use]
+    pub fn decoder(&self) -> vm::Position {
+        self.decoder
+    }
+
+    #[must_use]
+    pub fn instruction(&self) -> &vm::Instruction {
+        &self.instruction
+    }
+
+    #[must_use]
+    pub const fn full_listing_ready(&self) -> bool {
+        false
+    }
+
+    #[must_use]
+    pub const fn payload_ready(&self) -> bool {
+        false
+    }
+
+    #[must_use]
+    pub fn reason(&self) -> &'static str {
+        CAPTURED_VALIDATION_REASON
+    }
+}
+
 impl<'source> PreparedSession<'source> {
+    /// Validates one source/program-bound captured entry and returns its native instruction.
+    ///
+    /// This deliberately does not construct a [`PreparedSession`]: one atomic snapshot has no
+    /// evidence for a full listing, installed-key proof, or first-payload evaluation. No static
+    /// machine recovery or static-entry fallback is attempted.
+    pub fn validate_captured(
+        source: &'source Source,
+        captured: &'source vm::CapturedDefinition<'source>,
+        program: &[u8],
+    ) -> Result<CapturedValidation> {
+        let entry = captured.entry();
+        let machine = source.machine_from_captured(captured, program)?;
+        let decoder = machine.decoder_position(program, entry.position.pc, entry.position.key)?;
+        let instruction = machine.instruction(program, entry.position.pc, entry.position.key)?;
+        Ok(CapturedValidation {
+            entry,
+            decoder,
+            instruction,
+        })
+    }
+
     /// Extracts the program from `source` fetched at `iframe_url`. Missing or ambiguous
     /// components are errors.
     pub fn try_new(source: &'source Source, iframe_url: &Url) -> Result<Self> {

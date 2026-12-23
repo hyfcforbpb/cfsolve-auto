@@ -1,4 +1,6 @@
-//! Replays one captured dispatch entry without network access or static VM recovery.
+//! Validates one captured dispatch entry without network access or static VM recovery.
+//! The report is first-payload readiness evidence only; it never claims payload or clearance
+//! success from a single-entry capture.
 //!
 //! `cargo run --example captured_replay -- <semantic.json> <captured-ast-spans.json>`
 //!
@@ -9,6 +11,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
+use cfsolve::challenge::program::{CAPTURED_VALIDATION_REASON, PreparedSession};
 use cfsolve::script::Source;
 use cfsolve::vm::{CapturedDefinition, CapturedLayout, Exit};
 use serde::Serialize;
@@ -50,10 +53,14 @@ struct Layout {
 struct Report {
     stage: &'static str,
     entry: Entry,
+    decoder: Option<Next>,
     opcode: u8,
     next: Vec<Next>,
     next_total: usize,
     next_truncated: bool,
+    full_listing_ready: bool,
+    payload_ready: bool,
+    readiness_reason: &'static str,
     outcome: &'static str,
     layout: Layout,
     failure: Option<String>,
@@ -86,21 +93,29 @@ fn main() -> Result<()> {
             pc: entry.position.pc,
             input_key: entry.position.key,
         },
+        decoder: None,
         opcode: entry.opcode,
         next: Vec::new(),
         next_total: 0,
         next_truncated: false,
+        full_listing_ready: false,
+        payload_ready: false,
+        readiness_reason: CAPTURED_VALIDATION_REASON,
         outcome: "pending",
         layout: output_layout(&layout),
         failure: None,
     };
-    let outcome = source
-        .machine_from_captured(&captured, &program)
-        .and_then(|machine| {
-            machine
-                .instruction(&program, entry.position.pc, entry.position.key)
-                .map_err(|error| anyhow::anyhow!(error))
+    let outcome = PreparedSession::validate_captured(&source, &captured, &program).map(|proof| {
+        let decoder = proof.decoder();
+        report.decoder = Some(Next {
+            pc: decoder.pc,
+            key: decoder.key,
         });
+        report.full_listing_ready = proof.full_listing_ready();
+        report.payload_ready = proof.payload_ready();
+        report.readiness_reason = proof.reason();
+        proof.instruction().clone()
+    });
     match outcome {
         Ok(instruction) => apply_outcome(&mut report, instruction),
         Err(error) => {
@@ -225,10 +240,14 @@ mod tests {
                 pc: 0,
                 input_key: 0,
             },
+            decoder: Some(Next { pc: 1, key: 2 }),
             opcode: 182,
             next: Vec::new(),
             next_total: 0,
             next_truncated: false,
+            full_listing_ready: false,
+            payload_ready: false,
+            readiness_reason: CAPTURED_VALIDATION_REASON,
             outcome: "pending",
             layout: output_layout(&CapturedLayout {
                 pc_field: "la".into(),
@@ -281,5 +300,17 @@ mod tests {
         assert!(report.next_truncated);
         assert_eq!(report.next.len(), MAX_NEXT);
         assert!(report.failure.is_some());
+    }
+
+    #[test]
+    fn entry_proof_does_not_claim_first_payload_readiness() {
+        let mut report = report();
+        apply_outcome(&mut report, instruction(vec![Exit::Next { pc: 5, key: 2 }]));
+
+        assert_eq!(report.outcome, "proof");
+        assert!(!report.full_listing_ready);
+        assert!(!report.payload_ready);
+        assert!(report.readiness_reason.contains("complete prefix"));
+        assert!(report.readiness_reason.contains("per-step snapshots"));
     }
 }

@@ -198,6 +198,20 @@ impl<'definition> Machine<'definition> {
         self.decode(&loaded, pc, key, &[])
     }
 
+    /// Returns the post-decode handler position without exploring beyond the captured entry.
+    pub(crate) fn decoder_position(
+        &self,
+        program: &[u8],
+        pc: u32,
+        key: u8,
+    ) -> Result<Position, Failure> {
+        let loaded = self
+            .load(program)
+            .map_err(|cause| Failure { pc, key, cause })?;
+        self.decode_bytes(&loaded, pc, key)
+            .map(|decoded| Position::new(pc + 1, decoded.key))
+    }
+
     pub(super) fn decode(
         &self,
         loaded: &Loaded<'_, 'definition>,
@@ -238,18 +252,7 @@ impl<'definition> Machine<'definition> {
         if pc as usize >= loaded.program.len() {
             return Err(fail(Cause::PastEnd));
         }
-        let native = self
-            .native_dispatch
-            .as_ref()
-            .and_then(|native| native.decode(&self.session, loaded.program, pc, key));
-        let Decoded { opcode, key: next } = match native {
-            Some(decoded) => decoded,
-            None => self
-                .definition
-                .dispatch
-                .decode(&self.session, loaded.program, pc, key)
-                .map_err(|reason| fail(Cause::Undecoded { reason }))?,
-        };
+        let Decoded { opcode, key: next } = self.decode_bytes(loaded, pc, key)?;
         let handler = self
             .session
             .handlers
@@ -281,6 +284,27 @@ impl<'definition> Machine<'definition> {
             }));
         }
         Ok((opcode, ways.taken))
+    }
+
+    fn decode_bytes(
+        &self,
+        loaded: &Loaded<'_, 'definition>,
+        pc: u32,
+        key: u8,
+    ) -> Result<Decoded, Failure> {
+        let fail = |cause| Failure { pc, key, cause };
+        let native = self
+            .native_dispatch
+            .as_ref()
+            .and_then(|native| native.decode(&self.session, loaded.program, pc, key));
+        match native {
+            Some(decoded) => Ok(decoded),
+            None => self
+                .definition
+                .dispatch
+                .decode(&self.session, loaded.program, pc, key)
+                .map_err(|reason| fail(Cause::Undecoded { reason })),
+        }
     }
 }
 

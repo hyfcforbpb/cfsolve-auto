@@ -6,7 +6,6 @@
 
 use oxc::ast::ast::Function;
 
-use super::{HashMap, HashSet};
 use super::extract::Accessors;
 use super::interpret::NativeDispatch;
 use super::machine::Definition;
@@ -14,6 +13,7 @@ use super::output::CapturedEntry;
 use super::registers::Members;
 use super::session::Handler;
 use super::value::Value;
+use super::{HashMap, HashSet};
 use crate::js::ast::{Binding, Script};
 
 mod binder;
@@ -99,5 +99,7 @@ pub struct CapturedSession<'ast> {
     pub(super) symbol_fields: Vec<(std::rc::Rc<()>, Value<'ast>)>,
 }
 
+#[cfg(test)]
+mod installation_tests;
 #[cfg(test)]
 mod tests;
