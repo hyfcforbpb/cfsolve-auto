@@ -9,9 +9,11 @@ does not yet exist.  Dependency injection via ``_native`` and
 from __future__ import annotations
 
 import importlib
+import inspect
 import json
 from pathlib import Path
 import re
+import sys
 from typing import Any
 
 import pytest
@@ -85,6 +87,8 @@ def _fake_native(
     get_cleared_exc: Exception | None = None,
     control_response: Any = None,
     control_exc: Exception | None = None,
+    artifacts: tuple[str, ...] = ("jsd-payload.json",),
+    native_clean_frame: bool = True,
 ) -> Any:
     """Build a fake native module with Browser and Options."""
     calls = {
@@ -95,15 +99,25 @@ def _fake_native(
         "control_gets": 0,
         "browser_ids": [],
         "control_answers": "not-run",
+        "solve_options": [],
     }
 
     class FakeOptions:
-        def __init__(self, proxy: object = None) -> None:
+        def __init__(
+            self,
+            proxy: object = None,
+            *,
+            sink: object = None,
+            raw_sink: bool = True,
+        ) -> None:
             self.proxy = proxy
+            self.sink = sink
+            self.raw_sink = raw_sink
 
     class FakeBrowser:
-        def __init__(self, *, is_control: bool) -> None:
+        def __init__(self, *, is_control: bool, profile: dict[str, Any]) -> None:
             self.is_control = is_control
+            self.profile = profile
             calls["browser_ids"].append(id(self))
 
         @classmethod
@@ -115,12 +129,19 @@ def _fake_native(
             is_control = answers is None
             if is_control:
                 calls["control_answers"] = answers
-            return cls(is_control=is_control)
+            return cls(is_control=is_control, profile=args[0])
+
+        def has_jsd_clean_frame(self) -> bool:
+            return native_clean_frame
 
         async def solve(self, url: str, *, options: object) -> Any:
             calls["control_solves" if self.is_control else "candidate_solves"] += 1
+            calls["solve_options"].append(options)
             if solve_exc is not None:
                 raise solve_exc
+            if options.sink is not None:
+                for name in artifacts:
+                    options.sink.artifact(name, b"discard-me")
             return solve_outcome
 
         async def get_cleared(self, url: str, clearance: object) -> Any:
@@ -173,7 +194,19 @@ def _ok_response(status: int = 200, body: str = "ordinary page") -> Any:
 
 
 def _loader() -> tuple[dict[str, Any], dict[str, Any]]:
-    return {"engine": "webkit"}, {"reference": "test"}
+    profile = {
+        "engine": "webkit",
+        "jsd_profile_note": "offline fake: headless capture; not target evidence",
+        "jsd_clean_frame": {
+            "properties": {
+                "window": "object",
+                "n.webdriver": {"boolean": True},
+                "document": "object",
+                "d.cookie": {"string": ""},
+            }
+        },
+    }
+    return profile, {"reference": "test"}
 
 
 # ── CLI fail-closed ─────────────────────────────────────────────────────────
@@ -197,6 +230,24 @@ class TestCliFailClosed:
 
         rc = canary.main(["--execute", "--timeout", "301"])
         assert rc == 2
+
+    def test_execute_requires_offline_evidence_before_native(
+        self, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        canary = _import_canary()
+        native = _fake_native(
+            solve_outcome=_cleared_outcome(),
+            get_cleared_response=_ok_response(),
+        )
+        rc = canary.main(
+            ["--execute"], _native=native, _profile_loader=_loader,
+        )
+        assert rc == 2
+        result = json.loads(capsys.readouterr().out)
+        assert result["status"] == "FAILED"
+        assert result["category"] == "offline_preflight_failed"
+        assert result["stage"] == "offline_evidence_required"
+        assert native.calls["constructions"] == 0
 
 
 # ── install_shapes parser ───────────────────────────────────────────────────
@@ -493,6 +544,158 @@ class TestRunCanary:
         assert result["status"] == "FAILED"
         assert result["category"] == "clearance_empty"
 
+    def test_stale_cookie_without_current_challenge_is_rejected(self) -> None:
+        """A cookie from no current sink sequence cannot satisfy freshness."""
+        canary = _import_canary()
+        native = _fake_native(
+            solve_outcome=_cleared_outcome(),
+            get_cleared_response=_ok_response(),
+            artifacts=(),
+        )
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=10,
+        )
+        assert result["status"] == "NO_CURRENT_CHALLENGE"
+        assert result["fresh_challenge_observed"] is False
+        assert result["fresh_clearance_observed"] is False
+        assert native.calls["candidate_gets"] == 0
+        assert native.calls["control_gets"] == 0
+
+    def test_current_challenge_without_exchange_is_rejected(self) -> None:
+        canary = _import_canary()
+        native = _fake_native(
+            solve_outcome=_cleared_outcome(),
+            get_cleared_response=_ok_response(),
+            artifacts=("page.html",),
+        )
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=10,
+        )
+        assert result["status"] == "NO_CURRENT_CLEARANCE"
+        assert result["fresh_challenge_observed"] is True
+        assert result["fresh_clearance_observed"] is False
+        assert native.calls["candidate_gets"] == 0
+        assert native.calls["control_gets"] == 0
+
+    def test_current_jsd_sequence_uses_body_discarding_sink(self) -> None:
+        canary = _import_canary()
+        native = _fake_native(
+            solve_outcome=_cleared_outcome(),
+            get_cleared_response=_ok_response(),
+        )
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=10,
+        )
+        assert result["status"] == "CLEARED"
+        assert result["fresh_challenge_observed"] is True
+        assert result["fresh_clearance_observed"] is True
+        options = native.calls["solve_options"]
+        assert len(options) == 1
+        assert options[0].sink is not None
+        assert options[0].raw_sink is False
+        assert options[0].sink.names == {"jsd-payload.json"}
+
+    def test_missing_inline_clean_frame_fails_before_solve(self) -> None:
+        canary = _import_canary()
+
+        def no_frame() -> tuple[dict[str, Any], dict[str, Any]]:
+            profile, answers = _loader()
+            del profile["jsd_clean_frame"]
+            return profile, answers
+
+        native = _fake_native(
+            solve_outcome=_cleared_outcome(),
+            get_cleared_response=_ok_response(),
+        )
+        result = canary.run_canary(
+            _native=native, _profile_loader=no_frame, timeout=10,
+        )
+        assert result["status"] == "FAILED"
+        assert result["category"] == "profile_preflight_failed"
+        assert result["stage"] == "profile_preflight"
+        assert native.calls["candidate_solves"] == 0
+
+    def test_path_clean_frame_and_untruthful_provenance_fail_closed(self) -> None:
+        canary = _import_canary()
+        for mutate in (
+            lambda profile: profile.update(jsd_clean_frame="clean-frame.json"),
+            lambda profile: profile.update(jsd_profile_note="headed capture"),
+        ):
+            def invalid() -> tuple[dict[str, Any], dict[str, Any]]:
+                profile, answers = _loader()
+                mutate(profile)
+                return profile, answers
+
+            native = _fake_native(
+                solve_outcome=_cleared_outcome(),
+                get_cleared_response=_ok_response(),
+            )
+            result = canary.run_canary(
+                _native=native, _profile_loader=invalid, timeout=10,
+            )
+            assert result["category"] == "profile_preflight_failed"
+            assert native.calls["candidate_solves"] == 0
+
+    def test_packaged_native_browser_must_retain_clean_frame(self) -> None:
+        canary = _import_canary()
+        native = _fake_native(
+            solve_outcome=_cleared_outcome(),
+            get_cleared_response=_ok_response(),
+            native_clean_frame=False,
+        )
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=10,
+        )
+        assert result["category"] == "profile_preflight_failed"
+        assert result["stage"] == "profile_preflight"
+        assert native.calls["candidate_solves"] == 0
+
+    def test_packaged_profile_digest_mismatch_fails_before_browser(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ) -> None:
+        canary = _import_canary()
+        profile, answers = _loader()
+        source = tmp_path / "source.json"
+        packaged = tmp_path / "packaged.json"
+        answers_path = tmp_path / "answers.json"
+        source.write_text(json.dumps(profile), encoding="utf-8")
+        packaged.write_text(json.dumps({**profile, "engine": "different"}), encoding="utf-8")
+        answers_path.write_text(json.dumps(answers), encoding="utf-8")
+        monkeypatch.setattr(canary, "PROFILE_PATH", source)
+        monkeypatch.setattr(canary, "PACKAGED_PROFILE_PATH", packaged, raising=False)
+        monkeypatch.setattr(canary, "ANSWERS_PATH", answers_path)
+        monkeypatch.delitem(sys.modules, "cfsolve_auto_native", raising=False)
+        with pytest.raises(ValueError, match="packaged profile"):
+            canary._default_profile_loader()
+
+    def test_profile_digest_uses_imported_wheel_resource(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ) -> None:
+        canary = _import_canary()
+        profile, answers = _loader()
+        source = tmp_path / "source.json"
+        answers_path = tmp_path / "answers.json"
+        wheel_root = tmp_path / "site-packages" / "cfsolve_auto_native"
+        wheel_profile = wheel_root / "profiles" / "safari-26-ios.json"
+        wheel_root.mkdir(parents=True)
+        wheel_profile.parent.mkdir()
+        source.write_text(json.dumps(profile), encoding="utf-8")
+        wheel_profile.write_bytes(source.read_bytes())
+        answers_path.write_text(json.dumps(answers), encoding="utf-8")
+        monkeypatch.setattr(canary, "PROFILE_PATH", source)
+        monkeypatch.setattr(canary, "ANSWERS_PATH", answers_path)
+        monkeypatch.setattr(
+            canary, "PACKAGED_PROFILE_PATH", tmp_path / "wrong-checkout-copy.json",
+        )
+        monkeypatch.setitem(
+            sys.modules,
+            "cfsolve_auto_native",
+            type("InstalledNative", (), {"__file__": str(wheel_root / "__init__.py")}),
+        )
+        loaded_profile, loaded_answers = canary._default_profile_loader()
+        assert loaded_profile == profile
+        assert loaded_answers == answers
+
     def test_redirect_response_rejected(self) -> None:
         canary = _import_canary()
         native = _fake_native(
@@ -709,14 +912,19 @@ class TestNegativeControl:
         canary = _import_canary()
 
         class Options:
-            pass
+            def __init__(self, *, sink: object = None, raw_sink: bool = False) -> None:
+                self.sink = sink
 
         class Browser:
             @classmethod
             def from_json(cls, *args: object) -> "Browser":
                 return cls()
 
+            def has_jsd_clean_frame(self) -> bool:
+                return True
+
             async def solve(self, url: str, *, options: object) -> Any:
+                options.sink.artifact("jsd-payload.json", b"discard")
                 return _cleared_outcome()
 
             async def get_cleared(self, url: str, clearance: object) -> Any:
@@ -926,6 +1134,185 @@ class TestBoundedDiagnostics:
 # ── CLI --execute with dependency injection ──────────────────────────────────
 
 
+def _offline_documents() -> dict[str, dict[str, Any]]:
+    sha = "a" * 40
+    digest = "b" * 64
+
+    def document(name: str, **fields: Any) -> dict[str, Any]:
+        return {"source_sha": sha, "status": "PASS", **fields}
+
+    return {
+        "00-final-evidence-manifest.json": document(
+            "00", clean_tree=True, reviewed=True,
+            full_ci_conclusion="success", full_ci_sha=sha,
+        ),
+        "01-captured-prefix.json": document(
+            "01", prefix_status="full_match", differential_verdict="MATCH",
+            matched=13, total=13, fallback=False, continuous=False,
+        ),
+        "02-captured-listing.json": document(
+            "02", full_listing_ready=True, failures_total=0,
+            past_end=0, undecoded=0, no_handler=0, faults=0,
+            too_many_paths=0, depth_limited=0,
+        ),
+        "03-captured-installation.json": document(
+            "03", built_target=True, prepared_session=True, probe_evidence=True,
+        ),
+        "04-payload-codec.json": document(
+            "04", payload_match=True, codec_match=True, fresh_seed=True,
+            origin="Page", stage="Orchestrator", wire="Raw",
+        ),
+        "05-safari-clean-frame.json": document(
+            "05-clean", inline=True, headless_provenance=True,
+            schema_valid=True, profile_digest=digest,
+        ),
+        "05-safari-profile-preflight.json": document(
+            "05-preflight", has_jsd_clean_frame=True,
+            packaged_profile_digest_matches=True, native_only=True,
+            profile_digest=digest,
+        ),
+        "06-first-post-loopback.json": document(
+            "06", request_count=1, retry_count=0,
+            origin="Page", stage="Orchestrator", wire="Raw",
+            content_type="application/octet-stream", response_status=200,
+            content_length_matches=True, body_digest_matches=True,
+            response_decode_match=True,
+        ),
+        "07-acceptance-offline.json": document(
+            "07", stale_cookie_rejected=True, missing_freshness_rejected=True,
+            wrong_wire_encoding_rejected=True, absent_negative_control_rejected=True,
+            all_predicates=True,
+        ),
+    }
+
+
+def _write_offline_bundle(
+    directory: Path, documents: dict[str, dict[str, Any]],
+) -> None:
+    for name, value in documents.items():
+        (directory / name).write_text(json.dumps(value), encoding="utf-8")
+
+
+def _offline_validator(canary: Any) -> Any:
+    validator = getattr(canary, "validate_offline_evidence", None)
+    assert callable(validator)
+    return validator
+
+
+class TestOfflineEvidencePreflight:
+    def test_complete_bundle_passes_with_bounded_summary(self, tmp_path: Path) -> None:
+        canary = _import_canary()
+        _write_offline_bundle(tmp_path, _offline_documents())
+        result = _offline_validator(canary)(tmp_path)
+        assert result == {
+            "status": "PASS",
+            "source_sha": "a" * 40,
+            "artifacts_total": 9,
+        }
+
+    def test_bundle_must_match_the_executed_source_sha(self, tmp_path: Path) -> None:
+        canary = _import_canary()
+        _write_offline_bundle(tmp_path, _offline_documents())
+        validator = _offline_validator(canary)
+        assert "expected_source_sha" in inspect.signature(validator).parameters
+        result = validator(tmp_path, expected_source_sha="c" * 40)
+        assert result["status"] == "FAILED"
+        assert result["stage"] == "source_identity"
+
+    @pytest.mark.parametrize(
+        ("name", "expected_stage"),
+        [
+            ("04-payload-codec.json", "04-payload-codec"),
+            ("06-first-post-loopback.json", "06-first-post-loopback"),
+        ],
+    )
+    def test_wrong_wire_encoding_is_rejected(
+        self, name: str, expected_stage: str, tmp_path: Path,
+    ) -> None:
+        canary = _import_canary()
+        documents = _offline_documents()
+        documents[name]["wire"] = "Base64"
+        _write_offline_bundle(tmp_path, documents)
+        result = _offline_validator(canary)(tmp_path)
+        assert result["status"] == "FAILED"
+        assert result["stage"] == expected_stage
+
+    @pytest.mark.parametrize(
+        "predicate",
+        [
+            "stale_cookie_rejected",
+            "missing_freshness_rejected",
+            "wrong_wire_encoding_rejected",
+            "absent_negative_control_rejected",
+            "all_predicates",
+        ],
+    )
+    def test_unified_offline_acceptance_predicates_are_required(
+        self, predicate: str, tmp_path: Path,
+    ) -> None:
+        canary = _import_canary()
+        documents = _offline_documents()
+        documents["07-acceptance-offline.json"][predicate] = False
+        _write_offline_bundle(tmp_path, documents)
+        result = _offline_validator(canary)(tmp_path)
+        assert result["status"] == "FAILED"
+        assert result["stage"] == "07-acceptance-offline"
+
+    def test_missing_artifact_and_source_identity_mismatch_fail_closed(
+        self, tmp_path: Path,
+    ) -> None:
+        canary = _import_canary()
+        documents = _offline_documents()
+        del documents["03-captured-installation.json"]
+        _write_offline_bundle(tmp_path, documents)
+        result = _offline_validator(canary)(tmp_path)
+        assert result["status"] == "FAILED"
+        assert result["stage"] == "03-captured-installation"
+
+        (tmp_path / "03-captured-installation.json").write_text(
+            json.dumps(_offline_documents()["03-captured-installation.json"]),
+            encoding="utf-8",
+        )
+        prefix = json.loads((tmp_path / "01-captured-prefix.json").read_text())
+        prefix["source_sha"] = "c" * 40
+        (tmp_path / "01-captured-prefix.json").write_text(json.dumps(prefix))
+        result = _offline_validator(canary)(tmp_path)
+        assert result["status"] == "FAILED"
+        assert result["stage"] == "source_identity"
+
+    def test_loopback_requires_exact_length_body_and_response_decode(
+        self, tmp_path: Path,
+    ) -> None:
+        canary = _import_canary()
+        for predicate in (
+            "content_length_matches", "body_digest_matches", "response_decode_match",
+        ):
+            documents = _offline_documents()
+            documents["06-first-post-loopback.json"][predicate] = False
+            _write_offline_bundle(tmp_path, documents)
+            result = _offline_validator(canary)(tmp_path)
+            assert result["status"] == "FAILED"
+            assert result["stage"] == "06-first-post-loopback"
+
+    @pytest.mark.parametrize(
+        ("name", "field"),
+        [
+            ("02-captured-listing.json", "failures_total"),
+            ("06-first-post-loopback.json", "retry_count"),
+        ],
+    )
+    def test_boolean_is_not_a_numeric_evidence_value(
+        self, name: str, field: str, tmp_path: Path,
+    ) -> None:
+        canary = _import_canary()
+        documents = _offline_documents()
+        documents[name][field] = False
+        _write_offline_bundle(tmp_path, documents)
+        result = _offline_validator(canary)(tmp_path)
+        assert result["status"] == "FAILED"
+        assert result["stage"] == name.removesuffix(".json")
+
+
 class TestCliExecute:
     def test_execute_cleared_returns_0(self, capsys: pytest.CaptureFixture[str]) -> None:
         canary = _import_canary()
@@ -935,6 +1322,7 @@ class TestCliExecute:
         )
         rc = canary.main(
             ["--execute"], _native=native, _profile_loader=_loader,
+            _offline_preflight=lambda _: {"status": "PASS"},
         )
         assert rc == 0
         out = json.loads(capsys.readouterr().out)
@@ -947,6 +1335,7 @@ class TestCliExecute:
         )
         rc = canary.main(
             ["--execute"], _native=native, _profile_loader=_loader,
+            _offline_preflight=lambda _: {"status": "PASS"},
         )
         assert rc == 1
         out = json.loads(capsys.readouterr().out)
@@ -968,10 +1357,81 @@ class TestCliExecute:
                 ["--execute", "--timeout", "60"],
                 _native=_fake_native(solve_outcome=_cleared_outcome()),
                 _profile_loader=_loader,
+                _offline_preflight=lambda _: {"status": "PASS"},
             )
         finally:
             canary.run_canary = original_run
         assert captured == [60]
+
+    def test_wrong_wire_bundle_stops_before_native(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        canary = _import_canary()
+        documents = _offline_documents()
+        documents["06-first-post-loopback.json"]["wire"] = "Base64"
+        _write_offline_bundle(tmp_path, documents)
+        native = _fake_native(
+            solve_outcome=_cleared_outcome(),
+            get_cleared_response=_ok_response(),
+        )
+        rc = canary.main(
+            [
+                "--execute",
+                "--offline-evidence-dir", str(tmp_path),
+                "--source-sha", "a" * 40,
+            ],
+            _native=native,
+            _profile_loader=_loader,
+        )
+        assert rc == 2
+        result = json.loads(capsys.readouterr().out)
+        assert result["category"] == "offline_preflight_failed"
+        assert result["stage"] == "06-first-post-loopback"
+        assert native.calls["constructions"] == 0
+
+    def test_source_mismatch_stops_before_native(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        canary = _import_canary()
+        _write_offline_bundle(tmp_path, _offline_documents())
+        native = _fake_native(
+            solve_outcome=_cleared_outcome(),
+            get_cleared_response=_ok_response(),
+        )
+        rc = canary.main(
+            [
+                "--execute",
+                "--offline-evidence-dir", str(tmp_path),
+                "--source-sha", "c" * 40,
+            ],
+            _native=native,
+            _profile_loader=_loader,
+        )
+        assert rc == 2
+        result = json.loads(capsys.readouterr().out)
+        assert result["stage"] == "source_identity"
+        assert native.calls["constructions"] == 0
+
+    def test_complete_bundle_and_acceptance_pass_through_real_validator(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        canary = _import_canary()
+        _write_offline_bundle(tmp_path, _offline_documents())
+        native = _fake_native(
+            solve_outcome=_cleared_outcome(),
+            get_cleared_response=_ok_response(),
+        )
+        rc = canary.main(
+            [
+                "--execute",
+                "--offline-evidence-dir", str(tmp_path),
+                "--source-sha", "a" * 40,
+            ],
+            _native=native,
+            _profile_loader=_loader,
+        )
+        assert rc == 0
+        assert json.loads(capsys.readouterr().out)["status"] == "CLEARED"
 
 
 # ── Workflow file gates ─────────────────────────────────────────────────────

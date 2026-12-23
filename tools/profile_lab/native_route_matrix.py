@@ -16,6 +16,12 @@ from pathlib import Path
 
 from tools.profile_lab.native_buytea_canary import (
     SHAPE_FIELDS,
+    _EvidenceSink,
+    _accepted_response,
+    _apply_freshness,
+    _freshness_failure,
+    _has_valid_clearance,
+    _negative_control,
     categorize_error,
     error_stage,
     parse_install_shapes,
@@ -44,30 +50,6 @@ ROUTES = {
         "kind": "PROTECTED",
     },
 }
-
-
-class _EvidenceSink:
-    """Keep only artifact names from this solve; discard every artifact body."""
-
-    def __init__(self) -> None:
-        self.names: set[str] = set()
-
-    def artifact(self, name: str, contents: bytes) -> None:
-        self.names.add(name)
-
-    def progress(self, message: str) -> None:
-        # Redacted native progress is not protocol evidence.
-        return
-
-
-def _has_cf_clearance(clearance: object) -> bool:
-    cookies = getattr(clearance, "cookies", ())
-    return any(
-        getattr(cookie, "name", None) == "cf_clearance"
-        and isinstance(getattr(cookie, "value", None), str)
-        and bool(cookie.value.strip())
-        for cookie in cookies
-    )
 
 
 def _parse_target_rejection(text: str) -> str | None:
@@ -168,6 +150,7 @@ async def run_route(
         "fresh_clearance_observed": False,
         "protected_clearance": False,
         "clearance_claim_valid": False,
+        "negative_control": "NOT_RUN",
     }
     started = time.monotonic()
     try:
@@ -184,32 +167,21 @@ async def run_route(
         # challenge document and submits a JSD payload or clearance form. The
         # direct-JSD path parses its challenge without saving a separate
         # page.html; its payload therefore witnesses both current events.
-        direct_jsd_exchange = (
-            route == "js-protected" and "jsd-payload.json" in evidence.names
-        )
-        result["fresh_challenge_observed"] = (
-            "page.html" in evidence.names or direct_jsd_exchange
-        )
-        result["fresh_clearance_observed"] = bool(
-            {"jsd-payload.json", "clearance-form.json"}.intersection(evidence.names)
-        )
+        _apply_freshness(result, evidence, direct_jsd=route == "js-protected")
         if not outcome.is_cleared:
             result.update(status="TOKEN_ONLY" if outcome.is_token else "NOT_CLEARED")
             return result
         clearance = outcome.clearance
-        result["cf_clearance"] = _has_cf_clearance(clearance)
+        result["cf_clearance"] = _has_valid_clearance(clearance)
         if not result["cf_clearance"]:
             result["stage"] = "cf_clearance"
             return result
         if route_kind == "OPEN_CONTROL":
             result.update(status="OPEN_CONTROL", stage="open_control")
             return result
-        if not result["fresh_challenge_observed"]:
-            result.update(status="NO_CURRENT_CHALLENGE", stage="fresh_challenge")
-            return result
-        if not result["fresh_clearance_observed"]:
-            result.update(status="NO_CURRENT_CLEARANCE", stage="fresh_clearance")
-            return result
+        freshness_failure = _freshness_failure(result)
+        if freshness_failure is not None:
+            return freshness_failure
         result["stage"] = "get_cleared"
         response = await asyncio.wait_for(
             browser.get_cleared(target, clearance), timeout=timeout
@@ -222,14 +194,28 @@ async def run_route(
             nonempty=bool(html.strip()),
             challenge_markers=not NativeCapture._accepted_page(html),
         )
-        accepted = (
-            200 <= response.status < 300
-            and result["same_origin"]
-            and result["nonempty"]
-            and not result["challenge_markers"]
-        )
-        result["status"] = "CLEARED" if accepted else "REJECTED"
-        result["stage"] = "accepted" if accepted else "page_acceptance"
+        accepted = _accepted_response(response, target)
+        if not accepted:
+            result.update(status="REJECTED", stage="page_acceptance")
+            return result
+        try:
+            control = native.Browser.impersonate(profile)
+        except Exception as exc:
+            result.update(
+                status="FAILED",
+                stage="negative_control",
+                category=categorize_error(exc),
+                negative_control="INCONCLUSIVE",
+            )
+            result.update(_failure_diagnostics(exc))
+            return result
+        control_result = await _negative_control(control, target, timeout)
+        result.update(control_result)
+        if control_result["negative_control"] != "PASS":
+            result["clearance_claim_valid"] = False
+            return result
+        result["status"] = "CLEARED"
+        result["stage"] = "accepted"
         result["protected_clearance"] = accepted
         result["clearance_claim_valid"] = accepted
     except asyncio.TimeoutError:

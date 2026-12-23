@@ -17,11 +17,13 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from tools.profile_lab.jsd_clean_frame import validate_clean_frame
 from tools.profile_lab.native_capture import NativeCapture
 
 # Fixed authorized target — ChallengePage only.
 TARGET_URL = "https://challenge.buytea.xyz/resources/js-protected"
 PROFILE_PATH = "profiles/safari-26-ios.json"
+PACKAGED_PROFILE_PATH = "python/cfsolve_auto_native/profiles/safari-26-ios.json"
 ANSWERS_PATH = "profiles/safari-26-ios/challenge-page-answers.json"
 
 DEFAULT_TIMEOUT = 120
@@ -118,6 +120,7 @@ SAFE_CATEGORIES = NATIVE_CATEGORIES | frozenset({
     "negative_control_unavailable",
     "negative_control_timeout",
     "negative_control_accepted",
+    "profile_preflight_failed",
     "response_redirect",
     "response_empty",
     "response_error",
@@ -351,15 +354,292 @@ def _has_cf_clearance(clearance: object) -> bool:
     )
 
 
-def _accepted_response(response: Any) -> bool:
+def _has_valid_clearance(clearance: object) -> bool:
+    value = getattr(clearance, "clearance", None)
+    return (
+        clearance is not None
+        and isinstance(value, str)
+        and bool(value.strip())
+        and _has_cf_clearance(clearance)
+    )
+
+
+class _EvidenceSink:
+    """Retain only fixed event names/counts from one solve; discard all bodies."""
+
+    def __init__(self) -> None:
+        self.names: set[str] = set()
+        self.counts = {
+            "page.html": 0,
+            "jsd-payload.json": 0,
+            "clearance-form.json": 0,
+        }
+
+    def artifact(self, name: str, contents: bytes) -> None:
+        self.names.add(name)
+        if name in self.counts:
+            self.counts[name] += 1
+
+    def progress(self, message: str) -> None:
+        return
+
+
+def _apply_freshness(
+    result: dict[str, Any], evidence: _EvidenceSink, *, direct_jsd: bool,
+) -> None:
+    direct_count = evidence.counts["jsd-payload.json"] if direct_jsd else 0
+    challenge_events = evidence.counts["page.html"] + direct_count
+    clearance_events = evidence.counts["clearance-form.json"] + direct_count
+    result.update(
+        fresh_challenge_observed=challenge_events > 0,
+        fresh_clearance_observed=clearance_events > 0,
+        fresh_challenge_events=challenge_events,
+        fresh_clearance_events=clearance_events,
+    )
+
+
+def _freshness_failure(result: dict[str, Any]) -> dict[str, Any] | None:
+    if not result["fresh_challenge_observed"]:
+        result.update(status="NO_CURRENT_CHALLENGE", stage="fresh_challenge")
+        return result
+    if not result["fresh_clearance_observed"]:
+        result.update(status="NO_CURRENT_CLEARANCE", stage="fresh_clearance")
+        return result
+    return None
+
+
+def _accepted_response(response: Any, target: str = TARGET_URL) -> bool:
     """Apply the same final-page predicate to candidate and control responses."""
     html = response.text()
     return (
         200 <= response.status < 300
         and bool(html.strip())
         and NativeCapture._accepted_page(html)
-        and NativeCapture._same_origin(TARGET_URL, response.url)
+        and NativeCapture._same_origin(target, response.url)
     )
+
+
+def _validate_fixed_profile(profile: dict[str, Any]) -> None:
+    frame = profile.get("jsd_clean_frame")
+    if not isinstance(frame, dict):
+        raise ValueError("fixed profile requires an inline JSD clean frame")
+    validation = validate_clean_frame(frame)
+    if any(validation["counts"][root] == 0 for root in ("window", "navigator", "document")):
+        raise ValueError("fixed profile clean frame lacks required roots")
+    note = profile.get("jsd_profile_note")
+    if not isinstance(note, str) or "headless" not in note:
+        raise ValueError("fixed profile lacks truthful headless provenance")
+
+
+def _profile_preflight_failure() -> dict[str, Any]:
+    return {
+        "status": "FAILED",
+        "category": "profile_preflight_failed",
+        "stage": "profile_preflight",
+    }
+
+
+_OFFLINE_ARTIFACTS = (
+    "00-final-evidence-manifest.json",
+    "01-captured-prefix.json",
+    "02-captured-listing.json",
+    "03-captured-installation.json",
+    "04-payload-codec.json",
+    "05-safari-clean-frame.json",
+    "05-safari-profile-preflight.json",
+    "06-first-post-loopback.json",
+    "07-acceptance-offline.json",
+)
+
+
+def _offline_failure(filename: str) -> dict[str, Any]:
+    return {"status": "FAILED", "stage": filename.removesuffix(".json")}
+
+
+def _fields_match(document: dict[str, Any], **fields: Any) -> bool:
+    for key, expected in fields.items():
+        value = document.get(key)
+        if isinstance(expected, bool):
+            if value is not expected:
+                return False
+        elif type(expected) is int:
+            if type(value) is not int or value != expected:
+                return False
+        elif value != expected:
+            return False
+    return True
+
+
+def validate_offline_evidence(
+    directory: Path, *, expected_source_sha: str | None = None,
+) -> dict[str, Any]:
+    """Validate the sanitized G0-G6 bundle before any native execution."""
+    documents: dict[str, dict[str, Any]] = {}
+    for name in _OFFLINE_ARTIFACTS:
+        try:
+            raw = (directory / name).read_bytes()
+            if len(raw) > 131072:
+                return _offline_failure(name)
+            document = json.loads(raw)
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return _offline_failure(name)
+        if not isinstance(document, dict) or not _fields_match(document, status="PASS"):
+            return _offline_failure(name)
+        documents[name] = document
+
+    source_sha = documents[_OFFLINE_ARTIFACTS[0]].get("source_sha")
+    if (
+        not isinstance(source_sha, str)
+        or re.fullmatch(r"[0-9a-f]{40}", source_sha) is None
+        or (expected_source_sha is not None and source_sha != expected_source_sha)
+        or any(document.get("source_sha") != source_sha for document in documents.values())
+    ):
+        return {"status": "FAILED", "stage": "source_identity"}
+
+    checks = {
+        "00-final-evidence-manifest.json": _fields_match(
+            documents["00-final-evidence-manifest.json"],
+            clean_tree=True,
+            reviewed=True,
+            full_ci_conclusion="success",
+            full_ci_sha=source_sha,
+        ),
+        "02-captured-listing.json": _fields_match(
+            documents["02-captured-listing.json"],
+            full_listing_ready=True,
+            failures_total=0,
+            past_end=0,
+            undecoded=0,
+            no_handler=0,
+            faults=0,
+            too_many_paths=0,
+            depth_limited=0,
+        ),
+        "03-captured-installation.json": _fields_match(
+            documents["03-captured-installation.json"],
+            built_target=True,
+            prepared_session=True,
+            probe_evidence=True,
+        ),
+        "04-payload-codec.json": _fields_match(
+            documents["04-payload-codec.json"],
+            payload_match=True,
+            codec_match=True,
+            fresh_seed=True,
+            origin="Page",
+            stage="Orchestrator",
+            wire="Raw",
+        ),
+        "05-safari-clean-frame.json": _fields_match(
+            documents["05-safari-clean-frame.json"],
+            inline=True,
+            headless_provenance=True,
+            schema_valid=True,
+        ),
+        "05-safari-profile-preflight.json": _fields_match(
+            documents["05-safari-profile-preflight.json"],
+            has_jsd_clean_frame=True,
+            packaged_profile_digest_matches=True,
+            native_only=True,
+        ),
+        "06-first-post-loopback.json": _fields_match(
+            documents["06-first-post-loopback.json"],
+            request_count=1,
+            retry_count=0,
+            origin="Page",
+            stage="Orchestrator",
+            wire="Raw",
+            content_type="application/octet-stream",
+            content_length_matches=True,
+            body_digest_matches=True,
+            response_decode_match=True,
+        ),
+        "07-acceptance-offline.json": _fields_match(
+            documents["07-acceptance-offline.json"],
+            stale_cookie_rejected=True,
+            missing_freshness_rejected=True,
+            wrong_wire_encoding_rejected=True,
+            absent_negative_control_rejected=True,
+            all_predicates=True,
+        ),
+    }
+    for name, passed in checks.items():
+        if not passed:
+            return _offline_failure(name)
+
+    prefix = documents["01-captured-prefix.json"]
+    matched = prefix.get("matched")
+    total = prefix.get("total")
+    if not (
+        _fields_match(
+            prefix,
+            prefix_status="full_match",
+            differential_verdict="MATCH",
+            fallback=False,
+            continuous=False,
+        )
+        and type(matched) is int
+        and type(total) is int
+        and matched == total
+        and total > 0
+    ):
+        return _offline_failure("01-captured-prefix.json")
+
+    loopback = documents["06-first-post-loopback.json"]
+    response_status = loopback.get("response_status")
+    if type(response_status) is not int or not 200 <= response_status < 300:
+        return _offline_failure("06-first-post-loopback.json")
+
+    clean = documents["05-safari-clean-frame.json"]
+    packaged = documents["05-safari-profile-preflight.json"]
+    profile_digest = clean.get("profile_digest")
+    if (
+        not isinstance(profile_digest, str)
+        or re.fullmatch(r"[0-9a-f]{64}", profile_digest) is None
+        or packaged.get("profile_digest") != profile_digest
+    ):
+        return _offline_failure("05-safari-profile-preflight.json")
+
+    return {
+        "status": "PASS",
+        "source_sha": source_sha,
+        "artifacts_total": len(documents),
+    }
+
+
+async def _negative_control(
+    control: Any, target: str, timeout: int,
+) -> dict[str, Any]:
+    control_get = getattr(control, "get_cleared_unauthenticated", None)
+    if not callable(control_get):
+        return {
+            "status": "FAILED",
+            "category": "negative_control_unavailable",
+            "stage": "negative_control",
+            "negative_control": "INCONCLUSIVE",
+        }
+    try:
+        response = await asyncio.wait_for(control_get(target), timeout)
+        accepted = _accepted_response(response, target)
+    except (asyncio.TimeoutError, TimeoutError):
+        return {
+            "status": "FAILED",
+            "category": "negative_control_timeout",
+            "stage": "negative_control",
+            "negative_control": "INCONCLUSIVE",
+        }
+    except Exception as exc:
+        result = _failure(exc)
+        result.update(stage="negative_control", negative_control="INCONCLUSIVE")
+        return result
+    if accepted:
+        return {
+            "status": "FAILED",
+            "category": "negative_control_accepted",
+            "stage": "negative_control",
+            "negative_control": "FAIL",
+        }
+    return {"negative_control": "PASS"}
 
 
 def run_canary(
@@ -385,6 +665,10 @@ def run_canary(
         profile, answers = _profile_loader()
     except Exception:
         return {"status": "FAILED", "category": "profile_load_failed"}
+    try:
+        _validate_fixed_profile(profile)
+    except Exception:
+        return _profile_preflight_failure()
 
     native = _native
 
@@ -394,11 +678,22 @@ def run_canary(
             browser = native.Browser.from_json(dict(profile), None, dict(answers))
         except Exception as exc:
             return _failure(exc)
+        try:
+            has_clean_frame = browser.has_jsd_clean_frame()
+        except Exception:
+            return _profile_preflight_failure()
+        if not has_clean_frame:
+            return _profile_preflight_failure()
 
         # Solve
+        evidence = _EvidenceSink()
+        result: dict[str, Any] = {}
         try:
             outcome = await asyncio.wait_for(
-                browser.solve(TARGET_URL, options=native.Options()),
+                browser.solve(
+                    TARGET_URL,
+                    options=native.Options(sink=evidence, raw_sink=False),
+                ),
                 timeout,
             )
         except asyncio.TimeoutError:
@@ -406,18 +701,18 @@ def run_canary(
         except Exception as exc:
             return _failure(exc)
 
+        _apply_freshness(result, evidence, direct_jsd=True)
         if not outcome.is_cleared:
-            return {"status": "NOT_CLEARED", "category": "not_cleared"}
+            result.update(status="NOT_CLEARED", category="not_cleared")
+            return result
 
         clearance = outcome.clearance
-        value = getattr(clearance, "clearance", None)
-        if (
-            clearance is None
-            or not isinstance(value, str)
-            or not value.strip()
-            or not _has_cf_clearance(clearance)
-        ):
-            return {"status": "FAILED", "category": "clearance_empty"}
+        if not _has_valid_clearance(clearance):
+            result.update(status="FAILED", category="clearance_empty")
+            return result
+        freshness_failure = _freshness_failure(result)
+        if freshness_failure is not None:
+            return freshness_failure
 
         # get_cleared
         try:
@@ -451,48 +746,18 @@ def run_canary(
             result.update(stage="negative_control", negative_control="INCONCLUSIVE")
             return result
 
-        control_get = getattr(control, "get_cleared_unauthenticated", None)
-        if not callable(control_get):
-            return {
-                "status": "FAILED",
-                "category": "negative_control_unavailable",
-                "stage": "negative_control",
-                "negative_control": "INCONCLUSIVE",
-            }
+        control_result = await _negative_control(control, TARGET_URL, timeout)
+        if control_result["negative_control"] != "PASS":
+            return control_result
 
-        try:
-            control_response = await asyncio.wait_for(
-                control_get(TARGET_URL),
-                timeout,
-            )
-            control_accepted = _accepted_response(control_response)
-        except (asyncio.TimeoutError, TimeoutError):
-            return {
-                "status": "FAILED",
-                "category": "negative_control_timeout",
-                "stage": "negative_control",
-                "negative_control": "INCONCLUSIVE",
-            }
-        except Exception as exc:
-            result = _failure(exc)
-            result.update(stage="negative_control", negative_control="INCONCLUSIVE")
-            return result
-
-        if control_accepted:
-            return {
-                "status": "FAILED",
-                "category": "negative_control_accepted",
-                "stage": "negative_control",
-                "negative_control": "FAIL",
-            }
-
-        return {
+        result.update({
             "status": "CLEARED",
             "clearance_nonempty": True,
             "get_cleared_status": response.status,
             "normal_page": True,
             "negative_control": "PASS",
-        }
+        })
+        return result
 
     try:
         return asyncio.run(_solve())
@@ -501,8 +766,19 @@ def run_canary(
 
 
 def _default_profile_loader() -> tuple[dict[str, Any], dict[str, Any]]:
-    """Load the fixed Safari profile and challenge-page answers."""
-    profile = json.loads(Path(PROFILE_PATH).read_text(encoding="utf-8"))
+    """Load the fixed Safari profile only when source and wheel bytes match."""
+    source_bytes = Path(PROFILE_PATH).read_bytes()
+    packaged_path = Path(PACKAGED_PROFILE_PATH)
+    installed = sys.modules.get("cfsolve_auto_native")
+    module_file = getattr(installed, "__file__", None)
+    if module_file is not None:
+        packaged_path = (
+            Path(module_file).resolve().parent / "profiles" / "safari-26-ios.json"
+        )
+    packaged_bytes = packaged_path.read_bytes()
+    if source_bytes != packaged_bytes:
+        raise ValueError("packaged profile digest differs from reviewed source")
+    profile = json.loads(source_bytes)
     answers = json.loads(Path(ANSWERS_PATH).read_text(encoding="utf-8"))
     return profile, answers
 
@@ -512,6 +788,7 @@ def main(
     *,
     _native: Any = None,
     _profile_loader: Any = None,
+    _offline_preflight: Any = None,
 ) -> int:
     """CLI entry point.
 
@@ -533,6 +810,15 @@ def main(
         default=DEFAULT_TIMEOUT,
         help=f"Timeout in seconds ({MIN_TIMEOUT}–{MAX_TIMEOUT}, default: {DEFAULT_TIMEOUT})",
     )
+    parser.add_argument(
+        "--offline-evidence-dir",
+        type=Path,
+        help="Directory containing the reviewed sanitized 00–07 offline evidence bundle",
+    )
+    parser.add_argument(
+        "--source-sha",
+        help="Full reviewed commit SHA that the offline bundle and this execution must share",
+    )
     args = parser.parse_args(argv)
 
     if not args.execute:
@@ -541,6 +827,39 @@ def main(
 
     if args.timeout < MIN_TIMEOUT or args.timeout > MAX_TIMEOUT:
         print(json.dumps({"status": "FAILED", "category": "invalid_timeout"}))
+        return 2
+
+    if (
+        args.offline_evidence_dir is None or args.source_sha is None
+    ) and _offline_preflight is None:
+        print(json.dumps({
+            "status": "FAILED",
+            "category": "offline_preflight_failed",
+            "stage": "offline_evidence_required",
+        }))
+        return 2
+    try:
+        if _offline_preflight is None:
+            offline = validate_offline_evidence(
+                args.offline_evidence_dir,
+                expected_source_sha=args.source_sha,
+            )
+        else:
+            offline = _offline_preflight(args.offline_evidence_dir)
+    except Exception:
+        offline = {"status": "FAILED", "stage": "offline_evidence"}
+    if offline.get("status") != "PASS":
+        allowed_stages = {
+            "source_identity",
+            "offline_evidence",
+            *(name.removesuffix(".json") for name in _OFFLINE_ARTIFACTS),
+        }
+        stage = offline.get("stage")
+        print(json.dumps({
+            "status": "FAILED",
+            "category": "offline_preflight_failed",
+            "stage": stage if stage in allowed_stages else "offline_evidence",
+        }))
         return 2
 
     # Resolve native module

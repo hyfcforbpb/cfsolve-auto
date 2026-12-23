@@ -39,8 +39,22 @@ class Response:
 
 
 def fake_native(
-    route: str, artifacts: tuple[str, ...], *, outcome: Any = None
+    route: str,
+    artifacts: tuple[str, ...],
+    *,
+    outcome: Any = None,
+    control_response: Any = None,
+    control_exc: Exception | None = None,
 ) -> Any:
+    calls = {
+        "constructions": 0,
+        "candidate_solves": 0,
+        "control_solves": 0,
+        "candidate_gets": 0,
+        "control_gets": 0,
+        "browser_ids": [],
+    }
+
     class Options:
         def __init__(self, *, sink: object = None, raw_sink: bool = False) -> None:
             assert sink is not None
@@ -48,20 +62,47 @@ def fake_native(
             self.sink = sink
 
     class Browser:
+        def __init__(self, *, is_control: bool) -> None:
+            self.is_control = is_control
+            calls["browser_ids"].append(id(self))
+
         @classmethod
         def impersonate(cls, profile: str) -> "Browser":
-            return cls()
+            calls["constructions"] += 1
+            return cls(is_control=calls["constructions"] > 1)
 
         async def solve(self, url: str, *, options: object) -> Outcome:
+            assert not self.is_control
+            calls["candidate_solves"] += 1
             assert url == matrix.ROUTES[route]["url"]
             for name in artifacts:
                 options.sink.artifact(name, b"discarded")
             return outcome if outcome is not None else Outcome()
 
         async def get_cleared(self, url: str, clearance: object) -> Response:
+            assert not self.is_control
+            calls["candidate_gets"] += 1
             return Response()
 
-    return type("Native", (), {"Browser": Browser, "Options": Options})
+        async def get_cleared_unauthenticated(self, url: str) -> Response:
+            assert self.is_control
+            calls["control_gets"] += 1
+            if control_exc is not None:
+                raise control_exc
+            if control_response is not None:
+                return control_response
+            return type("ControlResponse", (), {
+                "status": 403,
+                "content": b'<html>window._cf_chl_opt = {}</html>',
+                "url": matrix.ROUTES[route]["url"],
+                "text": lambda self: self.content.decode(),
+            })()
+
+    return type("Native", (), {
+        "Browser": Browser,
+        "Options": Options,
+        "calls": calls,
+    })
 
 
 def run(
@@ -113,6 +154,52 @@ def test_protected_route_requires_both_current_events_and_accepted_page() -> Non
     assert result["fresh_challenge_observed"] is True
     assert result["fresh_clearance_observed"] is True
     assert result["clearance_claim_valid"] is True
+
+
+def test_protected_route_requires_independent_no_clearance_control() -> None:
+    native = fake_native("js-protected", ("jsd-payload.json",))
+    result = asyncio.run(
+        matrix.run_route("js-protected", "edge-158-windows", 120, _native=native)
+    )
+    assert result["status"] == "CLEARED"
+    assert result["negative_control"] == "PASS"
+    assert native.calls == {
+        "constructions": 2,
+        "candidate_solves": 1,
+        "control_solves": 0,
+        "candidate_gets": 1,
+        "control_gets": 1,
+        "browser_ids": native.calls["browser_ids"],
+    }
+    assert len(set(native.calls["browser_ids"])) == 2
+
+
+def test_open_negative_control_rejects_candidate() -> None:
+    native = fake_native(
+        "js-protected", ("jsd-payload.json",), control_response=Response(),
+    )
+    result = asyncio.run(
+        matrix.run_route("js-protected", "edge-158-windows", 120, _native=native)
+    )
+    assert result["status"] == "FAILED"
+    assert result["negative_control"] == "FAIL"
+    assert result["clearance_claim_valid"] is False
+
+
+def test_negative_control_error_is_inconclusive_not_pass() -> None:
+    error = type("NetworkError", (Exception,), {})("secret cookie and URL")
+    error.transport_error_kind = "connect"
+    native = fake_native(
+        "js-protected", ("jsd-payload.json",), control_exc=error,
+    )
+    result = asyncio.run(
+        matrix.run_route("js-protected", "edge-158-windows", 120, _native=native)
+    )
+    assert result["status"] == "FAILED"
+    assert result["negative_control"] == "INCONCLUSIVE"
+    assert result["transport_error_kind"] == "connect"
+    assert result["clearance_claim_valid"] is False
+    assert "secret" not in json.dumps(result)
 
 
 def test_direct_jsd_exchange_does_not_require_challenge_page_artifact() -> None:
