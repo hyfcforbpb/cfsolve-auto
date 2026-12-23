@@ -56,46 +56,62 @@ fn compare(
     slots: bool,
 ) -> String {
     assert_eq!(plan_of(source).is_some(), slots, "{source}");
+    let outcome = execute(source, arguments.clone(), decisions.clone(), false);
+    assert_eq!(
+        outcome,
+        execute(source, arguments, decisions, true),
+        "{source}"
+    );
+    outcome
+}
+
+/// Executes `f` through its scoped plan, independently of the slot plan's unresolved-local
+/// fallback.
+fn scoped(source: &str, arguments: Vec<Value<'static>>) -> String {
+    execute(source, arguments, Vec::new(), true)
+}
+
+fn execute(
+    source: &str,
+    arguments: Vec<Value<'static>>,
+    decisions: Vec<bool>,
+    disabled: bool,
+) -> String {
     let mut session = Session::empty(parse(source));
     let function = session.declared("f");
     session
         .bindings
         .insert(Binding::Global("outer"), Value::Number(17.0));
-    let execute = |disabled| {
-        session.compiled.disabled.set(disabled);
-        let mut run = Run::method(&session);
-        run.program = &[3, 7, 255];
-        run.branches.decisions = decisions.clone();
-        let result = run.invoke(
-            &Callable::Script {
-                name: None,
-                function,
-                scope: None,
-            },
-            Value::Number(23.0),
-            arguments.clone(),
-        );
-        let result = match result {
-            Ok(value) => format!("return {:?}", value.expr()),
-            Err(stop) => match *stop {
-                Stop::Throw(value) => format!("throw {:?}", value.expr()),
-                Stop::Unsupported(reason) => format!("unsupported {reason}"),
-            },
-        };
-        let mut globals: Vec<_> = run
-            .globals
-            .iter()
-            .map(|(binding, value)| (session.script.name(*binding), format!("{:?}", value.expr())))
-            .collect();
-        globals.sort();
-        format!(
-            "{result}\n{:?}\n{:?}\n{globals:?}",
-            run.effects, run.branches.decisions
-        )
+    session.compiled.disabled.set(disabled);
+    let mut run = Run::method(&session);
+    run.program = &[3, 7, 255];
+    run.branches.decisions = decisions;
+    let result = run.invoke(
+        &Callable::Script {
+            name: None,
+            function,
+            scope: None,
+        },
+        Value::Number(23.0),
+        arguments,
+    );
+    let result = match result {
+        Ok(value) => format!("return {:?}", value.expr()),
+        Err(stop) => match *stop {
+            Stop::Throw(value) => format!("throw {:?}", value.expr()),
+            Stop::Unsupported(reason) => format!("unsupported {reason}"),
+        },
     };
-    let outcome = execute(false);
-    assert_eq!(outcome, execute(true), "{source}");
-    outcome
+    let mut globals: Vec<_> = run
+        .globals
+        .iter()
+        .map(|(binding, value)| (session.script.name(*binding), format!("{:?}", value.expr())))
+        .collect();
+    globals.sort();
+    format!(
+        "{result}\n{:?}\n{:?}\n{globals:?}",
+        run.effects, run.branches.decisions
+    )
 }
 
 /// Parses `source`, leaking it so values can be prepared before parsing.
@@ -191,6 +207,70 @@ fn branches_and_loops_match() {
 }
 
 #[test]
+fn function_vars_are_hoisted_through_unexecuted_control_flow() {
+    for source in [
+        "function f(a) { if (a) { var x = 1; } return x; }",
+        "function f(a) { while (a) { var x = 1; } return x; }",
+        "function f(a) { for (; a;) { var x = 1; } return x; }",
+        "function f(a) { try {} catch (e) { var x = e; } return x; }",
+        "function f(a) { try {} finally { if (a) { var x = 1; } } return x; }",
+        "function f(a) { switch (a) { case 1: var x = 1; } return x; }",
+    ] {
+        let outcome = scoped(source, vec![Value::Bool(false)]);
+        assert!(
+            outcome.starts_with("return Const(Undefined)"),
+            "{source}: {outcome}"
+        );
+    }
+}
+
+#[test]
+fn var_hoisting_preserves_parameters_and_function_declarations() {
+    let outcome = scoped(
+        "function f(a) { if (false) { var a = 1; } return a; }",
+        vec![Value::Bool(false)],
+    );
+    assert!(
+        outcome.starts_with("return Const(Bool(false))"),
+        "{outcome}"
+    );
+
+    let outcome = scoped(
+        "function f() { if (false) { var g = 1; } return g; function g() {} }",
+        vec![],
+    );
+    assert!(
+        outcome.starts_with("return Opaque(\"function\")"),
+        "{outcome}"
+    );
+}
+
+#[test]
+fn lexical_and_nested_function_bindings_keep_their_scope() {
+    for (source, expected) in [
+        (
+            "function f(a) { if (a) { let x = 1; } return x; }",
+            "return Global(\"x\")",
+        ),
+        (
+            "function f(a) { if (a) { const x = 1; } return x; }",
+            "return Global(\"x\")",
+        ),
+        (
+            "function f(a) { var g = function() { if (a) { var x = 1; } return x; }; return g(); }",
+            "return Const(Undefined)",
+        ),
+        (
+            "function f(a) { var g = () => { if (a) { var x = 1; } return x; }; return g(); }",
+            "return Const(Undefined)",
+        ),
+    ] {
+        let outcome = scoped(source, vec![Value::Bool(false)]);
+        assert!(outcome.starts_with(expected), "{source}: {outcome}");
+    }
+}
+
+#[test]
 fn functions_declared_in_blocks_are_bound_on_entry() {
     // A function declared after a block's `return` is callable from the start of the block,
     // including one that reads the enclosing function's locals.
@@ -239,7 +319,7 @@ fn closures_share_captured_locals() {
         "function f(a) { a = a + 1; var g = function() { return a; }; a = a * 10; return g(); }",
         "function f(a) { var t = [a]; var g = function(i) { return t[i] + outer; }; return g(0); }",
         "function f(a) { function r(n) { return n ? r(n - 1) + a : 0; } return r(3); }",
-        "function f(a) { var s = ''; for (var i = 0; i < a; i++) { s += c(i); } return s; function c(j) { var x = j * 2; return k[x]; } var k; }",
+        "function f(a) { var k; var s = ''; for (var i = 0; i < a; i++) { s += c(i); } return s; function c(j) { var x = j * 2; return k[x]; } }",
         "function f(a) { var k = 'abcdef', s = ''; for (var i = 0; i < a; i++) { s += c(i); } return s; function c(j) { var x = j * 2; return k[x]; } }",
         "function f(a) { var o = {}; o.h = function(x, y) { return x ^ y; }; var h = o.h; return h(a, 6); }",
     ] {

@@ -177,7 +177,25 @@ pub(super) fn scoped_routine<'ast>(
     script: Script<'ast>,
     routine: Routine<'ast>,
 ) -> Vec<Statement<'ast>> {
-    PlanCompiler::new(script).routine(routine)
+    let mut compiler = PlanCompiler::new(script);
+    let mut vars = FunctionVars::default();
+    for declaration in routine.declarations {
+        vars.visit_variable_declaration(declaration);
+    }
+    if let Some(initializer) = routine.initializer {
+        match initializer {
+            ForStatementInit::VariableDeclaration(declaration) => {
+                vars.visit_variable_declaration(declaration);
+            }
+            init => vars.visit_expression(init.as_expression().expect("an expression")),
+        }
+    }
+    for statement in routine.statements {
+        vars.visit_statement(statement);
+    }
+    let mut plan = compiler.prebound(vars);
+    plan.extend(compiler.routine(routine));
+    plan
 }
 
 pub(super) fn scoped_expression<'ast>(
@@ -193,7 +211,15 @@ pub(super) fn scoped_arrow<'ast>(
 ) -> Vec<Statement<'ast>> {
     let mut compiler = PlanCompiler::new(script);
     match &arrow.body {
-        ArrowFunctionBody::FunctionBody(body) => compiler.body(&body.statements),
+        ArrowFunctionBody::FunctionBody(body) => {
+            let mut vars = FunctionVars::default();
+            for statement in &body.statements {
+                vars.visit_statement(statement);
+            }
+            let mut plan = compiler.prebound(vars);
+            plan.extend(compiler.body(&body.statements));
+            plan
+        }
         body => {
             let body = body
                 .as_expression()
@@ -201,6 +227,32 @@ pub(super) fn scoped_arrow<'ast>(
             vec![Statement::Return(Some(compiler.expression(body)))]
         }
     }
+}
+
+/// Bindings declared by `var` in one function, including declarations in control flow that may
+/// not execute. Nested functions have their own instantiation and are deliberately not visited.
+#[derive(Default)]
+struct FunctionVars(Vec<SymbolId>);
+
+impl<'a> Visit<'a> for FunctionVars {
+    fn visit_variable_declaration(&mut self, declaration: &VariableDeclaration<'a>) {
+        for declarator in &declaration.declarations {
+            if declaration.kind == VariableDeclarationKind::Var {
+                self.visit_binding_pattern(&declarator.id);
+            }
+            if let Some(init) = &declarator.init {
+                self.visit_expression(init);
+            }
+        }
+    }
+
+    fn visit_binding_identifier(&mut self, name: &BindingIdentifier<'a>) {
+        self.0.push(name.symbol_id());
+    }
+
+    fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
+    fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+    fn visit_class(&mut self, _: &Class<'a>) {}
 }
 
 struct PlanCompiler<'a> {
@@ -507,6 +559,24 @@ impl<'a> PlanCompiler<'a> {
         if let BindingPattern::BindingIdentifier(name) = &declarator.id {
             self.local(Binding::Symbol(name.symbol_id()));
         }
+    }
+
+    /// Binds every function-scoped `var` on entry without running any initializer or replacing
+    /// a parameter or binding already declared by an earlier instantiation step.
+    fn prebound(&mut self, vars: FunctionVars) -> Vec<Statement<'a>> {
+        if vars.0.is_empty() {
+            return Vec::new();
+        }
+        vec![Statement::Declare(
+            vars.0
+                .into_iter()
+                .map(|symbol| Declaration {
+                    name: self.name(Binding::Symbol(symbol)),
+                    init: None,
+                    keeps: true,
+                })
+                .collect(),
+        )]
     }
 
     /// Plans a routine: its function declarations, then its declarations without initializers,
