@@ -16,6 +16,8 @@ use crate::vm::value::Value;
 use crate::vm::{CapturedEntry, CapturedPrefix, Exit, HashMap, Position};
 
 const PROGRAM: &[u8] = &[101, 0, 0, 0, 0, 101];
+type LayoutMutation = (&'static str, fn(&mut CapturedLayout));
+
 const SOURCE: &str = r#"
     function factory() {
         class Machine { constructor() {} }
@@ -491,7 +493,7 @@ fn captured_prefix_rejects_a_cross_step_program_mismatch() {
 #[test]
 fn captured_prefix_rejects_every_cross_step_layout_mismatch() {
     let source = Source::try_new_captured(SOURCE).unwrap();
-    let mutations: [(&str, fn(&mut CapturedLayout)); 9] = [
+    let mutations: [LayoutMutation; 9] = [
         ("pc field role", |layout| layout.pc_field.push_str("_other")),
         ("key field role", |layout| {
             layout.key_field.push_str("_other")
