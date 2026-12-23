@@ -43,11 +43,15 @@ mod deobfuscate;
 mod embedding_page;
 mod engine;
 mod error;
+#[doc(hidden)]
+pub mod execution_package;
 mod listing;
 mod performance_clock;
 mod profiling;
 mod random_id;
 mod resource_timing;
+#[doc(hidden)]
+pub mod self_healing;
 #[cfg(feature = "internals")]
 #[doc(hidden)]
 pub mod session;
