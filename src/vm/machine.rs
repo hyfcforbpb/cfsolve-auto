@@ -209,7 +209,7 @@ impl<'definition> Machine<'definition> {
             .load(program)
             .map_err(|cause| Failure { pc, key, cause })?;
         self.decode_bytes(&loaded, pc, key)
-            .map(|decoded| Position::new(pc + 1, decoded.key))
+            .map(|decoded| Position::new(decoded.pc, decoded.key))
     }
 
     pub(super) fn decode(
@@ -252,7 +252,7 @@ impl<'definition> Machine<'definition> {
         if pc as usize >= loaded.program.len() {
             return Err(fail(Cause::PastEnd));
         }
-        let Decoded { opcode, key: next } = self.decode_bytes(loaded, pc, key)?;
+        let Decoded { pc: handler_pc, opcode, key: next } = self.decode_bytes(loaded, pc, key)?;
         let handler = self
             .session
             .handlers
@@ -263,7 +263,7 @@ impl<'definition> Machine<'definition> {
             program: loaded.program,
             fields: &loaded.fields,
             decrypted: &loaded.decrypted,
-            pc: pc + 1,
+            pc: handler_pc,
             key: next,
             handler: handler.function,
             handler_arguments: &handler.arguments,

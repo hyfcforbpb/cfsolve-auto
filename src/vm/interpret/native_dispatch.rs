@@ -235,6 +235,7 @@ impl<'ast> NativeDispatch<'ast> {
             return None;
         }
         Some(Decoded {
+            pc: pc + 1,
             opcode: u8::try_from(opcode).ok()?,
             key: next as u8,
         })

@@ -283,17 +283,30 @@ pub(crate) fn decode<'ast>(
     key: u8,
 ) -> Result<Decoded, String> {
     // A run that thaws a shared session object decodes again with the object copied.
-    let (outcome, next) = loop {
+    let (outcome, next, position) = loop {
         let mut run = Run::new(session, program, Vec::new(), Some(Copies::default()));
         run.sharing = true;
+        if session.captured {
+            for (register, value) in &session.initial {
+                let value = run.isolate(value);
+                run.registers.insert(*register, value);
+            }
+            if let Some(tags) = &session.captured_tags {
+                for (register, tag) in tags {
+                    let tag = run.isolate(tag);
+                    run.tags.insert(*register, tag);
+                }
+            }
+        }
         run.start_at(pc, key);
         let outcome = run.routine(decoder, None, Value::Undefined, arguments.clone());
         let next = run.register_value(session.layout.key);
+        let position = run.register_value(session.layout.pc);
         for scope in run.scopes() {
             scope.borrow_mut().variables.clear();
         }
         if !run.thawed {
-            break (outcome, next);
+            break (outcome, next, position);
         }
     };
     let opcode = outcome.map_err(|stop| match *stop {
@@ -301,8 +314,13 @@ pub(crate) fn decode<'ast>(
         Stop::Unsupported(reason) => reason,
     })?;
     let byte = |value: &Value<'_>| value.number().and_then(convert::byte);
-    match (byte(&opcode), byte(&next)) {
-        (Some(opcode), Some(key)) => Ok(Decoded { opcode, key }),
+    let pc = if session.captured {
+        position.number().and_then(convert::position)
+    } else {
+        Some(pc + 1)
+    };
+    match (byte(&opcode), byte(&next), pc) {
+        (Some(opcode), Some(key), Some(pc)) => Ok(Decoded { pc, opcode, key }),
         _ => Err(format!(
             "decoding leaves opcode {} and key {}",
             opcode.expr(),

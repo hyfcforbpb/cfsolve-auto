@@ -57,6 +57,8 @@ impl Decoder<'_> {
 /// Decoded opcode and dispatch key for one program byte.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Decoded {
+    /// The handler position after decoding and any re-entry.
+    pub(crate) pc: u32,
     pub(crate) opcode: u8,
     /// Key used to decode the instruction operands and the next opcode.
     pub(crate) key: u8,
