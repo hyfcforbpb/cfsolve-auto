@@ -489,6 +489,45 @@ fn captured_prefix_rejects_a_cross_step_program_mismatch() {
 }
 
 #[test]
+fn captured_prefix_rejects_every_cross_step_layout_mismatch() {
+    let source = Source::try_new_captured(SOURCE).unwrap();
+    let mutations: [(&str, fn(&mut CapturedLayout)); 9] = [
+        ("pc field role", |layout| layout.pc_field.push_str("_other")),
+        ("key field role", |layout| {
+            layout.key_field.push_str("_other")
+        }),
+        ("pc register", |layout| layout.pc += 1),
+        ("key register", |layout| layout.key += 1),
+        ("program register", |layout| layout.program += 1),
+        ("cells register", |layout| layout.cells += 1),
+        ("special field role", |layout| {
+            layout.special_field = Some("specialField".into());
+        }),
+        ("special register", |layout| layout.special = Some(4)),
+        ("mask field role", |layout| {
+            layout.mask_field = Some("maskField".into());
+        }),
+    ];
+
+    for (name, mutate) in mutations {
+        let mut terminal =
+            captured_with_handler(source.script(), terminal_entry(), "terminal_handler");
+        mutate(&mut terminal.session.layout);
+
+        let error = expected_error(
+            CapturedPrefix::from_steps(vec![captured(source.script(), entry()), terminal]),
+            &format!("{name} mismatch must fail"),
+        );
+
+        assert_eq!(
+            error.to_string(),
+            "captured_prefix_layout_mismatch at seq 1",
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn captured_prefix_rejects_a_native_entry_opcode_mismatch() {
     let source = Source::try_new_captured(SOURCE).unwrap();
     let mut terminal = terminal_entry();

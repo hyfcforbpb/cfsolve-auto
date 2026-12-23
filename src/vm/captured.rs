@@ -46,6 +46,10 @@ impl<'ast> CapturedPrefix<'ast> {
                 "captured_prefix_program_mismatch at seq {seq}"
             );
             ensure!(
+                step.session.layout == first.session.layout,
+                "captured_prefix_layout_mismatch at seq {seq}"
+            );
+            ensure!(
                 pcs.insert(step.entry.position.pc),
                 "captured_prefix_duplicate_pc at seq {}: pc {}",
                 seq,
