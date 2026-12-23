@@ -292,10 +292,23 @@ impl<'ast> Run<'ast, '_> {
                     }
                     Value::Function(callable) => match name.as_str() {
                         "length" | "name" => true,
+                        "arguments" | "caller" => match &**callable {
+                            Callable::Script { function, .. } => !self
+                                .session
+                                .script
+                                .scoping
+                                .scope_flags(function.scope_id())
+                                .is_strict_mode(),
+                            _ => false,
+                        },
                         "prototype" => match &**callable {
                             Callable::Script { .. } => true,
-                            Callable::Standard(path) => CONSTRUCTORS.contains(&path.as_str()),
-                            Callable::Builtin(builtin) => CONSTRUCTORS.contains(&builtin.path()),
+                            Callable::Standard(path) => {
+                                path != "Proxy" && CONSTRUCTORS.contains(&path.as_str())
+                            }
+                            Callable::Builtin(builtin) => {
+                                builtin.path() != "Proxy" && CONSTRUCTORS.contains(&builtin.path())
+                            }
                             _ => false,
                         },
                         _ => false,
@@ -669,6 +682,7 @@ const STATIC_FUNCTIONS: &[&str] = &[
 
 #[cfg(test)]
 mod tests {
+    use oxc::ast::AstKind;
     use oxc::syntax::operator::BinaryOperator;
 
     use super::super::{Run, semantics};
@@ -710,7 +724,11 @@ mod tests {
 
     #[test]
     fn own_property_checks_array_indices_and_object_names() {
-        let parsed = ParsedScript::parse("t", "").expect("an empty script parses");
+        let parsed = ParsedScript::parse(
+            "t",
+            "function sloppy() {} function strictFn() { 'use strict'; } var arrow = () => {};",
+        )
+        .expect("function fixtures parse");
         let mut session = Session::empty(parsed.script());
         session.layout = crate::vm::session::Layout {
             pc: 0,
@@ -747,6 +765,46 @@ mod tests {
         assert!(!owns(method, Value::string("prototype")));
         let bound = Value::function(Callable::Bind(Value::Undefined));
         assert!(!owns(bound, Value::string("prototype")));
+        let sloppy = Value::function(Callable::Script {
+            name: Some("sloppy"),
+            function: parsed
+                .script()
+                .functions()
+                .find(|function| function.id.as_ref().is_some_and(|id| id.name == "sloppy"))
+                .unwrap(),
+            scope: None,
+        });
+        assert!(owns(sloppy.clone(), Value::string("arguments")));
+        assert!(owns(sloppy, Value::string("caller")));
+        let strict = Value::function(Callable::Script {
+            name: Some("strictFn"),
+            function: parsed
+                .script()
+                .functions()
+                .find(|function| function.id.as_ref().is_some_and(|id| id.name == "strictFn"))
+                .unwrap(),
+            scope: None,
+        });
+        assert!(!owns(strict.clone(), Value::string("arguments")));
+        assert!(!owns(strict, Value::string("caller")));
+        let arrow = parsed
+            .script()
+            .nodes
+            .iter()
+            .find_map(|node| AstKind::as_arrow_function_expression(node.kind()))
+            .expect("arrow fixture");
+        let arrow = Value::function(Callable::Arrow {
+            arrow,
+            this: Value::Undefined,
+            scope: None,
+        });
+        assert!(owns(arrow.clone(), Value::string("length")));
+        assert!(owns(arrow.clone(), Value::string("name")));
+        assert!(!owns(arrow.clone(), Value::string("arguments")));
+        assert!(!owns(arrow.clone(), Value::string("caller")));
+        assert!(!owns(arrow, Value::string("prototype")));
+        let proxy = Value::function(Callable::Standard("Proxy".into()));
+        assert!(!owns(proxy, Value::string("prototype")));
         assert!(owns(Value::Registers, Value::Number(0.0)));
         assert!(owns(Value::Registers, Value::Number(1.0)));
         assert!(!owns(Value::Registers, Value::Number(17.0)));
