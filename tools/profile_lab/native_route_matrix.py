@@ -246,23 +246,12 @@ def main(argv: list[str] | None = None, *, _native: object = None) -> int:
     if not 1 <= args.timeout <= 180:
         print(json.dumps({"status": "FAILED", "category": "invalid_timeout"}))
         return 2
-    try:
-        result = asyncio.run(
-            run_route(args.route, args.profile, args.timeout, _native=_native)
-        )
-    except Exception as exc:
-        result = {
-            "route": args.route,
-            "status": "FAILED",
-            "stage": "native_import",
-            "category": categorize_error(exc),
-        }
-    # The route is a fixed allowlisted key, never a runtime URL or native message.
-    serialized = json.dumps(result, sort_keys=True)
-    print(serialized)
-    if args.output is not None:
-        args.output.write_text(serialized + "\n", encoding="utf-8")
-    return 0 if result.get("status") == "CLEARED" else 1
+    print(json.dumps({
+        "status": "FAILED",
+        "category": "online_execution_disabled",
+        "stage": "offline_preflight_required",
+    }))
+    return 2
 
 
 if __name__ == "__main__":

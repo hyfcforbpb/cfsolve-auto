@@ -8,12 +8,17 @@ does not yet exist.  Dependency injection via ``_native`` and
 
 from __future__ import annotations
 
+import asyncio
 import importlib
+import hashlib
 import inspect
 import json
+import multiprocessing
 from pathlib import Path
 import re
 import sys
+import time
+import zipfile
 from typing import Any
 
 import pytest
@@ -89,6 +94,11 @@ def _fake_native(
     control_exc: Exception | None = None,
     artifacts: tuple[str, ...] = ("jsd-payload.json",),
     native_clean_frame: bool = True,
+    solve_delay: float = 0,
+    get_cleared_delay: float = 0,
+    control_delay: float = 0,
+    constructor_delay: float = 0,
+    cleanup_delay: float = 0,
 ) -> Any:
     """Build a fake native module with Browser and Options."""
     calls = {
@@ -100,6 +110,7 @@ def _fake_native(
         "browser_ids": [],
         "control_answers": "not-run",
         "solve_options": [],
+        "cleanups": 0,
     }
 
     class FakeOptions:
@@ -123,6 +134,8 @@ def _fake_native(
         @classmethod
         def from_json(cls, *args: object) -> "FakeBrowser":
             calls["constructions"] += 1
+            if constructor_delay:
+                time.sleep(constructor_delay)
             if from_json_exc is not None:
                 raise from_json_exc
             answers = args[2] if len(args) > 2 else None
@@ -137,6 +150,8 @@ def _fake_native(
         async def solve(self, url: str, *, options: object) -> Any:
             calls["control_solves" if self.is_control else "candidate_solves"] += 1
             calls["solve_options"].append(options)
+            if solve_delay:
+                await asyncio.sleep(solve_delay)
             if solve_exc is not None:
                 raise solve_exc
             if options.sink is not None:
@@ -147,6 +162,8 @@ def _fake_native(
         async def get_cleared(self, url: str, clearance: object) -> Any:
             assert not self.is_control
             calls["candidate_gets"] += 1
+            if get_cleared_delay:
+                await asyncio.sleep(get_cleared_delay)
             if get_cleared_exc is not None:
                 raise get_cleared_exc
             return get_cleared_response
@@ -156,6 +173,8 @@ def _fake_native(
         ) -> Any:
             assert self.is_control
             calls["control_gets"] += 1
+            if control_delay:
+                await asyncio.sleep(control_delay)
             if control_exc is not None:
                 raise control_exc
             if control_response is not None:
@@ -164,6 +183,11 @@ def _fake_native(
                 status=403,
                 body='<html>window._cf_chl_opt = {}</html>',
             )
+
+        async def cleanup(self) -> None:
+            if cleanup_delay:
+                await asyncio.sleep(cleanup_delay)
+            calls["cleanups"] += 1
 
     return type("FakeNative", (), {
         "Browser": FakeBrowser,
@@ -207,6 +231,54 @@ def _loader() -> tuple[dict[str, Any], dict[str, Any]]:
         },
     }
     return profile, {"reference": "test"}
+
+
+def _process_test_child(queue: Any, argv: list[str], mode: Any) -> None:
+    if isinstance(mode, dict):
+        if "payload" in mode:
+            queue.put(mode["payload"])
+            return
+        if "marker" in mode:
+            Path(mode["marker"]).write_text(mode["stage"], encoding="utf-8")
+            time.sleep(30)
+            return
+    if mode == "queued_then_crash":
+        queue.put({"exit_code": 0, "result": _process_success_result()})
+        raise SystemExit(9)
+    if mode == "valid":
+        queue.put({"exit_code": 0, "result": _process_success_result()})
+    elif mode == "offline_failure":
+        queue.put({
+            "exit_code": 2,
+            "result": {
+                "status": "FAILED",
+                "category": "offline_preflight_failed",
+                "stage": "06-first-post-loopback",
+            },
+        })
+    elif mode == "invalid":
+        queue.put({
+            "exit_code": 0,
+            "result": {"status": "CLEARED", "cookie": "secret-cookie-value"},
+        })
+    elif mode == "missing":
+        return
+    else:
+        raise AssertionError(f"unknown test mode: {mode}")
+
+
+def _process_success_result() -> dict[str, Any]:
+    return {
+        "status": "CLEARED",
+        "negative_control": "PASS",
+        "fresh_challenge_observed": True,
+        "fresh_clearance_observed": True,
+        "fresh_challenge_events": 1,
+        "fresh_clearance_events": 1,
+        "clearance_nonempty": True,
+        "normal_page": True,
+        "get_cleared_status": 200,
+    }
 
 
 # ── CLI fail-closed ─────────────────────────────────────────────────────────
@@ -787,6 +859,8 @@ class TestGetClearedDiagnostics:
         assert result["category"] == "NetworkError"
         assert result["stage"] == "get_cleared"
         assert result["transport_error_kind"] == kind
+        assert native.calls["candidate_gets"] == 1
+        assert native.calls["control_gets"] == 0
         serialized = json.dumps(result)
         assert "cf_clearance" not in serialized
         assert "secret" not in serialized
@@ -823,6 +897,168 @@ class TestGetClearedDiagnostics:
         assert result["stage"] == "get_cleared"
         assert "transport_error_kind" not in result
         assert "secret-cookie-value" not in json.dumps(result)
+
+
+class TestOverallDeadline:
+    def test_solve_candidate_and_control_share_one_budget(self) -> None:
+        canary = _import_canary()
+        native = _fake_native(
+            solve_outcome=_cleared_outcome(),
+            get_cleared_response=_ok_response(),
+            solve_delay=0.04,
+            get_cleared_delay=0.04,
+            control_delay=0.04,
+        )
+        started = time.monotonic()
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=0.1,
+        )
+        assert time.monotonic() - started < 0.2
+        assert result == {
+            "status": "FAILED",
+            "category": "overall_timeout",
+            "stage": "overall",
+        }
+        assert native.calls["candidate_solves"] == 1
+        assert native.calls["candidate_gets"] == 1
+        assert native.calls["control_gets"] <= 1
+
+    def test_constructor_is_inside_the_overall_budget(self) -> None:
+        canary = _import_canary()
+        native = _fake_native(
+            solve_outcome=_cleared_outcome(),
+            get_cleared_response=_ok_response(),
+            constructor_delay=0.08,
+        )
+        started = time.monotonic()
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=0.02,
+        )
+        assert time.monotonic() - started < 0.1
+        assert result["category"] == "overall_timeout"
+        assert result["stage"] == "overall"
+        assert native.calls["candidate_solves"] == 0
+
+    def test_cleanup_is_inside_the_overall_budget(self) -> None:
+        canary = _import_canary()
+        native = _fake_native(
+            solve_outcome=_cleared_outcome(),
+            get_cleared_response=_ok_response(),
+            cleanup_delay=0.04,
+        )
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=0.05,
+        )
+        assert result["category"] == "overall_timeout"
+        assert result["stage"] == "overall"
+        assert native.calls["cleanups"] < 2
+
+
+class TestSpawnedDeadline:
+    @pytest.mark.parametrize("stage", ["constructor", "cleanup"])
+    def test_stuck_native_stage_is_killed_by_parent_deadline(
+        self, stage: str, tmp_path: Path,
+    ) -> None:
+        canary = _import_canary()
+        runner = getattr(canary, "_run_spawned_attempt", None)
+        assert callable(runner)
+        marker = tmp_path / f"{stage}.started"
+        started = time.monotonic()
+        exit_code, result = runner(
+            [],
+            2,
+            _child_target=_process_test_child,
+            _child_mode={"stage": stage, "marker": str(marker)},
+        )
+        assert time.monotonic() - started < 6
+        assert exit_code == 2
+        assert result == {
+            "status": "FAILED",
+            "category": "overall_timeout",
+            "stage": "overall",
+        }
+        assert marker.read_text(encoding="utf-8") == stage
+        assert not multiprocessing.active_children()
+
+    def test_spawned_result_is_sanitized(self) -> None:
+        canary = _import_canary()
+        runner = getattr(canary, "_run_spawned_attempt", None)
+        assert callable(runner)
+        exit_code, result = runner(
+            [], 10, _child_target=_process_test_child, _child_mode="invalid",
+        )
+        assert exit_code == 2
+        assert result["category"] == "process_result_invalid"
+        assert "secret-cookie-value" not in json.dumps(result)
+
+    def test_spawned_valid_result_uses_bounded_queue(self) -> None:
+        canary = _import_canary()
+        runner = getattr(canary, "_run_spawned_attempt", None)
+        assert callable(runner)
+        exit_code, result = runner(
+            [], 10, _child_target=_process_test_child, _child_mode="valid",
+        )
+        assert exit_code == 0
+        assert result == _process_success_result()
+        assert not multiprocessing.active_children()
+
+    @pytest.mark.parametrize(
+        "field",
+        [
+            "status",
+            "negative_control",
+            "fresh_challenge_observed",
+            "fresh_clearance_observed",
+            "fresh_challenge_events",
+            "fresh_clearance_events",
+            "clearance_nonempty",
+            "normal_page",
+            "get_cleared_status",
+        ],
+    )
+    def test_malformed_child_success_is_rejected(self, field: str) -> None:
+        canary = _import_canary()
+        result = _process_success_result()
+        del result[field]
+        exit_code, accepted = canary._run_spawned_attempt(
+            [],
+            10,
+            _child_target=_process_test_child,
+            _child_mode={"payload": {"exit_code": 0, "result": result}},
+        )
+        assert exit_code == 2
+        assert accepted["category"] == "process_result_invalid"
+
+    def test_queued_success_followed_by_nonzero_exit_is_rejected(self) -> None:
+        canary = _import_canary()
+        exit_code, result = canary._run_spawned_attempt(
+            [], 10, _child_target=_process_test_child, _child_mode="queued_then_crash",
+        )
+        assert exit_code == 2
+        assert result["category"] == "process_result_invalid"
+
+    def test_spawned_preflight_failure_keeps_fixed_stage(self) -> None:
+        canary = _import_canary()
+        exit_code, result = canary._run_spawned_attempt(
+            [], 10, _child_target=_process_test_child, _child_mode="offline_failure",
+        )
+        assert exit_code == 2
+        assert result == {
+            "status": "FAILED",
+            "category": "offline_preflight_failed",
+            "stage": "06-first-post-loopback",
+        }
+
+    def test_spawned_missing_result_fails_closed(self) -> None:
+        canary = _import_canary()
+        runner = getattr(canary, "_run_spawned_attempt", None)
+        assert callable(runner)
+        exit_code, result = runner(
+            [], 10, _child_target=_process_test_child, _child_mode="missing",
+        )
+        assert exit_code == 2
+        assert result["category"] == "process_result_missing"
+        assert not multiprocessing.active_children()
 
 
 class TestNegativeControl:
@@ -966,6 +1202,51 @@ class TestNegativeControl:
         assert result["category"] == "clearance_empty"
         assert native.calls["candidate_gets"] == 0
         assert native.calls["control_gets"] == 0
+
+
+class TestTransportCoverage:
+    @pytest.mark.parametrize(
+        "kind",
+        ["dns", "connect", "tls", "timeout", "body", "decode", "certificate", "proxy", "other"],
+    )
+    def test_solve_transport_kind_is_sanitized_and_counted(self, kind: str) -> None:
+        canary = _import_canary()
+        error = type("NetworkError", (Exception,), {})("secret-cookie=abc123")
+        error.transport_error_kind = kind
+        native = _fake_native(solve_exc=error)
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=10,
+        )
+        assert result["category"] == "NetworkError"
+        assert result["transport_error_kind"] == kind
+        assert native.calls["candidate_solves"] == 1
+        assert native.calls["candidate_gets"] == 0
+        assert native.calls["control_gets"] == 0
+        assert "secret-cookie" not in json.dumps(result)
+
+    @pytest.mark.parametrize(
+        "kind",
+        ["dns", "connect", "tls", "timeout", "body", "decode", "certificate", "proxy", "other"],
+    )
+    def test_control_transport_kind_is_inconclusive_and_counted(self, kind: str) -> None:
+        canary = _import_canary()
+        error = type("NetworkError", (Exception,), {})("secret-cookie=abc123")
+        error.transport_error_kind = kind
+        native = _fake_native(
+            solve_outcome=_cleared_outcome(),
+            get_cleared_response=_ok_response(),
+            control_exc=error,
+        )
+        result = canary.run_canary(
+            _native=native, _profile_loader=_loader, timeout=10,
+        )
+        assert result["negative_control"] == "INCONCLUSIVE"
+        assert result["transport_error_kind"] == kind
+        assert native.calls["candidate_solves"] == 1
+        assert native.calls["candidate_gets"] == 1
+        assert native.calls["control_gets"] == 1
+        assert native.calls["control_solves"] == 0
+        assert "secret-cookie" not in json.dumps(result)
 
 
 # ── install_shapes in failure output ────────────────────────────────────────
@@ -1138,50 +1419,287 @@ def _offline_documents() -> dict[str, dict[str, Any]]:
     sha = "a" * 40
     digest = "b" * 64
 
-    def document(name: str, **fields: Any) -> dict[str, Any]:
-        return {"source_sha": sha, "status": "PASS", **fields}
+    def document(**fields: Any) -> dict[str, Any]:
+        identity = {
+            "route": "/resources/js-protected",
+            "head_sha": sha,
+            "source_sha": sha,
+            "source_sha256": "3" * 64,
+            "program_sha256": "4" * 64,
+            "capture_sha256": "5" * 64,
+            "oracle_sha256": "6" * 64,
+            "native_build_sha256": "2" * 64,
+            "native_runner_sha256": "2" * 64,
+            "full_ci_run_id": 51235736514,
+            "full_ci_sha": sha,
+            "profile_sha256": digest,
+            "wheel_sha256": "1" * 64,
+        }
+        return {**identity, "status": "PASS", **fields}
 
+    def oracle_step(
+        seq: int,
+        entry: tuple[int, int],
+        decoder: tuple[int, int],
+        opcode: int,
+        next_state: tuple[int | None, int],
+    ) -> dict[str, Any]:
+        return {
+            "seq": seq,
+            "entry": {"pc": entry[0], "inputKey": entry[1]},
+            "decoderPost": {"pc": decoder[0], "inputKey": decoder[1]},
+            "opcode": opcode,
+            "next": {"pc": next_state[0], "inputKey": next_state[1]},
+            "captured": True,
+        }
+
+    oracle_steps = [
+        oracle_step(0, (0, 211), (1, 2), 182, (5, 2)),
+        oracle_step(1, (5, 2), (6, 95), 182, (10, 95)),
+        oracle_step(2, (10, 95), (11, 230), 182, (15, 230)),
+        oracle_step(3, (15, 230), (16, 203), 182, (20, 203)),
+        oracle_step(4, (20, 203), (21, 106), 182, (25, 106)),
+        oracle_step(5, (25, 106), (26, 23), 182, (30, 23)),
+        oracle_step(6, (30, 23), (31, 142), 182, (35, 142)),
+        oracle_step(7, (35, 142), (36, 67), 182, (40, 67)),
+        oracle_step(8, (40, 67), (41, 82), 182, (45, 82)),
+        oracle_step(9, (45, 82), (46, 79), 182, (50, 79)),
+        oracle_step(10, (50, 79), (56, 255), 151, (125, 255)),
+        oracle_step(11, (125, 255), (126, 238), 238, (128, 238)),
+        oracle_step(12, (128, 238), (37661, 211), 182, (None, 211)),
+    ]
+    states = [
+        {
+            "pc": step["entry"]["pc"],
+            "input_key": step["entry"]["inputKey"],
+            "decoder_pc": step["decoderPost"]["pc"],
+            "decoder_input_key": step["decoderPost"]["inputKey"],
+            "opcode": step["opcode"],
+            "normal_next_pc": step["next"]["pc"],
+            "normal_next_input_key": step["next"]["inputKey"],
+            "continuation": "Return" if step["next"]["pc"] is None else "Next",
+        }
+        for step in oracle_steps
+    ]
+    entries = [
+        {
+            "seq": seq,
+            "captured": captured,
+            "native": dict(captured),
+            "next_total": 1,
+            "next_truncated": False,
+            "outcome": "proof",
+        }
+        for seq, captured in enumerate(states)
+    ]
+    probe_names = (
+        "zero", "ramp", "alternate", "repeated_zero",
+        "independent_zero", "independent_alternate",
+    )
+    probes = [
+        {
+            "name": name,
+            "input_bytes": 32,
+            "output_bytes": 32,
+            "output_sha256": digest,
+            "xor_consistent": True,
+            "deterministic": True,
+            "independent_instance": name.startswith("independent_"),
+        }
+        for name in probe_names
+    ]
+    codec_names = (
+        "json", "deflate", "framing", "padding", "key",
+        "rsa", "encrypted_frame", "base64", "raw_envelope",
+    )
+    vectors = [
+        {"name": name, "native_sha256": digest, "independent_sha256": digest}
+        for name in codec_names
+    ]
+    def case(
+        name: str,
+        status: str,
+        stage: str,
+        exit_code: int = 1,
+        *,
+        candidate_solves: int = 1,
+        candidate_gets: int = 0,
+        control_gets: int = 0,
+        control_solves: int = 0,
+        transport_kind: str = "none",
+        negative_control: str = "NOT_RUN",
+    ) -> dict[str, Any]:
+        return {
+            "name": name,
+            "status": status,
+            "stage": stage,
+            "exit_code": exit_code,
+            "candidate_solves": candidate_solves,
+            "candidate_gets": candidate_gets,
+            "control_gets": control_gets,
+            "control_solves": control_solves,
+            "transport_kind": transport_kind,
+            "negative_control": negative_control,
+            "sanitized": True,
+        }
+
+    cases = [
+        case("missing_challenge", "NO_CURRENT_CHALLENGE", "fresh_challenge"),
+        case("missing_freshness", "NO_CURRENT_CLEARANCE", "fresh_clearance"),
+        case("wrong_event", "NO_CURRENT_CHALLENGE", "fresh_challenge"),
+        case("stale_cookie", "NO_CURRENT_CHALLENGE", "fresh_challenge"),
+        case("blank_cookie", "FAILED", "clearance_empty"),
+        case("wrong_cookie", "FAILED", "clearance_empty"),
+        case("non_2xx", "FAILED", "get_cleared", candidate_gets=1),
+        case("redirect", "FAILED", "get_cleared", candidate_gets=1),
+        case("cross_origin", "FAILED", "get_cleared", candidate_gets=1),
+        case("empty_body", "FAILED", "get_cleared", candidate_gets=1),
+        case("challenge_markers", "FAILED", "get_cleared", candidate_gets=1),
+        case("accepted_control", "FAILED", "negative_control", candidate_gets=1, control_gets=1, negative_control="FAIL"),
+        case("error_control", "FAILED", "negative_control", candidate_gets=1, control_gets=1, transport_kind="connect", negative_control="INCONCLUSIVE"),
+        case("timeout_control", "FAILED", "negative_control_timeout", candidate_gets=1, control_gets=1, negative_control="INCONCLUSIVE"),
+        case("absent_negative_control", "FAILED", "negative_control_unavailable", candidate_gets=1, negative_control="INCONCLUSIVE"),
+        case("wrong_wire", "FAILED", "06-first-post-loopback", 2, candidate_solves=0),
+        case("secret_diagnostics", "FAILED", "unclassified"),
+        case("success", "CLEARED", "accepted", 0, candidate_gets=1, control_gets=1, negative_control="PASS"),
+    ]
+    for boundary, stage in (
+        ("solve", "unclassified"), ("get", "get_cleared"), ("control", "negative_control"),
+    ):
+        for kind in ("dns", "connect", "tls", "timeout", "body", "decode", "certificate", "proxy", "other"):
+            cases.append(case(
+                f"{boundary}_transport_{kind}",
+                "FAILED",
+                stage,
+                candidate_gets=int(boundary != "solve"),
+                control_gets=int(boundary == "control"),
+                transport_kind=kind,
+                negative_control="INCONCLUSIVE" if boundary == "control" else "NOT_RUN",
+            ))
     return {
         "00-final-evidence-manifest.json": document(
-            "00", clean_tree=True, reviewed=True,
-            full_ci_conclusion="success", full_ci_sha=sha,
+            clean_tree=True,
+            reviewed=True,
+            full_ci_conclusion="success",
+            prefix_steps=13,
+            program_bytes=4096,
+            program_fnv1a64=123456789,
         ),
         "01-captured-prefix.json": document(
-            "01", prefix_status="full_match", differential_verdict="MATCH",
-            matched=13, total=13, fallback=False, continuous=False,
+            prefix_status="full_match",
+            differential_verdict="MATCH",
+            matched=13,
+            total=13,
+            fallback=False,
+            continuous=False,
+            unfollowed=0,
+            throwing=0,
+            failures=0,
+            static_fallbacks=0,
+            entries=entries,
+            oracle_steps=oracle_steps,
         ),
         "02-captured-listing.json": document(
-            "02", full_listing_ready=True, failures_total=0,
-            past_end=0, undecoded=0, no_handler=0, faults=0,
-            too_many_paths=0, depth_limited=0,
+            full_listing_ready=True,
+            failures_total=0,
+            past_end=0,
+            undecoded=0,
+            no_handler=0,
+            faults=0,
+            too_many_paths=0,
+            depth_limited=0,
+            unfollowed=0,
+            throwing=0,
+            static_find_calls=0,
+            static_machine_calls=0,
+            static_entry_retries=0,
+            root_pc=0,
+            root_input_key=211,
+            root_opcode=182,
+            initialization_instructions=13,
         ),
         "03-captured-installation.json": document(
-            "03", built_target=True, prepared_session=True, probe_evidence=True,
+            built_target=True,
+            prepared_session=True,
+            factory_binding_count=1,
+            factory_source_sha256="b" * 64,
+            call_result_sha256="c" * 64,
+            target_sink_sha256="d" * 64,
+            probe_contract=probes,
+            same_instance_deterministic=True,
+            independent_instance_deterministic=True,
+            zero_probe_halves_equal=True,
+            secret_bytes=16,
+            bounded_factory_execution=True,
+            static_fallbacks=0,
+            program_bytes=4096,
+            program_fnv1a64=123456789,
         ),
         "04-payload-codec.json": document(
-            "04", payload_match=True, codec_match=True, fresh_seed=True,
-            origin="Page", stage="Orchestrator", wire="Raw",
+            ordered_field_count=4,
+            ordered_fields_sha256="a" * 64,
+            oracle_ordered_fields_sha256="a" * 64,
+            evaluated_values_sha256="b" * 64,
+            oracle_evaluated_values_sha256="b" * 64,
+            write_order_sha256="c" * 64,
+            oracle_write_order_sha256="c" * 64,
+            codec_vectors=vectors,
+            fresh_seed=True,
+            send_anchor_bound=True,
+            origin="Page",
+            stage="Orchestrator",
+            wire="Raw",
+            raw_envelope_sha256="7" * 64,
         ),
         "05-safari-clean-frame.json": document(
-            "05-clean", inline=True, headless_provenance=True,
-            schema_valid=True, profile_digest=digest,
+            inline=True,
+            headless_provenance=True,
+            schema_valid=True,
+            profile_digest=digest,
+            capture_mode="headless",
+            window_root=True,
+            navigator_root=True,
+            document_root=True,
+            cookie_placeholder=True,
+            path_to_typed_values=True,
         ),
         "05-safari-profile-preflight.json": document(
-            "05-preflight", has_jsd_clean_frame=True,
-            packaged_profile_digest_matches=True, native_only=True,
+            has_jsd_clean_frame=True,
+            packaged_profile_digest_matches=True,
+            native_only=True,
             profile_digest=digest,
+            native_build_sha256="2" * 64,
+            native_runner_sha256="2" * 64,
+            wheel_sha256="1" * 64,
         ),
         "06-first-post-loopback.json": document(
-            "06", request_count=1, retry_count=0,
-            origin="Page", stage="Orchestrator", wire="Raw",
-            content_type="application/octet-stream", response_status=200,
-            content_length_matches=True, body_digest_matches=True,
-            response_decode_match=True,
+            request_count=1,
+            retry_count=0,
+            origin="Page",
+            stage="Orchestrator",
+            wire="Raw",
+            content_type="application/octet-stream",
+            response_status=200,
+            content_length=1024,
+            body_bytes=1024,
+            body_sha256="7" * 64,
+            expected_body_sha256="7" * 64,
+            response_program_sha256="9" * 64,
+            expected_response_program_sha256="9" * 64,
+            origin_header="same-origin",
+            referer_header="page",
+            cf_chl_header="present-redacted",
+            header_order="orchestrator_raw_post",
         ),
         "07-acceptance-offline.json": document(
-            "07", stale_cookie_rejected=True, missing_freshness_rejected=True,
-            wrong_wire_encoding_rejected=True, absent_negative_control_rejected=True,
+            stale_cookie_rejected=True,
+            missing_freshness_rejected=True,
+            wrong_wire_encoding_rejected=True,
+            absent_negative_control_rejected=True,
             all_predicates=True,
+            failed_tests=0,
+            tests_passed=166,
+            cases=cases,
         ),
     }
 
@@ -1197,6 +1715,17 @@ def _offline_validator(canary: Any) -> Any:
     validator = getattr(canary, "validate_offline_evidence", None)
     assert callable(validator)
     return validator
+
+
+def _runtime_document() -> dict[str, Any]:
+    return {
+        "head_sha": "a" * 40,
+        "clean_tree": True,
+        "native_build_sha256": "2" * 64,
+        "native_runner_sha256": "2" * 64,
+        "native_wheel_sha256": "1" * 64,
+        "profile_sha256": "b" * 64,
+    }
 
 
 class TestOfflineEvidencePreflight:
@@ -1218,6 +1747,72 @@ class TestOfflineEvidencePreflight:
         result = validator(tmp_path, expected_source_sha="c" * 40)
         assert result["status"] == "FAILED"
         assert result["stage"] == "source_identity"
+
+    def test_runtime_binds_checkout_cleanliness_native_wheel_and_profile(
+        self, tmp_path: Path,
+    ) -> None:
+        canary = _import_canary()
+        _write_offline_bundle(tmp_path, _offline_documents())
+        validator = _offline_validator(canary)
+        assert "runtime" in inspect.signature(validator).parameters
+        assert validator(tmp_path, runtime=_runtime_document())["status"] == "PASS"
+
+        for field, value, stage in (
+            ("head_sha", "c" * 40, "source_identity"),
+            ("clean_tree", False, "source_identity"),
+            ("native_build_sha256", "9" * 64, "native_identity"),
+            ("native_runner_sha256", "9" * 64, "native_identity"),
+            ("native_wheel_sha256", "9" * 64, "native_identity"),
+            ("profile_sha256", "9" * 64, "native_identity"),
+        ):
+            runtime = _runtime_document()
+            runtime[field] = value
+            result = validator(tmp_path, runtime=runtime)
+            assert result["status"] == "FAILED"
+            assert result["stage"] == stage
+
+    def test_wheel_runtime_identity_compares_installed_and_packaged_bytes(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ) -> None:
+        canary = _import_canary()
+        collector = getattr(canary, "_collect_runtime_identity", None)
+        assert callable(collector)
+        package = tmp_path / "site" / "cfsolve_auto_native"
+        package.mkdir(parents=True)
+        profile = b'{"profile":"reviewed"}'
+        binary = b"native-binary"
+        (package / "__init__.py").write_bytes(b"")
+        (package / "_native.pyd").write_bytes(binary)
+        (package / "profiles").mkdir()
+        (package / "profiles" / "safari-26-ios.json").write_bytes(profile)
+        wheel = tmp_path / "native.whl"
+        with zipfile.ZipFile(wheel, "w") as archive:
+            archive.writestr("cfsolve_auto_native/_native.pyd", binary)
+            archive.writestr("cfsolve_auto_native/profiles/safari-26-ios.json", profile)
+        native = type("Native", (), {"__file__": str(package / "__init__.py")})
+        monkeypatch.setitem(
+            sys.modules,
+            "cfsolve_auto_native._native",
+            type("Extension", (), {"__file__": str(package / "_native.pyd")}),
+        )
+        monkeypatch.setattr(
+            canary,
+            "_checkout_identity",
+            lambda: {"head_sha": "a" * 40, "clean_tree": True},
+        )
+        runtime = collector(native, wheel)
+        assert runtime == {
+            "head_sha": "a" * 40,
+            "clean_tree": True,
+            "native_build_sha256": hashlib.sha256(binary).hexdigest(),
+            "native_runner_sha256": hashlib.sha256(binary).hexdigest(),
+            "native_wheel_sha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
+            "profile_sha256": hashlib.sha256(profile).hexdigest(),
+        }
+
+        (package / "profiles" / "safari-26-ios.json").write_bytes(b"{}")
+        with pytest.raises(ValueError, match="profile"):
+            collector(native, wheel)
 
     @pytest.mark.parametrize(
         ("name", "expected_stage"),
@@ -1284,11 +1879,13 @@ class TestOfflineEvidencePreflight:
         self, tmp_path: Path,
     ) -> None:
         canary = _import_canary()
-        for predicate in (
-            "content_length_matches", "body_digest_matches", "response_decode_match",
+        for field in (
+            "content_length", "body_sha256", "response_program_sha256",
         ):
             documents = _offline_documents()
-            documents["06-first-post-loopback.json"][predicate] = False
+            documents["06-first-post-loopback.json"][field] = (
+                999 if field == "content_length" else "a" * 64
+            )
             _write_offline_bundle(tmp_path, documents)
             result = _offline_validator(canary)(tmp_path)
             assert result["status"] == "FAILED"
@@ -1312,8 +1909,292 @@ class TestOfflineEvidencePreflight:
         assert result["status"] == "FAILED"
         assert result["stage"] == name.removesuffix(".json")
 
+    def test_manifest_declares_the_exact_full_chain_size(self, tmp_path: Path) -> None:
+        canary = _import_canary()
+        documents = _offline_documents()
+        documents["00-final-evidence-manifest.json"]["prefix_steps"] = 1
+        _write_offline_bundle(tmp_path, documents)
+        result = _offline_validator(canary)(tmp_path)
+        assert result["status"] == "FAILED"
+        assert result["stage"] == "01-captured-prefix"
+
+        documents = _offline_documents()
+        documents["01-captured-prefix.json"]["entries"].pop()
+        _write_offline_bundle(tmp_path, documents)
+        result = _offline_validator(canary)(tmp_path)
+        assert result["status"] == "FAILED"
+        assert result["stage"] == "01-captured-prefix"
+
+    @pytest.mark.parametrize(
+        ("side", "field"),
+        [
+            ("native", "pc"),
+            ("native", "input_key"),
+            ("native", "opcode"),
+            ("native", "normal_next_pc"),
+            ("native", "normal_next_input_key"),
+            ("native", "continuation"),
+            ("captured", "normal_next_pc"),
+        ],
+    )
+    def test_every_prefix_entry_and_continuation_comparison_is_literal(
+        self, side: str, field: str, tmp_path: Path,
+    ) -> None:
+        canary = _import_canary()
+        documents = _offline_documents()
+        entry = documents["01-captured-prefix.json"]["entries"][0]
+        entry[side][field] = (
+            "Throw" if field == "continuation" else 999
+        )
+        _write_offline_bundle(tmp_path, documents)
+        result = _offline_validator(canary)(tmp_path)
+        assert result["status"] == "FAILED"
+        assert result["stage"] == "01-captured-prefix"
+
+    @pytest.mark.parametrize(
+        ("name", "field"),
+        [
+            ("01-captured-prefix.json", "unfollowed"),
+            ("01-captured-prefix.json", "throwing"),
+            ("01-captured-prefix.json", "failures"),
+            ("01-captured-prefix.json", "static_fallbacks"),
+            ("02-captured-listing.json", "static_find_calls"),
+            ("02-captured-listing.json", "static_machine_calls"),
+            ("02-captured-listing.json", "static_entry_retries"),
+            ("03-captured-installation.json", "static_fallbacks"),
+        ],
+    )
+    def test_failures_throws_and_static_fallbacks_are_zero(
+        self, name: str, field: str, tmp_path: Path,
+    ) -> None:
+        canary = _import_canary()
+        documents = _offline_documents()
+        documents[name][field] = 1
+        _write_offline_bundle(tmp_path, documents)
+        result = _offline_validator(canary)(tmp_path)
+        assert result["status"] == "FAILED"
+        assert result["stage"] == name.removesuffix(".json")
+
+    def test_manifest_requires_ci_and_all_native_oracle_identities(
+        self, tmp_path: Path,
+    ) -> None:
+        canary = _import_canary()
+        for field in (
+            "full_ci_run_id",
+            "native_build_sha256",
+            "native_runner_sha256",
+            "source_sha256",
+            "program_sha256",
+            "capture_sha256",
+            "oracle_sha256",
+        ):
+            documents = _offline_documents()
+            del documents["00-final-evidence-manifest.json"][field]
+            _write_offline_bundle(tmp_path, documents)
+            result = _offline_validator(canary)(tmp_path)
+            assert result["status"] == "FAILED"
+            assert result["stage"] == "00-final-evidence-manifest"
+
+    def test_factory_probe_contract_is_complete_and_bounded(self, tmp_path: Path) -> None:
+        canary = _import_canary()
+        documents = _offline_documents()
+        documents["03-captured-installation.json"]["probe_contract"].pop()
+        _write_offline_bundle(tmp_path, documents)
+        result = _offline_validator(canary)(tmp_path)
+        assert result["status"] == "FAILED"
+        assert result["stage"] == "03-captured-installation"
+
+        documents = _offline_documents()
+        documents["03-captured-installation.json"]["probe_contract"][1]["input_bytes"] = 16
+        documents["03-captured-installation.json"]["secret_bytes"] = 32
+        _write_offline_bundle(tmp_path, documents)
+        result = _offline_validator(canary)(tmp_path)
+        assert result["status"] == "FAILED"
+        assert result["stage"] == "03-captured-installation"
+
+    def test_payload_loopback_digests_and_headers_must_cross_match(
+        self, tmp_path: Path,
+    ) -> None:
+        canary = _import_canary()
+        documents = _offline_documents()
+        documents["04-payload-codec.json"]["raw_envelope_sha256"] = "a" * 64
+        _write_offline_bundle(tmp_path, documents)
+        result = _offline_validator(canary)(tmp_path)
+        assert result["status"] == "FAILED"
+        assert result["stage"] == "06-first-post-loopback"
+
+        for field in (
+            "origin_header", "referer_header", "cf_chl_header", "header_order",
+        ):
+            documents = _offline_documents()
+            documents["06-first-post-loopback.json"][field] = "unexpected"
+            _write_offline_bundle(tmp_path, documents)
+            result = _offline_validator(canary)(tmp_path)
+            assert result["status"] == "FAILED"
+            assert result["stage"] == "06-first-post-loopback"
+
+    def test_codec_vector_and_listing_root_use_independent_values(
+        self, tmp_path: Path,
+    ) -> None:
+        canary = _import_canary()
+        documents = _offline_documents()
+        documents["04-payload-codec.json"]["codec_vectors"][0]["independent_sha256"] = "a" * 64
+        _write_offline_bundle(tmp_path, documents)
+        result = _offline_validator(canary)(tmp_path)
+        assert result["status"] == "FAILED"
+        assert result["stage"] == "04-payload-codec"
+
+        documents = _offline_documents()
+        documents["02-captured-listing.json"]["root_opcode"] = 999
+        _write_offline_bundle(tmp_path, documents)
+        result = _offline_validator(canary)(tmp_path)
+        assert result["status"] == "FAILED"
+        assert result["stage"] == "02-captured-listing"
+
+    def test_extra_keys_and_recursive_secret_content_are_rejected(
+        self, tmp_path: Path,
+    ) -> None:
+        canary = _import_canary()
+        documents = _offline_documents()
+        documents["07-acceptance-offline.json"]["unexpected"] = "harmless"
+        _write_offline_bundle(tmp_path, documents)
+        result = _offline_validator(canary)(tmp_path)
+        assert result["status"] == "FAILED"
+        assert result["stage"] == "07-acceptance-offline"
+
+        documents = _offline_documents()
+        entry = documents["01-captured-prefix.json"]["entries"][0]
+        entry["captured"]["raw_cookie"] = "cf_clearance=secret"
+        _write_offline_bundle(tmp_path, documents)
+        result = _offline_validator(canary)(tmp_path)
+        assert result["status"] == "FAILED"
+        assert result["stage"] == "01-captured-prefix"
+
+        documents = _offline_documents()
+        documents["07-acceptance-offline.json"]["cases"][0]["status"] = (
+            "FAILED cf_clearance=secret"
+        )
+        _write_offline_bundle(tmp_path, documents)
+        result = _offline_validator(canary)(tmp_path)
+        assert result["status"] == "FAILED"
+        assert result["stage"] == "07-acceptance-offline"
+
+    def test_duplicate_json_keys_are_ambiguous_and_rejected(
+        self, tmp_path: Path,
+    ) -> None:
+        canary = _import_canary()
+        documents = _offline_documents()
+        _write_offline_bundle(tmp_path, documents)
+        target = tmp_path / "01-captured-prefix.json"
+        text = target.read_text(encoding="utf-8")
+        target.write_text(text.replace('"matched": 13', '"matched": 13, "matched": 13'))
+        result = _offline_validator(canary)(tmp_path)
+        assert result["status"] == "FAILED"
+        assert result["stage"] == "01-captured-prefix"
+
+    def test_one_entry_terminal_cannot_replace_the_independent_oracle_chain(
+        self, tmp_path: Path,
+    ) -> None:
+        canary = _import_canary()
+        documents = _offline_documents()
+        manifest = documents["00-final-evidence-manifest.json"]
+        prefix = documents["01-captured-prefix.json"]
+        manifest["prefix_steps"] = 1
+        prefix["matched"] = prefix["total"] = 1
+        prefix["entries"] = prefix["entries"][-1:]
+        prefix["oracle_steps"] = prefix["oracle_steps"][-1:]
+        prefix["entries"][0]["seq"] = prefix["oracle_steps"][0]["seq"] = 0
+        root = prefix["entries"][0]["captured"]
+        listing = documents["02-captured-listing.json"]
+        listing["root_pc"] = root["pc"]
+        listing["root_input_key"] = root["input_key"]
+        listing["root_opcode"] = root["opcode"]
+        listing["initialization_instructions"] = 1
+        _write_offline_bundle(tmp_path, documents)
+        result = _offline_validator(canary)(tmp_path)
+        assert result["status"] == "FAILED"
+        assert result["stage"] == "01-captured-prefix"
+
+    @pytest.mark.parametrize(
+        ("name", "field"),
+        [
+            ("01-captured-prefix.json", "route"),
+            ("02-captured-listing.json", "oracle_sha256"),
+            ("03-captured-installation.json", "native_runner_sha256"),
+            ("04-payload-codec.json", "full_ci_run_id"),
+            ("05-safari-clean-frame.json", "profile_sha256"),
+            ("06-first-post-loopback.json", "wheel_sha256"),
+            ("07-acceptance-offline.json", "head_sha"),
+        ],
+    )
+    def test_each_artifact_rechecks_manifest_identity(
+        self, name: str, field: str, tmp_path: Path,
+    ) -> None:
+        canary = _import_canary()
+        documents = _offline_documents()
+        documents[name][field] = (
+            "c" * 40 if field == "head_sha" else "9" * 64
+        ) if field != "route" and field != "full_ci_run_id" else (
+            "/resources/public" if field == "route" else 1
+        )
+        _write_offline_bundle(tmp_path, documents)
+        result = _offline_validator(canary)(tmp_path)
+        assert result["status"] == "FAILED"
+        assert result["stage"] == name.removesuffix(".json")
+
+    def test_g6_evidence_covers_every_response_control_and_transport_branch(
+        self, tmp_path: Path,
+    ) -> None:
+        canary = _import_canary()
+        documents = _offline_documents()
+        cases = documents["07-acceptance-offline.json"]["cases"]
+        names = {case["name"] for case in cases}
+        required = {
+            "missing_challenge", "missing_freshness", "wrong_event", "stale_cookie",
+            "blank_cookie", "wrong_cookie", "non_2xx", "redirect", "cross_origin",
+            "empty_body", "challenge_markers", "accepted_control", "error_control",
+            "timeout_control", "absent_negative_control", "wrong_wire",
+            "secret_diagnostics", "success",
+        }
+        for boundary in ("solve", "get", "control"):
+            for kind in ("dns", "connect", "tls", "timeout", "body", "decode", "certificate", "proxy", "other"):
+                required.add(f"{boundary}_transport_{kind}")
+        assert names == required
+
+        cases[:] = [case for case in cases if case["name"] != "control_transport_proxy"]
+        _write_offline_bundle(tmp_path, documents)
+        result = _offline_validator(canary)(tmp_path)
+        assert result["status"] == "FAILED"
+        assert result["stage"] == "07-acceptance-offline"
+
 
 class TestCliExecute:
+    def test_real_execute_uses_spawn_supervisor(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        canary = _import_canary()
+        calls: list[tuple[list[str], float]] = []
+
+        def supervise(argv: list[str], timeout: float) -> tuple[int, dict[str, Any]]:
+            calls.append((argv, timeout))
+            return 0, {"status": "CLEARED", "negative_control": "PASS"}
+
+        monkeypatch.setattr(canary, "_run_spawned_attempt", supervise)
+        rc = canary.main([
+            "--execute",
+            "--offline-evidence-dir", "evidence",
+            "--source-sha", "a" * 40,
+            "--native-wheel", "native.whl",
+        ])
+        assert rc == 0
+        assert calls == [([
+            "--execute",
+            "--offline-evidence-dir", "evidence",
+            "--source-sha", "a" * 40,
+            "--native-wheel", "native.whl",
+        ], 120)]
+        assert json.loads(capsys.readouterr().out)["status"] == "CLEARED"
+
     def test_execute_cleared_returns_0(self, capsys: pytest.CaptureFixture[str]) -> None:
         canary = _import_canary()
         native = _fake_native(
@@ -1382,6 +2263,7 @@ class TestCliExecute:
             ],
             _native=native,
             _profile_loader=_loader,
+            _runtime_identity=lambda *_: _runtime_document(),
         )
         assert rc == 2
         result = json.loads(capsys.readouterr().out)
@@ -1406,6 +2288,7 @@ class TestCliExecute:
             ],
             _native=native,
             _profile_loader=_loader,
+            _runtime_identity=lambda *_: _runtime_document(),
         )
         assert rc == 2
         result = json.loads(capsys.readouterr().out)
@@ -1429,9 +2312,37 @@ class TestCliExecute:
             ],
             _native=native,
             _profile_loader=_loader,
+            _runtime_identity=lambda *_: _runtime_document(),
         )
         assert rc == 0
         assert json.loads(capsys.readouterr().out)["status"] == "CLEARED"
+
+    def test_dirty_executing_checkout_stops_before_browser(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        canary = _import_canary()
+        assert "_runtime_identity" in inspect.signature(canary.main).parameters
+        _write_offline_bundle(tmp_path, _offline_documents())
+        native = _fake_native(
+            solve_outcome=_cleared_outcome(),
+            get_cleared_response=_ok_response(),
+        )
+        runtime = _runtime_document()
+        runtime["clean_tree"] = False
+        rc = canary.main(
+            [
+                "--execute",
+                "--offline-evidence-dir", str(tmp_path),
+                "--source-sha", "a" * 40,
+            ],
+            _native=native,
+            _profile_loader=_loader,
+            _runtime_identity=lambda *_: runtime,
+        )
+        assert rc == 2
+        result = json.loads(capsys.readouterr().out)
+        assert result["stage"] == "source_identity"
+        assert native.calls["constructions"] == 0
 
 
 # ── Workflow file gates ─────────────────────────────────────────────────────

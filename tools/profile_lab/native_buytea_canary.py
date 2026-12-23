@@ -11,9 +11,17 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
+import hashlib
+import io
 import json
+import multiprocessing
+import queue as queue_module
 import re
+import subprocess
 import sys
+import time
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -117,6 +125,11 @@ SAFE_CATEGORIES = NATIVE_CATEGORIES | frozenset({
     "clearance_empty",
     "get_cleared_failed",
     "get_cleared_timeout",
+    "overall_timeout",
+    "offline_preflight_failed",
+    "process_result_invalid",
+    "process_result_missing",
+    "process_child_error",
     "negative_control_unavailable",
     "negative_control_timeout",
     "negative_control_accepted",
@@ -456,149 +469,536 @@ def _offline_failure(filename: str) -> dict[str, Any]:
     return {"status": "FAILED", "stage": filename.removesuffix(".json")}
 
 
-def _fields_match(document: dict[str, Any], **fields: Any) -> bool:
-    for key, expected in fields.items():
-        value = document.get(key)
-        if isinstance(expected, bool):
-            if value is not expected:
-                return False
-        elif type(expected) is int:
-            if type(value) is not int or value != expected:
-                return False
-        elif value != expected:
-            return False
-    return True
+_INT = ("integer",)
+_NONNEGATIVE = ("nonnegative",)
+_NULLABLE_NONNEGATIVE = ("nullable_nonnegative",)
+_POSITIVE = ("positive",)
+_SHA256 = ("sha256",)
+_CONTINUATION = ("continuation",)
+
+_STATE_SCHEMA = {
+    "pc": _INT,
+    "input_key": _INT,
+    "decoder_pc": _INT,
+    "decoder_input_key": _INT,
+    "opcode": _INT,
+    "normal_next_pc": _NULLABLE_NONNEGATIVE,
+    "normal_next_input_key": _INT,
+    "continuation": _CONTINUATION,
+}
+_ENTRY_SCHEMA = {
+    "seq": _NONNEGATIVE,
+    "captured": _STATE_SCHEMA,
+    "native": _STATE_SCHEMA,
+    "next_total": 1,
+    "next_truncated": False,
+    "outcome": "proof",
+}
+_ORACLE_POSITION_SCHEMA = {"pc": _NONNEGATIVE, "inputKey": _NONNEGATIVE}
+_ORACLE_NEXT_SCHEMA = {"pc": _NULLABLE_NONNEGATIVE, "inputKey": _NONNEGATIVE}
+_ORACLE_STEP_SCHEMA = {
+    "seq": _NONNEGATIVE,
+    "entry": _ORACLE_POSITION_SCHEMA,
+    "decoderPost": _ORACLE_POSITION_SCHEMA,
+    "opcode": _NONNEGATIVE,
+    "next": _ORACLE_NEXT_SCHEMA,
+    "captured": True,
+}
+_PROBE_SCHEMA = {
+    "name": "probe",
+    "input_bytes": 32,
+    "output_bytes": 32,
+    "output_sha256": _SHA256,
+    "xor_consistent": True,
+    "deterministic": True,
+    "independent_instance": ("boolean",),
+}
+_CODEC_SCHEMA = {
+    "name": "codec",
+    "native_sha256": _SHA256,
+    "independent_sha256": _SHA256,
+}
+_CASE_SCHEMA = {
+    "name": "case",
+    "status": "status",
+    "stage": "stage",
+    "exit_code": _NONNEGATIVE,
+    "candidate_solves": _NONNEGATIVE,
+    "candidate_gets": _NONNEGATIVE,
+    "control_gets": _NONNEGATIVE,
+    "control_solves": _NONNEGATIVE,
+    "transport_kind": "transport_kind",
+    "negative_control": "negative_control",
+    "sanitized": True,
+}
+
+_IDENTITY_SCHEMA = {
+    "route": "/resources/js-protected",
+    "head_sha": ("git_sha",),
+    "source_sha": ("git_sha",),
+    "source_sha256": _SHA256,
+    "program_sha256": _SHA256,
+    "capture_sha256": _SHA256,
+    "oracle_sha256": _SHA256,
+    "native_build_sha256": _SHA256,
+    "native_runner_sha256": _SHA256,
+    "full_ci_run_id": _POSITIVE,
+    "full_ci_sha": ("git_sha",),
+    "profile_sha256": _SHA256,
+    "wheel_sha256": _SHA256,
+}
+_IDENTITY_FIELDS = frozenset(_IDENTITY_SCHEMA)
+
+
+def _document_schema(fields: dict[str, Any]) -> dict[str, Any]:
+    return {**_IDENTITY_SCHEMA, "status": "PASS", **fields}
+
+
+_DOCUMENT_SCHEMAS = {
+    "00-final-evidence-manifest.json": _document_schema({
+        "clean_tree": True,
+        "reviewed": True,
+        "full_ci_conclusion": "success",
+        "prefix_steps": _POSITIVE,
+        "program_bytes": _POSITIVE,
+        "program_fnv1a64": _NONNEGATIVE,
+    }),
+    "01-captured-prefix.json": _document_schema({
+        "prefix_status": "full_match",
+        "differential_verdict": "MATCH",
+        "matched": _POSITIVE,
+        "total": _POSITIVE,
+        "fallback": False,
+        "continuous": False,
+        "unfollowed": 0,
+        "throwing": 0,
+        "failures": 0,
+        "static_fallbacks": 0,
+        "entries": [_ENTRY_SCHEMA],
+        "oracle_steps": [_ORACLE_STEP_SCHEMA],
+    }),
+    "02-captured-listing.json": _document_schema({
+        "full_listing_ready": True,
+        "failures_total": 0,
+        "past_end": 0,
+        "undecoded": 0,
+        "no_handler": 0,
+        "faults": 0,
+        "too_many_paths": 0,
+        "depth_limited": 0,
+        "unfollowed": 0,
+        "throwing": 0,
+        "static_find_calls": 0,
+        "static_machine_calls": 0,
+        "static_entry_retries": 0,
+        "root_pc": _NONNEGATIVE,
+        "root_input_key": _NONNEGATIVE,
+        "root_opcode": _NONNEGATIVE,
+        "initialization_instructions": _POSITIVE,
+    }),
+    "03-captured-installation.json": _document_schema({
+        "built_target": True,
+        "prepared_session": True,
+        "factory_binding_count": 1,
+        "factory_source_sha256": _SHA256,
+        "call_result_sha256": _SHA256,
+        "target_sink_sha256": _SHA256,
+        "probe_contract": [_PROBE_SCHEMA],
+        "same_instance_deterministic": True,
+        "independent_instance_deterministic": True,
+        "zero_probe_halves_equal": True,
+        "secret_bytes": 16,
+        "bounded_factory_execution": True,
+        "static_fallbacks": 0,
+        "program_bytes": _POSITIVE,
+        "program_fnv1a64": _NONNEGATIVE,
+    }),
+    "04-payload-codec.json": _document_schema({
+        "ordered_field_count": _POSITIVE,
+        "ordered_fields_sha256": _SHA256,
+        "oracle_ordered_fields_sha256": _SHA256,
+        "evaluated_values_sha256": _SHA256,
+        "oracle_evaluated_values_sha256": _SHA256,
+        "write_order_sha256": _SHA256,
+        "oracle_write_order_sha256": _SHA256,
+        "codec_vectors": [_CODEC_SCHEMA],
+        "fresh_seed": True,
+        "send_anchor_bound": True,
+        "origin": "Page",
+        "stage": "Orchestrator",
+        "wire": "Raw",
+        "raw_envelope_sha256": _SHA256,
+    }),
+    "05-safari-clean-frame.json": _document_schema({
+        "inline": True,
+        "headless_provenance": True,
+        "schema_valid": True,
+        "profile_digest": _SHA256,
+        "capture_mode": "headless",
+        "window_root": True,
+        "navigator_root": True,
+        "document_root": True,
+        "cookie_placeholder": True,
+        "path_to_typed_values": True,
+    }),
+    "05-safari-profile-preflight.json": _document_schema({
+        "has_jsd_clean_frame": True,
+        "packaged_profile_digest_matches": True,
+        "native_only": True,
+        "profile_digest": _SHA256,
+        "native_build_sha256": _SHA256,
+        "native_runner_sha256": _SHA256,
+        "wheel_sha256": _SHA256,
+    }),
+    "06-first-post-loopback.json": _document_schema({
+        "request_count": 1,
+        "retry_count": 0,
+        "origin": "Page",
+        "stage": "Orchestrator",
+        "wire": "Raw",
+        "content_type": "application/octet-stream",
+        "response_status": _POSITIVE,
+        "content_length": _NONNEGATIVE,
+        "body_bytes": _NONNEGATIVE,
+        "body_sha256": _SHA256,
+        "expected_body_sha256": _SHA256,
+        "response_program_sha256": _SHA256,
+        "expected_response_program_sha256": _SHA256,
+        "origin_header": "same-origin",
+        "referer_header": "page",
+        "cf_chl_header": "present-redacted",
+        "header_order": "orchestrator_raw_post",
+    }),
+    "07-acceptance-offline.json": _document_schema({
+        "stale_cookie_rejected": True,
+        "missing_freshness_rejected": True,
+        "wrong_wire_encoding_rejected": True,
+        "absent_negative_control_rejected": True,
+        "all_predicates": True,
+        "failed_tests": 0,
+        "tests_passed": _POSITIVE,
+        "cases": [_CASE_SCHEMA],
+    }),
+}
+
+_PROBE_NAMES = (
+    "zero", "ramp", "alternate", "repeated_zero",
+    "independent_zero", "independent_alternate",
+)
+_CODEC_NAMES = (
+    "json", "deflate", "framing", "padding", "key",
+    "rsa", "encrypted_frame", "base64", "raw_envelope",
+)
+def _expected_case(
+    name: str,
+    status: str,
+    stage: str,
+    exit_code: int = 1,
+    *,
+    candidate_solves: int = 1,
+    candidate_gets: int = 0,
+    control_gets: int = 0,
+    transport_kind: str = "none",
+    negative_control: str = "NOT_RUN",
+) -> dict[str, Any]:
+    return {
+        "name": name,
+        "status": status,
+        "stage": stage,
+        "exit_code": exit_code,
+        "candidate_solves": candidate_solves,
+        "candidate_gets": candidate_gets,
+        "control_gets": control_gets,
+        "control_solves": 0,
+        "transport_kind": transport_kind,
+        "negative_control": negative_control,
+        "sanitized": True,
+    }
+
+
+_EXPECTED_CASES = [
+    _expected_case("missing_challenge", "NO_CURRENT_CHALLENGE", "fresh_challenge"),
+    _expected_case("missing_freshness", "NO_CURRENT_CLEARANCE", "fresh_clearance"),
+    _expected_case("wrong_event", "NO_CURRENT_CHALLENGE", "fresh_challenge"),
+    _expected_case("stale_cookie", "NO_CURRENT_CHALLENGE", "fresh_challenge"),
+    _expected_case("blank_cookie", "FAILED", "clearance_empty"),
+    _expected_case("wrong_cookie", "FAILED", "clearance_empty"),
+    _expected_case("non_2xx", "FAILED", "get_cleared", candidate_gets=1),
+    _expected_case("redirect", "FAILED", "get_cleared", candidate_gets=1),
+    _expected_case("cross_origin", "FAILED", "get_cleared", candidate_gets=1),
+    _expected_case("empty_body", "FAILED", "get_cleared", candidate_gets=1),
+    _expected_case("challenge_markers", "FAILED", "get_cleared", candidate_gets=1),
+    _expected_case("accepted_control", "FAILED", "negative_control", candidate_gets=1, control_gets=1, negative_control="FAIL"),
+    _expected_case("error_control", "FAILED", "negative_control", candidate_gets=1, control_gets=1, transport_kind="connect", negative_control="INCONCLUSIVE"),
+    _expected_case("timeout_control", "FAILED", "negative_control_timeout", candidate_gets=1, control_gets=1, negative_control="INCONCLUSIVE"),
+    _expected_case("absent_negative_control", "FAILED", "negative_control_unavailable", candidate_gets=1, negative_control="INCONCLUSIVE"),
+    _expected_case("wrong_wire", "FAILED", "06-first-post-loopback", 2, candidate_solves=0),
+    _expected_case("secret_diagnostics", "FAILED", "unclassified"),
+    _expected_case("success", "CLEARED", "accepted", 0, candidate_gets=1, control_gets=1, negative_control="PASS"),
+]
+for _boundary, _stage in (("solve", "unclassified"), ("get", "get_cleared"), ("control", "negative_control")):
+    for _kind in ("dns", "connect", "tls", "timeout", "body", "decode", "certificate", "proxy", "other"):
+        _EXPECTED_CASES.append(_expected_case(
+            f"{_boundary}_transport_{_kind}",
+            "FAILED",
+            _stage,
+            candidate_gets=int(_boundary != "solve"),
+            control_gets=int(_boundary == "control"),
+            transport_kind=_kind,
+            negative_control="INCONCLUSIVE" if _boundary == "control" else "NOT_RUN",
+        ))
+_EXPECTED_CASE_NAMES = frozenset(case["name"] for case in _EXPECTED_CASES)
+_TRANSPORT_KINDS = frozenset({"none", "dns", "connect", "tls", "timeout", "body", "decode", "certificate", "proxy", "other"})
+_PROHIBITED_KEYS = {
+    "body", "cf_chl", "cf_clearance", "contents", "cookie", "cookies",
+    "html", "plaintext", "private_key", "program", "raw", "script", "seed",
+    "source", "token",
+}
+_PROHIBITED_TEXT = (
+    "://", "bearer ", "cf-chl=", "cf_clearance=", "cookie=", "cookie:",
+    "set-cookie", "private key", "token=", "<html", "{{secret_",
+)
+
+
+def _safe_recursive(value: Any) -> bool:
+    if isinstance(value, dict):
+        return all(
+            isinstance(key, str)
+            and key not in _PROHIBITED_KEYS
+            and _safe_recursive(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, list):
+        return all(_safe_recursive(item) for item in value)
+    if isinstance(value, str):
+        lowered = value.lower()
+        return not any(marker in lowered for marker in _PROHIBITED_TEXT)
+    return value is None or type(value) in (bool, int)
+
+
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def _matches_schema(value: Any, schema: Any) -> bool:
+    if isinstance(schema, dict):
+        return (
+            isinstance(value, dict)
+            and set(value) == set(schema)
+            and all(_matches_schema(value[key], schema[key]) for key in schema)
+        )
+    if isinstance(schema, list):
+        return (
+            isinstance(value, list)
+            and len(schema) == 1
+            and all(_matches_schema(item, schema[0]) for item in value)
+        )
+    if schema == _INT:
+        return type(value) is int
+    if schema == _NONNEGATIVE:
+        return type(value) is int and value >= 0
+    if schema == _NULLABLE_NONNEGATIVE:
+        return value is None or (type(value) is int and value >= 0)
+    if schema == _POSITIVE:
+        return type(value) is int and value > 0
+    if schema == _SHA256:
+        return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+    if schema == ("git_sha",):
+        return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None
+    if schema == _CONTINUATION:
+        return value in ("Next", "Return")
+    if schema == ("boolean",):
+        return type(value) is bool
+    if schema == "probe":
+        return value in _PROBE_NAMES
+    if schema == "codec":
+        return value in _CODEC_NAMES
+    if schema == "case":
+        return value in _EXPECTED_CASE_NAMES
+    if schema == "stage":
+        return isinstance(value, str) and bool(value)
+    if schema == "transport_kind":
+        return value in _TRANSPORT_KINDS
+    if schema == "negative_control":
+        return value in {"PASS", "FAIL", "INCONCLUSIVE", "NOT_RUN"}
+    if schema == "status":
+        return isinstance(value, str) and bool(value)
+    if type(schema) is bool:
+        return value is schema
+    if type(schema) is int:
+        return type(value) is int and value == schema
+    return type(value) is str and value == schema
 
 
 def validate_offline_evidence(
-    directory: Path, *, expected_source_sha: str | None = None,
+    directory: Path,
+    *,
+    expected_source_sha: str | None = None,
+    runtime: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Validate the sanitized G0-G6 bundle before any native execution."""
+    """Validate an exact, sanitized, independently cross-bound G0-G6 bundle."""
+    try:
+        entries = list(directory.iterdir())
+    except OSError:
+        return {"status": "FAILED", "stage": "offline_evidence"}
+    if any(
+        entry.is_symlink() or not entry.is_file() or entry.name not in _OFFLINE_ARTIFACTS
+        for entry in entries
+    ):
+        return {"status": "FAILED", "stage": "offline_evidence"}
+
     documents: dict[str, dict[str, Any]] = {}
     for name in _OFFLINE_ARTIFACTS:
         try:
             raw = (directory / name).read_bytes()
             if len(raw) > 131072:
                 return _offline_failure(name)
-            document = json.loads(raw)
-        except (OSError, UnicodeError, json.JSONDecodeError):
+            document = json.loads(raw, object_pairs_hook=_unique_json_object)
+        except (OSError, UnicodeError, ValueError):
             return _offline_failure(name)
-        if not isinstance(document, dict) or not _fields_match(document, status="PASS"):
+        if not _matches_schema(document, _DOCUMENT_SCHEMAS[name]) or not _safe_recursive(document):
             return _offline_failure(name)
         documents[name] = document
 
-    source_sha = documents[_OFFLINE_ARTIFACTS[0]].get("source_sha")
+    manifest = documents["00-final-evidence-manifest.json"]
+    source_sha = manifest["source_sha"]
     if (
-        not isinstance(source_sha, str)
-        or re.fullmatch(r"[0-9a-f]{40}", source_sha) is None
-        or (expected_source_sha is not None and source_sha != expected_source_sha)
-        or any(document.get("source_sha") != source_sha for document in documents.values())
+        (expected_source_sha is not None and source_sha != expected_source_sha)
+        or manifest["head_sha"] != source_sha
+        or manifest["full_ci_sha"] != source_sha
+        or any(document["source_sha"] != source_sha for document in documents.values())
     ):
         return {"status": "FAILED", "stage": "source_identity"}
-
-    checks = {
-        "00-final-evidence-manifest.json": _fields_match(
-            documents["00-final-evidence-manifest.json"],
-            clean_tree=True,
-            reviewed=True,
-            full_ci_conclusion="success",
-            full_ci_sha=source_sha,
-        ),
-        "02-captured-listing.json": _fields_match(
-            documents["02-captured-listing.json"],
-            full_listing_ready=True,
-            failures_total=0,
-            past_end=0,
-            undecoded=0,
-            no_handler=0,
-            faults=0,
-            too_many_paths=0,
-            depth_limited=0,
-        ),
-        "03-captured-installation.json": _fields_match(
-            documents["03-captured-installation.json"],
-            built_target=True,
-            prepared_session=True,
-            probe_evidence=True,
-        ),
-        "04-payload-codec.json": _fields_match(
-            documents["04-payload-codec.json"],
-            payload_match=True,
-            codec_match=True,
-            fresh_seed=True,
-            origin="Page",
-            stage="Orchestrator",
-            wire="Raw",
-        ),
-        "05-safari-clean-frame.json": _fields_match(
-            documents["05-safari-clean-frame.json"],
-            inline=True,
-            headless_provenance=True,
-            schema_valid=True,
-        ),
-        "05-safari-profile-preflight.json": _fields_match(
-            documents["05-safari-profile-preflight.json"],
-            has_jsd_clean_frame=True,
-            packaged_profile_digest_matches=True,
-            native_only=True,
-        ),
-        "06-first-post-loopback.json": _fields_match(
-            documents["06-first-post-loopback.json"],
-            request_count=1,
-            retry_count=0,
-            origin="Page",
-            stage="Orchestrator",
-            wire="Raw",
-            content_type="application/octet-stream",
-            content_length_matches=True,
-            body_digest_matches=True,
-            response_decode_match=True,
-        ),
-        "07-acceptance-offline.json": _fields_match(
-            documents["07-acceptance-offline.json"],
-            stale_cookie_rejected=True,
-            missing_freshness_rejected=True,
-            wrong_wire_encoding_rejected=True,
-            absent_negative_control_rejected=True,
-            all_predicates=True,
-        ),
-    }
-    for name, passed in checks.items():
-        if not passed:
+    for name, document in documents.items():
+        if any(document[field] != manifest[field] for field in _IDENTITY_FIELDS):
             return _offline_failure(name)
 
+    if runtime is not None:
+        runtime_schema = {
+            "head_sha": ("git_sha",),
+            "clean_tree": ("boolean",),
+            "native_build_sha256": _SHA256,
+            "native_runner_sha256": _SHA256,
+            "native_wheel_sha256": _SHA256,
+            "profile_sha256": _SHA256,
+        }
+        if not _matches_schema(runtime, runtime_schema):
+            return {"status": "FAILED", "stage": "native_identity"}
+        if runtime["head_sha"] != source_sha or runtime["clean_tree"] is not True:
+            return {"status": "FAILED", "stage": "source_identity"}
+        if any(
+            manifest[manifest_field] != runtime[runtime_field]
+            for manifest_field, runtime_field in (
+                ("native_build_sha256", "native_build_sha256"),
+                ("native_runner_sha256", "native_runner_sha256"),
+                ("wheel_sha256", "native_wheel_sha256"),
+                ("profile_sha256", "profile_sha256"),
+            )
+        ):
+            return {"status": "FAILED", "stage": "native_identity"}
+
     prefix = documents["01-captured-prefix.json"]
-    matched = prefix.get("matched")
-    total = prefix.get("total")
-    if not (
-        _fields_match(
-            prefix,
-            prefix_status="full_match",
-            differential_verdict="MATCH",
-            fallback=False,
-            continuous=False,
-        )
-        and type(matched) is int
-        and type(total) is int
-        and matched == total
-        and total > 0
+    oracle = prefix["oracle_steps"]
+    total = len(oracle)
+    chain = prefix["entries"]
+    if (
+        total != 13
+        or manifest["prefix_steps"] != total
+        or prefix["matched"] != total
+        or prefix["total"] != total
+        or len(chain) != total
+        or any(step["seq"] != index for index, step in enumerate(oracle))
+        or any(entry["seq"] != index for index, entry in enumerate(chain))
+        or any(entry["captured"] != entry["native"] for entry in chain)
+    ):
+        return _offline_failure("01-captured-prefix.json")
+    for entry, oracle_step in zip(chain, oracle):
+        expected = {
+            "pc": oracle_step["entry"]["pc"],
+            "input_key": oracle_step["entry"]["inputKey"],
+            "decoder_pc": oracle_step["decoderPost"]["pc"],
+            "decoder_input_key": oracle_step["decoderPost"]["inputKey"],
+            "opcode": oracle_step["opcode"],
+            "normal_next_pc": oracle_step["next"]["pc"],
+            "normal_next_input_key": oracle_step["next"]["inputKey"],
+            "continuation": "Return" if oracle_step["next"]["pc"] is None else "Next",
+        }
+        if entry["captured"] != expected:
+            return _offline_failure("01-captured-prefix.json")
+    for current, following in zip(oracle, oracle[1:]):
+        if (
+            current["next"]["pc"] is None
+            or current["next"]["pc"] != following["entry"]["pc"]
+            or current["next"]["inputKey"] != following["entry"]["inputKey"]
+        ):
+            return _offline_failure("01-captured-prefix.json")
+    terminal = oracle[-1]
+    if (
+        terminal["next"]["pc"] is not None
+        or terminal["next"]["inputKey"] != 211
     ):
         return _offline_failure("01-captured-prefix.json")
 
-    loopback = documents["06-first-post-loopback.json"]
-    response_status = loopback.get("response_status")
-    if type(response_status) is not int or not 200 <= response_status < 300:
-        return _offline_failure("06-first-post-loopback.json")
+    listing = documents["02-captured-listing.json"]
+    root = chain[0]["captured"]
+    if (
+        listing["root_pc"] != root["pc"]
+        or listing["root_input_key"] != root["input_key"]
+        or listing["root_opcode"] != root["opcode"]
+        or listing["initialization_instructions"] != total
+    ):
+        return _offline_failure("02-captured-listing.json")
+
+    installation = documents["03-captured-installation.json"]
+    if (
+        tuple(probe["name"] for probe in installation["probe_contract"]) != _PROBE_NAMES
+        or installation["program_bytes"] != manifest["program_bytes"]
+        or installation["program_fnv1a64"] != manifest["program_fnv1a64"]
+    ):
+        return _offline_failure("03-captured-installation.json")
+
+    payload = documents["04-payload-codec.json"]
+    if (
+        payload["ordered_fields_sha256"] != payload["oracle_ordered_fields_sha256"]
+        or payload["evaluated_values_sha256"] != payload["oracle_evaluated_values_sha256"]
+        or payload["write_order_sha256"] != payload["oracle_write_order_sha256"]
+        or tuple(vector["name"] for vector in payload["codec_vectors"]) != _CODEC_NAMES
+        or any(
+            vector["native_sha256"] != vector["independent_sha256"]
+            for vector in payload["codec_vectors"]
+        )
+    ):
+        return _offline_failure("04-payload-codec.json")
 
     clean = documents["05-safari-clean-frame.json"]
     packaged = documents["05-safari-profile-preflight.json"]
-    profile_digest = clean.get("profile_digest")
     if (
-        not isinstance(profile_digest, str)
-        or re.fullmatch(r"[0-9a-f]{64}", profile_digest) is None
-        or packaged.get("profile_digest") != profile_digest
+        clean["profile_digest"] != manifest["profile_sha256"]
+        or packaged["profile_digest"] != manifest["profile_sha256"]
+        or packaged["native_build_sha256"] != manifest["native_build_sha256"]
+        or packaged["native_runner_sha256"] != manifest["native_runner_sha256"]
+        or packaged["wheel_sha256"] != manifest["wheel_sha256"]
     ):
         return _offline_failure("05-safari-profile-preflight.json")
+
+    loopback = documents["06-first-post-loopback.json"]
+    if (
+        not 200 <= loopback["response_status"] < 300
+        or loopback["content_length"] != loopback["body_bytes"]
+        or loopback["body_sha256"] != loopback["expected_body_sha256"]
+        or loopback["body_sha256"] != payload["raw_envelope_sha256"]
+        or loopback["response_program_sha256"]
+        != loopback["expected_response_program_sha256"]
+    ):
+        return _offline_failure("06-first-post-loopback.json")
+
+    if documents["07-acceptance-offline.json"]["cases"] != _EXPECTED_CASES:
+        return _offline_failure("07-acceptance-offline.json")
 
     return {
         "status": "PASS",
@@ -607,8 +1007,273 @@ def validate_offline_evidence(
     }
 
 
+def _checkout_identity() -> dict[str, Any]:
+    root = Path(__file__).resolve().parents[2]
+
+    def git(*arguments: str) -> str:
+        completed = subprocess.run(
+            ["git", *arguments],
+            cwd=root,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return completed.stdout.strip()
+
+    return {
+        "head_sha": git("rev-parse", "HEAD"),
+        "clean_tree": not git("status", "--porcelain"),
+    }
+
+
+def _collect_runtime_identity(native: Any, wheel_path: Path) -> dict[str, Any]:
+    package_file = getattr(native, "__file__", None)
+    extension = sys.modules.get("cfsolve_auto_native._native")
+    extension_file = getattr(extension, "__file__", None)
+    if package_file is None or extension_file is None:
+        raise ValueError("installed native build identity is unavailable")
+    package = Path(package_file).resolve().parent
+    installed_binary = Path(extension_file).resolve()
+    installed_profile = package / "profiles" / "safari-26-ios.json"
+    profile_bytes = installed_profile.read_bytes()
+    build_bytes = installed_binary.read_bytes()
+    wheel_bytes = Path(wheel_path).read_bytes()
+    with zipfile.ZipFile(Path(wheel_path)) as wheel:
+        profile_members = [
+            name for name in wheel.namelist()
+            if name == "cfsolve_auto_native/profiles/safari-26-ios.json"
+        ]
+        binary_members = [
+            name for name in wheel.namelist()
+            if name.startswith("cfsolve_auto_native/_native")
+            and name.endswith((".pyd", ".so"))
+        ]
+        if len(profile_members) != 1 or len(binary_members) != 1:
+            raise ValueError("wheel native/profile identity is ambiguous")
+        runner_bytes = wheel.read(binary_members[0])
+        if wheel.read(profile_members[0]) != profile_bytes:
+            raise ValueError("wheel profile bytes differ from the installed profile")
+    if runner_bytes != build_bytes:
+        raise ValueError("wheel native binary differs from the installed build")
+    return {
+        **_checkout_identity(),
+        "native_build_sha256": hashlib.sha256(build_bytes).hexdigest(),
+        "native_runner_sha256": hashlib.sha256(runner_bytes).hexdigest(),
+        "native_wheel_sha256": hashlib.sha256(wheel_bytes).hexdigest(),
+        "profile_sha256": hashlib.sha256(profile_bytes).hexdigest(),
+    }
+
+
+_PUBLIC_RESULT_KEYS = frozenset({
+    "status",
+    "category",
+    "stage",
+    "clearance_nonempty",
+    "get_cleared_status",
+    "normal_page",
+    "negative_control",
+    "fresh_challenge_observed",
+    "fresh_clearance_observed",
+    "fresh_challenge_events",
+    "fresh_clearance_events",
+    "install_shapes",
+    "flow_shapes",
+    "dispatch_shapes",
+    "target_rejection",
+    "factory_source_count",
+    "transport_error_kind",
+    *SHAPE_FIELDS,
+    *FLOW_SHAPE_FIELDS,
+    *DISPATCH_SHAPE_FIELDS,
+})
+_PUBLIC_RESULT_VALUES = SAFE_CATEGORIES | frozenset({
+    "CLEARED",
+    "FAILED",
+    "NOT_CLEARED",
+    "TOKEN_ONLY",
+    "NO_CURRENT_CHALLENGE",
+    "NO_CURRENT_CLEARANCE",
+    "OBSERVED_NOT_RUN",
+    "PASS",
+    "FAIL",
+    "INCONCLUSIVE",
+    "NOT_RUN",
+    "accepted",
+    "unclassified",
+    "source_identity",
+    "native_identity",
+    "offline_evidence",
+    "offline_evidence_required",
+    "overall",
+    "process_result",
+    "fresh_challenge",
+    "fresh_clearance",
+    "get_cleared",
+    "negative_control",
+    "profile_preflight",
+    "clearance_empty",
+    "ambiguous",
+    "unknown_callee",
+    "unsupported_dynamic_code",
+    "probe_mismatch",
+    "budget_exceeded",
+    "not_factory",
+    "dns",
+    "connect",
+    "tls",
+    "timeout",
+    "body",
+    "decode",
+    "certificate",
+    "proxy",
+    "other",
+    *(stage for _, stage in ERROR_STAGES),
+    *(name.removesuffix(".json") for name in _OFFLINE_ARTIFACTS),
+})
+
+
+def _safe_process_value(value: Any) -> bool:
+    if isinstance(value, dict):
+        return all(
+            key in _PUBLIC_RESULT_KEYS and _safe_process_value(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, str):
+        return value in _PUBLIC_RESULT_VALUES
+    return value is None or type(value) in (bool, int)
+
+
+def _sanitize_process_payload(payload: Any) -> tuple[int, dict[str, Any]] | None:
+    if not isinstance(payload, dict) or set(payload) != {"exit_code", "result"}:
+        return None
+    exit_code = payload["exit_code"]
+    result = payload["result"]
+    if type(exit_code) is not int or exit_code not in (0, 1, 2):
+        return None
+    if not isinstance(result, dict) or not _safe_process_value(result):
+        return None
+    if (result.get("status") == "CLEARED") != (exit_code == 0):
+        return None
+    if exit_code == 0:
+        if (
+            result.get("negative_control") != "PASS"
+            or result.get("fresh_challenge_observed") is not True
+            or result.get("fresh_clearance_observed") is not True
+            or result.get("clearance_nonempty") is not True
+            or result.get("normal_page") is not True
+            or type(result.get("fresh_challenge_events")) is not int
+            or result["fresh_challenge_events"] <= 0
+            or type(result.get("fresh_clearance_events")) is not int
+            or result["fresh_clearance_events"] <= 0
+            or type(result.get("get_cleared_status")) is not int
+            or not 200 <= result["get_cleared_status"] < 300
+        ):
+            return None
+    return exit_code, result
+
+
+def _canary_process_entry(queue: Any, argv: list[str], _mode: Any) -> None:
+    try:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            exit_code = main(argv, _process_child=True)
+        payload = {"exit_code": exit_code, "result": json.loads(output.getvalue())}
+    except Exception:
+        payload = {
+            "exit_code": 2,
+            "result": {
+                "status": "FAILED",
+                "category": "process_child_error",
+                "stage": "process_result",
+            },
+        }
+    try:
+        queue.put(payload, timeout=1)
+    finally:
+        queue.close()
+
+
+def _run_spawned_attempt(
+    argv: list[str],
+    timeout: float,
+    *,
+    _child_target: Any = None,
+    _child_mode: Any = None,
+) -> tuple[int, dict[str, Any]]:
+    """Bound the entire real attempt with a killable spawn process and Queue."""
+    context = multiprocessing.get_context("spawn")
+    result_queue = context.Queue(maxsize=1)
+    target = _child_target or _canary_process_entry
+    process = context.Process(target=target, args=(result_queue, argv, _child_mode))
+    outcome: tuple[int, dict[str, Any]] | None = None
+    try:
+        process.start()
+        process.join(timeout)
+        if process.is_alive():
+            process.terminate()
+            process.join(0.5)
+            if process.is_alive():
+                process.kill()
+                process.join(0.5)
+            outcome = (2, {
+                "status": "FAILED",
+                "category": "overall_timeout",
+                "stage": "overall",
+            })
+        else:
+            if process.exitcode != 0:
+                outcome = (2, {
+                    "status": "FAILED",
+                    "category": "process_result_invalid",
+                    "stage": "process_result",
+                })
+            else:
+                try:
+                    payload = result_queue.get(timeout=0.1)
+                except queue_module.Empty:
+                    outcome = (2, {
+                        "status": "FAILED",
+                        "category": "process_result_missing",
+                        "stage": "process_result",
+                    })
+                else:
+                    sanitized = _sanitize_process_payload(payload)
+                    if sanitized is None:
+                        outcome = (2, {
+                            "status": "FAILED",
+                            "category": "process_result_invalid",
+                            "stage": "process_result",
+                        })
+                    else:
+                        outcome = sanitized
+    except Exception:
+        outcome = (2, {
+            "status": "FAILED",
+            "category": "process_result_invalid",
+            "stage": "process_result",
+        })
+    finally:
+        if process.is_alive():
+            process.terminate()
+            process.join(0.5)
+            if process.is_alive():
+                process.kill()
+                process.join(0.5)
+        if not process.is_alive():
+            process.close()
+        result_queue.cancel_join_thread()
+        result_queue.close()
+    return outcome
+
+
+def _is_cancelled() -> bool:
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
+
+
 async def _negative_control(
-    control: Any, target: str, timeout: int,
+    control: Any, target: str, timeout: float | None,
 ) -> dict[str, Any]:
     control_get = getattr(control, "get_cleared_unauthenticated", None)
     if not callable(control_get):
@@ -617,11 +1282,14 @@ async def _negative_control(
             "category": "negative_control_unavailable",
             "stage": "negative_control",
             "negative_control": "INCONCLUSIVE",
-        }
+    }
     try:
-        response = await asyncio.wait_for(control_get(target), timeout)
+        request = control_get(target)
+        response = await request if timeout is None else await asyncio.wait_for(request, timeout)
         accepted = _accepted_response(response, target)
     except (asyncio.TimeoutError, TimeoutError):
+        if _is_cancelled():
+            raise
         return {
             "status": "FAILED",
             "category": "negative_control_timeout",
@@ -629,6 +1297,8 @@ async def _negative_control(
             "negative_control": "INCONCLUSIVE",
         }
     except Exception as exc:
+        if _is_cancelled():
+            raise
         result = _failure(exc)
         result.update(stage="negative_control", negative_control="INCONCLUSIVE")
         return result
@@ -642,125 +1312,147 @@ async def _negative_control(
     return {"negative_control": "PASS"}
 
 
+async def _cleanup_browser(browser: Any) -> None:
+    cleanup = getattr(browser, "cleanup", None)
+    if not callable(cleanup):
+        return
+    result = cleanup()
+    if hasattr(result, "__await__"):
+        await result
+
+
 def run_canary(
     *,
     _native: Any = None,
     _profile_loader: Any = None,
-    timeout: int = DEFAULT_TIMEOUT,
+    timeout: float = DEFAULT_TIMEOUT,
 ) -> dict[str, Any]:
-    """Execute the canary against the fixed target.
-
-    Uses dependency injection for testability: _native is the native module
-    (must have .Browser and .Options), _profile_loader returns (profile, answers).
-    Successful acceptance also requires the fresh-jar, no-clearance native GET.
-    Never prints raw exception text, URLs, cookies, tokens or body.
-    """
+    """Execute one complete canary transaction under a single outer deadline."""
     if _native is None:
         return {"status": "FAILED", "category": "native_unavailable"}
-
     if _profile_loader is None:
         return {"status": "FAILED", "category": "profile_load_failed"}
-
-    try:
-        profile, answers = _profile_loader()
-    except Exception:
-        return {"status": "FAILED", "category": "profile_load_failed"}
-    try:
-        _validate_fixed_profile(profile)
-    except Exception:
-        return _profile_preflight_failure()
 
     native = _native
 
     async def _solve() -> dict[str, Any]:
-        # Construct browser
+        browsers: list[Any] = []
         try:
-            browser = native.Browser.from_json(dict(profile), None, dict(answers))
-        except Exception as exc:
-            return _failure(exc)
-        try:
-            has_clean_frame = browser.has_jsd_clean_frame()
-        except Exception:
-            return _profile_preflight_failure()
-        if not has_clean_frame:
-            return _profile_preflight_failure()
+            try:
+                profile, answers = await asyncio.to_thread(_profile_loader)
+            except Exception:
+                return {"status": "FAILED", "category": "profile_load_failed"}
+            try:
+                _validate_fixed_profile(profile)
+            except Exception:
+                return _profile_preflight_failure()
 
-        # Solve
-        evidence = _EvidenceSink()
-        result: dict[str, Any] = {}
-        try:
-            outcome = await asyncio.wait_for(
-                browser.solve(
+            try:
+                browser = await asyncio.to_thread(
+                    native.Browser.from_json, dict(profile), None, dict(answers),
+                )
+            except Exception as exc:
+                return _failure(exc)
+            browsers.append(browser)
+            try:
+                has_clean_frame = browser.has_jsd_clean_frame()
+            except Exception:
+                return _profile_preflight_failure()
+            if not has_clean_frame:
+                return _profile_preflight_failure()
+
+            evidence = _EvidenceSink()
+            result: dict[str, Any] = {}
+            try:
+                outcome = await browser.solve(
                     TARGET_URL,
                     options=native.Options(sink=evidence, raw_sink=False),
-                ),
-                timeout,
-            )
-        except asyncio.TimeoutError:
-            return {"status": "FAILED", "category": "solve_timeout"}
-        except Exception as exc:
-            return _failure(exc)
+                )
+            except (asyncio.TimeoutError, TimeoutError):
+                if _is_cancelled():
+                    raise
+                return {"status": "FAILED", "category": "solve_timeout"}
+            except Exception as exc:
+                if _is_cancelled():
+                    raise
+                return _failure(exc)
 
-        _apply_freshness(result, evidence, direct_jsd=True)
-        if not outcome.is_cleared:
-            result.update(status="NOT_CLEARED", category="not_cleared")
-            return result
+            _apply_freshness(result, evidence, direct_jsd=True)
+            if not outcome.is_cleared:
+                result.update(status="NOT_CLEARED", category="not_cleared")
+                return result
 
-        clearance = outcome.clearance
-        if not _has_valid_clearance(clearance):
-            result.update(status="FAILED", category="clearance_empty")
-            return result
-        freshness_failure = _freshness_failure(result)
-        if freshness_failure is not None:
-            return freshness_failure
+            clearance = outcome.clearance
+            if not _has_valid_clearance(clearance):
+                result.update(status="FAILED", category="clearance_empty")
+                return result
+            freshness_failure = _freshness_failure(result)
+            if freshness_failure is not None:
+                return freshness_failure
 
-        # get_cleared
-        try:
-            response = await asyncio.wait_for(
-                browser.get_cleared(TARGET_URL, clearance),
-                timeout,
-            )
-            if not _accepted_response(response):
+            try:
+                response = await browser.get_cleared(TARGET_URL, clearance)
+                if not _accepted_response(response):
+                    return {
+                        "status": "FAILED",
+                        "category": "response_error",
+                        "stage": "get_cleared",
+                    }
+            except (asyncio.TimeoutError, TimeoutError):
+                if _is_cancelled():
+                    raise
                 return {
                     "status": "FAILED",
-                    "category": "response_error",
+                    "category": "get_cleared_timeout",
                     "stage": "get_cleared",
                 }
+            except Exception as exc:
+                if _is_cancelled():
+                    raise
+                result = _failure(exc)
+                result["stage"] = "get_cleared"
+                return result
+
+            try:
+                control = await asyncio.to_thread(
+                    native.Browser.from_json, dict(profile), None, None,
+                )
+            except Exception as exc:
+                if _is_cancelled():
+                    raise
+                result = _failure(exc)
+                result.update(stage="negative_control", negative_control="INCONCLUSIVE")
+                return result
+            browsers.append(control)
+            control_result = await _negative_control(control, TARGET_URL, None)
+            if control_result["negative_control"] != "PASS":
+                return control_result
+
+            result.update({
+                "status": "CLEARED",
+                "clearance_nonempty": True,
+                "get_cleared_status": response.status,
+                "normal_page": True,
+                "negative_control": "PASS",
+            })
+            return result
+        finally:
+            if not _is_cancelled():
+                for browser in browsers:
+                    await _cleanup_browser(browser)
+
+    async def _outer() -> dict[str, Any]:
+        try:
+            return await asyncio.wait_for(_solve(), timeout)
         except (asyncio.TimeoutError, TimeoutError):
             return {
                 "status": "FAILED",
-                "category": "get_cleared_timeout",
-                "stage": "get_cleared",
+                "category": "overall_timeout",
+                "stage": "overall",
             }
-        except Exception as exc:
-            result = _failure(exc)
-            result["stage"] = "get_cleared"
-            return result
-
-        # A separate browser performs one plain GET. The native method creates
-        # a new client and empty jar, receives no clearance, and never solves.
-        try:
-            control = native.Browser.from_json(dict(profile), None, None)
-        except Exception as exc:
-            result = _failure(exc)
-            result.update(stage="negative_control", negative_control="INCONCLUSIVE")
-            return result
-
-        control_result = await _negative_control(control, TARGET_URL, timeout)
-        if control_result["negative_control"] != "PASS":
-            return control_result
-
-        result.update({
-            "status": "CLEARED",
-            "clearance_nonempty": True,
-            "get_cleared_status": response.status,
-            "normal_page": True,
-            "negative_control": "PASS",
-        })
-        return result
 
     try:
-        return asyncio.run(_solve())
+        return asyncio.run(_outer())
     except Exception as exc:
         return {"status": "FAILED", "category": categorize_error(exc)}
 
@@ -789,6 +1481,8 @@ def main(
     _native: Any = None,
     _profile_loader: Any = None,
     _offline_preflight: Any = None,
+    _runtime_identity: Any = None,
+    _process_child: bool = False,
 ) -> int:
     """CLI entry point.
 
@@ -819,6 +1513,11 @@ def main(
         "--source-sha",
         help="Full reviewed commit SHA that the offline bundle and this execution must share",
     )
+    parser.add_argument(
+        "--native-wheel",
+        type=Path,
+        help="Exact native wheel whose bytes and installed build/profile must match the evidence",
+    )
     args = parser.parse_args(argv)
 
     if not args.execute:
@@ -838,11 +1537,41 @@ def main(
             "stage": "offline_evidence_required",
         }))
         return 2
+    if args.native_wheel is None and _offline_preflight is None and _runtime_identity is None:
+        print(json.dumps({
+            "status": "FAILED",
+            "category": "offline_preflight_failed",
+            "stage": "native_identity",
+        }))
+        return 2
+
+    if not _process_child and all(
+        injection is None
+        for injection in (_native, _profile_loader, _offline_preflight, _runtime_identity)
+    ):
+        exit_code, process_result = _run_spawned_attempt(argv, args.timeout)
+        print(json.dumps(process_result))
+        return exit_code
+
+    # Resolve the native module without constructing a browser or making requests.
+    native = _native
+    if native is None:
+        try:
+            import cfsolve_auto_native as native_mod
+            native = native_mod
+        except ImportError:
+            pass
+
     try:
         if _offline_preflight is None:
+            if _runtime_identity is None:
+                runtime = _collect_runtime_identity(native, args.native_wheel)
+            else:
+                runtime = _runtime_identity(native, args.native_wheel)
             offline = validate_offline_evidence(
                 args.offline_evidence_dir,
                 expected_source_sha=args.source_sha,
+                runtime=runtime,
             )
         else:
             offline = _offline_preflight(args.offline_evidence_dir)
@@ -851,6 +1580,7 @@ def main(
     if offline.get("status") != "PASS":
         allowed_stages = {
             "source_identity",
+            "native_identity",
             "offline_evidence",
             *(name.removesuffix(".json") for name in _OFFLINE_ARTIFACTS),
         }
@@ -861,15 +1591,6 @@ def main(
             "stage": stage if stage in allowed_stages else "offline_evidence",
         }))
         return 2
-
-    # Resolve native module
-    native = _native
-    if native is None:
-        try:
-            import cfsolve_auto_native as native_mod
-            native = native_mod
-        except ImportError:
-            pass  # native stays None → run_canary returns native_unavailable
 
     loader = _profile_loader or _default_profile_loader
 

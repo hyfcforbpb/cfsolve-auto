@@ -256,13 +256,30 @@ def test_not_cleared_outcome_is_rejected_before_freshness_can_pass() -> None:
 
 
 def test_cli_open_control_is_not_a_success_exit(capsys: pytest.CaptureFixture[str]) -> None:
-    """An open control cannot produce the zero exit reserved for protected clearance."""
+    """Open-control execution is disabled with every other ungated matrix route."""
     rc = matrix.main(
         ["--execute", "--route", "home"],
         _native=fake_native("home", ("page.html", "jsd-payload.json")),
     )
-    assert rc == 1
-    assert json.loads(capsys.readouterr().out)["status"] == "OPEN_CONTROL"
+    assert rc == 2
+    assert json.loads(capsys.readouterr().out)["status"] == "FAILED"
+
+
+def test_cli_execute_cannot_bypass_the_shared_offline_gate(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    native = fake_native("js-protected", ("jsd-payload.json",))
+    rc = matrix.main(
+        ["--execute", "--route", "js-protected"], _native=native,
+    )
+    assert rc == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result == {
+        "status": "FAILED",
+        "category": "online_execution_disabled",
+        "stage": "offline_preflight_required",
+    }
+    assert native.calls["constructions"] == 0
 
 
 @pytest.mark.parametrize("status", ["FAILED", "INCONCLUSIVE"])
@@ -271,14 +288,16 @@ def test_cli_failed_or_inconclusive_is_not_a_success_exit(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """An opted-in single route succeeds only for a verified CLEARED result."""
+    """No injected route outcome can bypass the disabled execution gate."""
     async def inconclusive_route(*args: object, **kwargs: object) -> dict[str, object]:
         return {"route": "js-protected", "status": status}
 
     monkeypatch.setattr(matrix, "run_route", inconclusive_route)
     rc = matrix.main(["--execute", "--route", "js-protected"])
-    assert rc == 1
-    assert json.loads(capsys.readouterr().out)["status"] == status
+    assert rc == 2
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "FAILED"
+    assert result["category"] == "online_execution_disabled"
 
 
 def test_workflow_does_not_mask_route_failures() -> None:
