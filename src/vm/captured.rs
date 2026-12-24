@@ -16,6 +16,7 @@ use super::registers::Members;
 use super::session::Handler;
 use super::value::Value;
 use super::{HashMap, HashSet};
+use crate::challenge::installed;
 use crate::js::ast::{Binding, Script};
 use crate::script::Source;
 
@@ -196,15 +197,7 @@ impl Source {
             );
         }
 
-        for entry in listing.functions.iter().skip(1) {
-            let instruction = listing.instructions.get(&entry.pc).with_context(|| {
-                format!("captured_prefix_missing_closure: no captured instruction at {entry}")
-            })?;
-            ensure!(
-                instruction.key == entry.key,
-                "captured_prefix_missing_closure: captured key mismatch at {entry}"
-            );
-        }
+        validate_captured_closure_instructions(&listing)?;
         ensure!(
             listing.failures.is_empty(),
             "captured_prefix_failures: a complete prefix cannot contain failures"
@@ -212,6 +205,26 @@ impl Source {
         disassemble::finalize_captured_listing(&mut listing);
         Ok(listing)
     }
+}
+
+/// Requires captured instructions only for closures invoked or otherwise reachable during
+/// initialization. Data-only closures remain in `listing.functions` with their structural
+/// pc/key/parameters/arity, but need no instruction at a non-entry position.
+fn validate_captured_closure_instructions(listing: &Listing) -> Result<()> {
+    let initialization = installed::initialization(listing);
+    for entry in listing.functions.iter().skip(1) {
+        if !initialization.contains(&entry.pc) {
+            continue;
+        }
+        let instruction = listing.instructions.get(&entry.pc).with_context(|| {
+            format!("captured_prefix_missing_closure: no captured instruction at {entry}")
+        })?;
+        ensure!(
+            instruction.key == entry.key,
+            "captured_prefix_missing_closure: captured key mismatch at {entry}"
+        );
+    }
+    Ok(())
 }
 
 /// A complete captured VM definition and the session state observed at its entry.

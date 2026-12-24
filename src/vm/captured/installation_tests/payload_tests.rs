@@ -905,7 +905,8 @@ fn real_captured_prefix_checks_same_implementation_payload_and_fixed_seed_wire()
 }
 
 /// Binds the actual three-path seq10 capture and proves the observed condition vector selects
-/// its 13-effect path. Listing then stops at the independently known missing closure.
+/// its 13-effect path. The data-only closure at 31002:92 is preserved in `listing.functions`
+/// without requiring a captured instruction, since it is never invoked during initialization.
 #[test]
 #[ignore = "real captured artifacts; set CFSOLVE_REAL_CAPTURED_PREFIX and select --ignored"]
 fn real_captured_witness_selects_thirteen_effects_before_missing_closure() {
@@ -956,11 +957,17 @@ fn real_captured_witness_selects_thirteen_effects_before_missing_closure() {
     assert_eq!(witnessed.len(), 1);
     assert_eq!(witnessed[0].effects.len(), 13);
 
-    let error = source
+    // The data-only closure at 31002:92 is never invoked during initialization, so the
+    // Listing assembles successfully with it preserved in `listing.functions` but without
+    // a corresponding instruction in `listing.instructions`.
+    let listing = source
         .disassemble_captured_prefix(&program, &prefix)
-        .unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "captured_prefix_missing_closure: no captured instruction at 31002:92"
-    );
+        .unwrap();
+    assert!(listing.failures.is_empty());
+    assert_eq!(listing.instructions.len(), 13);
+    assert_eq!(listing.functions.len(), 2);
+    assert_eq!(listing.functions[0], Position::new(0, 211));
+    assert_eq!(listing.functions[1], Position::new(31002, 92));
+    // The data-only closure has no captured instruction.
+    assert!(!listing.instructions.contains_key(&31002));
 }

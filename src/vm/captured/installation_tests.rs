@@ -14,7 +14,10 @@ use crate::vm::machine::Definition;
 use crate::vm::registers::Members;
 use crate::vm::session::{Handler, HandlerFunction};
 use crate::vm::value::Value;
-use crate::vm::{CapturedEntry, CapturedPrefix, Constant, Exit, HashMap, Path, Position, Term};
+use crate::vm::{
+    CapturedEntry, CapturedPrefix, Constant, Effect, Exit, HashMap, Instruction, Listing, Path,
+    Position, Term,
+};
 
 const PROGRAM: &[u8] = &[101, 0, 0, 0, 0, 101];
 type LayoutMutation = (&'static str, fn(&mut CapturedLayout));
@@ -760,3 +763,142 @@ fn captured_prefix_installation_failure_never_rescues_a_static_machine() {
 }
 
 mod payload_tests;
+
+// ── Reachability-aware closure validation tests ──────────────────────────
+
+fn closure_listing(instructions: Vec<Instruction>) -> Listing {
+    Listing {
+        instructions: instructions
+            .into_iter()
+            .map(|instruction| (instruction.pc, instruction))
+            .collect(),
+        functions: vec![Position::new(0, 211), Position::new(100, 50)],
+        ..Listing::default()
+    }
+}
+
+fn closure_instruction(pc: u32, key: u8, effects: Vec<Effect>, exit: Exit) -> Instruction {
+    Instruction {
+        pc,
+        key,
+        opcode: 182,
+        paths: vec![Path {
+            conditions: Vec::new(),
+            effects,
+            exit,
+        }],
+    }
+}
+
+fn test_closure() -> Term {
+    Term::Closure {
+        pc: 100,
+        key: 50,
+        parameters: vec![1, 2],
+        arity: 2,
+    }
+}
+
+fn call_register(register: u8) -> Term {
+    Term::Call {
+        callee: Box::new(Term::Reg(register)),
+        this: None,
+        arguments: Vec::new(),
+    }
+}
+
+#[test]
+fn captured_prefix_accepts_data_only_closure_without_instruction() {
+    let listing = closure_listing(vec![closure_instruction(
+        0,
+        211,
+        vec![Effect::Set(16, test_closure())],
+        Exit::Return,
+    )]);
+
+    super::validate_captured_closure_instructions(&listing).unwrap();
+
+    assert_eq!(listing.functions[1], Position::new(100, 50));
+    assert!(!listing.instructions.contains_key(&100));
+    let Effect::Set(
+        16,
+        Term::Closure {
+            pc,
+            key,
+            parameters,
+            arity,
+        },
+    ) = &listing.instructions[&0].paths[0].effects[0]
+    else {
+        panic!("data-only closure evidence was not preserved");
+    };
+    assert_eq!((*pc, *key), (100, 50));
+    assert_eq!(parameters, &[1, 2]);
+    assert_eq!(*arity, 2);
+}
+
+#[test]
+fn captured_prefix_rejects_invoked_closure_without_instruction() {
+    let listing = closure_listing(vec![closure_instruction(
+        0,
+        211,
+        vec![
+            Effect::Set(16, test_closure()),
+            Effect::Set(17, call_register(16)),
+        ],
+        Exit::Return,
+    )]);
+
+    let error = super::validate_captured_closure_instructions(&listing).unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "captured_prefix_missing_closure: no captured instruction at 100:50"
+    );
+}
+
+#[test]
+fn captured_prefix_allows_total_listing_count_greater_than_main_steps() {
+    let mut instructions = (0..13)
+        .map(|pc| {
+            let effects = if pc == 0 {
+                vec![
+                    Effect::Set(16, test_closure()),
+                    Effect::Set(17, call_register(16)),
+                    Effect::Set(
+                        18,
+                        Term::Closure {
+                            pc: 200,
+                            key: 60,
+                            parameters: vec![3],
+                            arity: 1,
+                        },
+                    ),
+                ]
+            } else {
+                Vec::new()
+            };
+            let exit = if pc < 12 {
+                Exit::Next { pc: pc + 1, key: 2 }
+            } else {
+                Exit::Return
+            };
+            closure_instruction(pc, if pc == 0 { 211 } else { 2 }, effects, exit)
+        })
+        .collect::<Vec<_>>();
+    instructions.push(closure_instruction(100, 50, Vec::new(), Exit::Return));
+    let mut listing = closure_listing(instructions);
+    listing.functions.push(Position::new(200, 60));
+
+    super::validate_captured_closure_instructions(&listing).unwrap();
+
+    let main_steps = (0..13)
+        .filter(|pc| listing.instructions.contains_key(pc))
+        .count();
+    assert_eq!(main_steps, 13);
+    assert_eq!(listing.instructions.len(), 14);
+    let initialization = installed::initialization(&listing);
+    assert!(initialization.contains(&100));
+    assert!(!initialization.contains(&200));
+    assert_eq!(initialization.len(), 14);
+}

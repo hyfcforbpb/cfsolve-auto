@@ -643,7 +643,7 @@ fn setup_kind(reason: &str) -> u8 {
 /// Finds startup instructions reachable from the entry, the returned function called by the
 /// iframe, and their callees. Excludes exception handlers and callbacks that are installed
 /// without being called.
-fn initialization(listing: &Listing) -> BTreeSet<u32> {
+pub(crate) fn initialization(listing: &Listing) -> BTreeSet<u32> {
     let returned = return_register(listing);
     let entry = listing.functions.first().map(|function| function.pc);
     let mut reached = BTreeSet::new();
