@@ -6,6 +6,7 @@ are written only below pytest's temporary directory.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 from pathlib import Path
@@ -42,6 +43,9 @@ REQUIRED_INPUTS = {
     "source", "program", "source_control", "runtime", "prefix", "native_replay",
     "differential", "listing", "installation", "payload_codec", "clean_frame",
     "clean_frame_evidence", "profile_preflight", "loopback", "acceptance",
+    "payload_oracle", "wire_oracle", "raw_request", "raw_response",
+    "stage2_program", "stage2", "native_verification", "native_execution",
+    "production_plaintext", "production_wire",
 }
 
 
@@ -124,7 +128,7 @@ def _proof_fields() -> dict[str, dict]:
     return {
         "listing": {
             "full_listing_ready": True,
-            "instructions_total": 13,
+            "instructions_total": 14,
             "failures_total": 0,
             "past_end": 0,
             "undecoded": 0,
@@ -191,8 +195,8 @@ def _proof_fields() -> dict[str, dict]:
             "wire": "Raw",
             "content_type": "application/octet-stream",
             "response_status": 200,
-            "content_length": 1024,
-            "body_bytes": 1024,
+            "content_length": 32,
+            "body_bytes": 32,
             "body_sha256": "7" * 64,
             "expected_body_sha256": "7" * 64,
             "response_program_sha256": "9" * 64,
@@ -398,6 +402,116 @@ def _fixture(tmp_path: Path, *, safari_ua: str = SAFARI_UA) -> Fixture:
         "steps": replay_steps,
     })
     replay_hash = fixture.descriptors["native_replay"]["sha256"]
+    fixture.json("payload_oracle", {
+        "schema": "independent-payload-oracle/v1",
+        "source_sha256": source_hash,
+        "program_sha256": program_hash,
+        "capture_sha256": fixture.descriptors["prefix"]["sha256"],
+        "producer": "independent-reference-evaluator",
+        "implementation": "independent-reference-v1",
+        "ordered_fields_sha256": "a" * 64,
+        "evaluated_values_sha256": "b" * 64,
+        "write_order_sha256": "c" * 64,
+        "plaintext": fixture.put("reference-plaintext.json", b'{"reference":true}'),
+    })
+    fixture.descriptors["production_plaintext"] = fixture.put(
+        "production-plaintext.json", b'{"reference":true}',
+    )
+    raw_request = bytes.fromhex("77" * 32)
+    response_program = b"independent response program fixture"
+    ray = "loopback-ray"
+    mask = 32
+    for byte in (ray + "_0").encode("ascii"):
+        mask ^= byte
+    inner = base64.b64encode(response_program)
+    masked = bytes((byte + mask + index % 65535) % 255 for index, byte in enumerate(inner))
+    raw_response = base64.b64encode(masked)
+    fixture.descriptors["raw_request"] = fixture.put("raw-request.bin", raw_request)
+    fixture.descriptors["raw_response"] = fixture.put("raw-response.bin", raw_response)
+    fixture.descriptors["stage2_program"] = fixture.put("stage2-program.bin", response_program)
+    fixture.descriptors["production_wire"] = fixture.put("production-wire.json", _json_bytes({
+        "schema": "captured-production-wire/v1",
+        "implementation": "SessionEncoder+Channel::submit",
+        "request": fixture.descriptors["raw_request"],
+        "response": fixture.descriptors["raw_response"],
+    }))
+    fixture.json("wire_oracle", {
+        "schema": "independent-wire-oracle/v1",
+        "source_sha256": source_hash,
+        "program_sha256": program_hash,
+        "capture_sha256": fixture.descriptors["prefix"]["sha256"],
+        "producer": "independent-reference-wire",
+        "implementation": "independent-wire-v1",
+        "ray": ray,
+        "request": fixture.descriptors["raw_request"],
+        "response": fixture.descriptors["raw_response"],
+    })
+    fixture.json("stage2", {
+        "schema": "captured-stage2-evidence/v1",
+        "source_sha256": source_hash,
+        "response_program_sha256": _sha(response_program),
+        "response_program_fnv1a64": _fnv(response_program),
+        "listing": {
+            "source_matched": True,
+            "instructions": [
+                {"pc": 0, "input_key": 211, "opcode": 182, "path": 0, "next_pc": 1},
+                {"pc": 1, "input_key": 211, "opcode": 151, "path": 0, "next_pc": None},
+            ],
+            "functions": [{"entry_pc": 0, "entry_key": 211, "instruction_indices": [0, 1]}],
+            "failures_total": 0,
+            "past_end": 0,
+            "undecoded": 0,
+            "no_handler": 0,
+            "faults": 0,
+            "too_many_paths": 0,
+            "depth_limited": 0,
+            "unfollowed": 0,
+            "throwing": 0,
+        },
+    })
+    fixture.json("native_verification", {
+        "schema": "native-safari-verification/v1",
+        "producer": "independent-native-verifier",
+        "clean_frame_sha256": _sha(_json_bytes(clean)),
+        "profile_sha256": _sha(profile_bytes),
+        "native_build_sha256": _sha(native_build),
+        "native_runner_sha256": runner_hash,
+        "wheel_sha256": _sha(wheel_path.read_bytes()),
+        "clean_frame": {
+            "schema_valid": True,
+            "required_roots": True,
+            "inline_frame": True,
+            "headless": True,
+            "about_blank": True,
+            "network_navigation": False,
+            "cookie_value_read": False,
+        },
+        "preflight": {
+            "native_deserialization": True,
+            "packaged_profile_matches": True,
+            "installed_profile_matches": True,
+            "wheel_profile_matches": True,
+            "wheel_native_matches": True,
+            "native_only": True,
+        },
+    })
+    fixture.descriptors["native_execution"] = fixture.put("native-execution.json", _json_bytes({
+        "schema": "native-safari-execution-record/v1",
+        "runner": "independent-native-harness",
+        "native_api": "Browser.from_json+has_jsd_clean_frame",
+        "native_build_sha256": _sha(native_build),
+        "native_runner_sha256": runner_hash,
+        "wheel_sha256": _sha(wheel_path.read_bytes()),
+        "profile_sha256": _sha(profile_bytes),
+        "clean_frame_sha256": _sha(_json_bytes(clean)),
+        "exit_status": 0,
+        "from_json_result": "success",
+        "has_jsd_clean_frame_result": True,
+        "packaged_profile_result": "exact_match",
+        "installed_profile_result": "exact_match",
+        "wheel_profile_result": "exact_match",
+        "wheel_native_result": "exact_match",
+    }))
     fixture.json("differential", {
         "schema": "captured-prefix-differential-evidence/v1",
         "verdict": "MATCH",
@@ -446,6 +560,12 @@ def _fixture(tmp_path: Path, *, safari_ua: str = SAFARI_UA) -> Fixture:
         "getters": True,
         "callbacks": True,
         "changed_inputs": True,
+        "ordered_fields_sha256": "a" * 64,
+        "evaluated_values_sha256": "b" * 64,
+        "write_order_sha256": "c" * 64,
+        "artifact_sha256": fixture.descriptors["payload_oracle"]["sha256"],
+        "plaintext_sha256": _sha(b'{"reference":true}'),
+        "production_plaintext_sha256": _sha(b'{"reference":true}'),
     }
     fixture.rewrite("payload_codec", payload)
     preflight = _envelope(
@@ -464,11 +584,23 @@ def _fixture(tmp_path: Path, *, safari_ua: str = SAFARI_UA) -> Fixture:
         "payload_source": "captured-prepared-session",
         "encoder": "SessionEncoder",
         "call": "Channel::submit",
-        "response": "synthetic-2xx-masked-base64",
+        "response": "captured-2xx-masked-base64",
         "independent_body_oracle": True,
         "independent_response_oracle": True,
+        "wire_oracle_sha256": fixture.descriptors["wire_oracle"]["sha256"],
+        "raw_request_sha256": _sha(raw_request),
+        "raw_response_sha256": _sha(raw_response),
+        "production_wire_sha256": fixture.descriptors["production_wire"]["sha256"],
     }
+    loopback["proof"]["body_sha256"] = _sha(raw_request)
+    loopback["proof"]["expected_body_sha256"] = _sha(raw_request)
+    loopback["proof"]["response_program_sha256"] = _sha(response_program)
+    loopback["proof"]["expected_response_program_sha256"] = _sha(response_program)
+    loopback["proof"]["content_length"] = len(raw_response)
+    loopback["proof"]["body_bytes"] = len(raw_response)
     fixture.rewrite("loopback", loopback)
+    payload["proof"]["raw_envelope_sha256"] = _sha(raw_request)
+    fixture.rewrite("payload_codec", payload)
     acceptance = _envelope(
         "native-acceptance-offline-evidence/v1", fields["acceptance"], source_hash, program_hash, replay_hash,
     )
@@ -870,3 +1002,292 @@ def test_safari_profile_and_inline_frame_must_use_the_tracked_user_agent(
     assert result["status"] == "BLOCKED"
     assert result["invalid"] == [{"artifact": "profile_preflight", "reason": "safari_identity"}]
     assert not output.exists()
+
+
+@pytest.mark.parametrize("name", (
+    "payload_oracle", "wire_oracle", "raw_request", "raw_response",
+    "stage2_program", "stage2", "native_verification",
+))
+def test_independent_provenance_and_stage2_inputs_are_mandatory(
+    tmp_path: Path, name: str,
+) -> None:
+    """Omitting an oracle or native verification artifact must block before publication."""
+    fixture = _fixture(tmp_path)
+    del fixture.descriptors[name]
+    fixture.put_request({"schema": "captured-evidence-request/v1", "artifacts": fixture.descriptors})
+    output = tmp_path / "bundle"
+    result = evidence.build_bundle(fixture.root / "request.json", output)
+    assert result["status"] == "BLOCKED"
+    assert result["missing"] == [name]
+    assert not output.exists()
+
+
+def test_payload_boolean_claims_cannot_replace_the_independent_plaintext(
+    tmp_path: Path,
+) -> None:
+    """Changing private oracle bytes without changing claim booleans must fail."""
+    fixture = _fixture(tmp_path)
+    oracle = fixture.values["payload_oracle"]
+    oracle["plaintext"] = fixture.put(
+        "reference-plaintext.json", b"same-implementation-roundtrip-is-not-an-oracle",
+    )
+    fixture.rewrite("payload_oracle", oracle)
+    output = tmp_path / "bundle"
+    result = evidence.build_bundle(fixture.root / "request.json", output)
+    assert result["status"] == "BLOCKED"
+    assert {"artifact": "payload_codec", "reason": "plaintext_mismatch"} in result["invalid"]
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("name", ("raw_request", "raw_response"))
+def test_loopback_requires_the_exact_independent_wire_bytes(
+    tmp_path: Path, name: str,
+) -> None:
+    """A producer's matching digest claims cannot authenticate substituted wire bytes."""
+    fixture = _fixture(tmp_path)
+    fixture.descriptors[name] = fixture.put(f"{name}.bin", b"substituted private wire bytes")
+    fixture.put_request({"schema": "captured-evidence-request/v1", "artifacts": fixture.descriptors})
+    output = tmp_path / "bundle"
+    result = evidence.build_bundle(fixture.root / "request.json", output)
+    assert result["status"] == "BLOCKED"
+    assert {"artifact": "wire_oracle", "reason": "wire_identity"} in result["invalid"]
+    assert not output.exists()
+
+
+def test_stage2_listing_must_match_the_independent_response_program(
+    tmp_path: Path,
+) -> None:
+    """A stage2 declaration for another program must not pass the mandatory gate."""
+    fixture = _fixture(tmp_path)
+    fixture.descriptors["stage2_program"] = fixture.put("stage2-program.bin", b"other response program")
+    stage2 = fixture.values["stage2"]
+    stage2["response_program_sha256"] = fixture.descriptors["stage2_program"]["sha256"]
+    stage2["response_program_fnv1a64"] = _fnv(b"other response program")
+    fixture.rewrite("stage2", stage2)
+    loopback = fixture.values["loopback"]
+    loopback["proof"]["response_program_sha256"] = fixture.descriptors["stage2_program"]["sha256"]
+    loopback["proof"]["expected_response_program_sha256"] = fixture.descriptors["stage2_program"]["sha256"]
+    fixture.rewrite("loopback", loopback)
+    fixture.put_request({"schema": "captured-evidence-request/v1", "artifacts": fixture.descriptors})
+    output = tmp_path / "bundle"
+    result = evidence.build_bundle(fixture.root / "request.json", output)
+    assert result["status"] == "BLOCKED"
+    assert {"artifact": "stage2", "reason": "response_program_mismatch"} in result["invalid"]
+    assert not output.exists()
+
+
+def test_safari_self_declaration_cannot_replace_native_verification(
+    tmp_path: Path,
+) -> None:
+    """Native verification must bind the exact frame, not only production_identity_claim."""
+    fixture = _fixture(tmp_path)
+    verification = fixture.values["native_verification"]
+    verification["clean_frame_sha256"] = "0" * 64
+    fixture.rewrite("native_verification", verification)
+    output = tmp_path / "bundle"
+    result = evidence.build_bundle(fixture.root / "request.json", output)
+    assert result["status"] == "BLOCKED"
+    assert {"artifact": "native_verification", "reason": "native_identity"} in result["invalid"]
+    assert not output.exists()
+
+
+def test_stage2_listing_failures_cannot_be_promoted_to_pass(tmp_path: Path) -> None:
+    """A present but failed source-matched stage2 Listing is still a hard stop."""
+    fixture = _fixture(tmp_path)
+    stage2 = fixture.values["stage2"]
+    stage2["listing"]["undecoded"] = 1
+    fixture.rewrite("stage2", stage2)
+    output = tmp_path / "bundle"
+    result = evidence.build_bundle(fixture.root / "request.json", output)
+    assert result["status"] == "BLOCKED"
+    assert {"artifact": "stage2", "reason": "source_matched_listing_required"} in result["invalid"]
+    assert not output.exists()
+
+
+def _rebind_payload_oracle(fixture: Fixture) -> None:
+    payload = fixture.values["payload_codec"]
+    payload["oracle"]["artifact_sha256"] = fixture.descriptors["payload_oracle"]["sha256"]
+    fixture.rewrite("payload_codec", payload)
+
+
+def _rebind_wire_oracle(fixture: Fixture) -> None:
+    wire = fixture.values["wire_oracle"]
+    wire["request"] = fixture.descriptors["raw_request"]
+    wire["response"] = fixture.descriptors["raw_response"]
+    fixture.rewrite("wire_oracle", wire)
+    production = json.loads((fixture.root / "production-wire.json").read_text())
+    production["request"] = fixture.descriptors["raw_request"]
+    production["response"] = fixture.descriptors["raw_response"]
+    fixture.descriptors["production_wire"] = fixture.put("production-wire.json", _json_bytes(production))
+    loopback = fixture.values["loopback"]
+    loopback["transport"]["wire_oracle_sha256"] = fixture.descriptors["wire_oracle"]["sha256"]
+    loopback["transport"]["production_wire_sha256"] = fixture.descriptors["production_wire"]["sha256"]
+    loopback["transport"]["raw_request_sha256"] = fixture.descriptors["raw_request"]["sha256"]
+    loopback["transport"]["raw_response_sha256"] = fixture.descriptors["raw_response"]["sha256"]
+    fixture.rewrite("loopback", loopback)
+
+
+def test_coherently_rebound_same_implementation_payload_is_rejected(tmp_path: Path) -> None:
+    """Rehashing a same-implementation reference must not restore provenance."""
+    fixture = _fixture(tmp_path)
+    oracle = fixture.values["payload_oracle"]
+    oracle["producer"] = "production-payload-builder"
+    oracle["implementation"] = "payload::build"
+    oracle["plaintext"] = fixture.put("reference-plaintext.json", b'{"sameImplementation":true}')
+    fixture.rewrite("payload_oracle", oracle)
+    fixture.descriptors["production_plaintext"] = fixture.put(
+        "production-plaintext.json", b'{"sameImplementation":true}',
+    )
+    _rebind_payload_oracle(fixture)
+    output = tmp_path / "bundle"
+    result = evidence.build_bundle(fixture.root / "request.json", output)
+    assert result["status"] == "BLOCKED"
+    assert {"artifact": "payload_oracle", "reason": "provenance_invalid"} in result["invalid"]
+    assert not output.exists()
+
+
+def test_coherently_rebound_synthetic_wire_is_rejected(tmp_path: Path) -> None:
+    """Synthetic response labels remain invalid even after every descriptor is rehashed."""
+    fixture = _fixture(tmp_path)
+    wire = fixture.values["wire_oracle"]
+    wire["producer"] = "synthetic-loopback"
+    fixture.rewrite("wire_oracle", wire)
+    _rebind_wire_oracle(fixture)
+    output = tmp_path / "bundle"
+    result = evidence.build_bundle(fixture.root / "request.json", output)
+    assert result["status"] == "BLOCKED"
+    assert {"artifact": "wire_oracle", "reason": "provenance_invalid"} in result["invalid"]
+    assert not output.exists()
+
+
+def test_synthetic_response_claim_is_rejected(tmp_path: Path) -> None:
+    """The legacy synthetic response label cannot pass the real-response gate."""
+    fixture = _fixture(tmp_path)
+    loopback = fixture.values["loopback"]
+    loopback["transport"]["response"] = "synthetic-2xx-masked-base64"
+    fixture.rewrite("loopback", loopback)
+    output = tmp_path / "bundle"
+    result = evidence.build_bundle(fixture.root / "request.json", output)
+    assert result["status"] == "BLOCKED"
+    assert result["invalid"] == [{
+        "artifact": "loopback", "reason": "transport_provenance_invalid",
+    }]
+    assert not output.exists()
+
+
+def test_coherently_rebound_unrelated_response_and_program_are_rejected(tmp_path: Path) -> None:
+    """The builder must derive the response program instead of trusting a new declaration."""
+    fixture = _fixture(tmp_path)
+    program = b"unrelated response program"
+    inner = base64.b64encode(program)
+    ray = fixture.values["wire_oracle"]["ray"]
+    mask = 32
+    for byte in (ray + "_0").encode("ascii"):
+        mask ^= byte
+    response = base64.b64encode(bytes(
+        (byte + mask + index % 65535) % 255 for index, byte in enumerate(inner)
+    ))
+    fixture.descriptors["raw_response"] = fixture.put("raw-response.bin", response)
+    fixture.descriptors["stage2_program"] = fixture.put("stage2-program.bin", b"declared other program")
+    _rebind_wire_oracle(fixture)
+    stage2 = fixture.values["stage2"]
+    stage2["response_program_sha256"] = fixture.descriptors["stage2_program"]["sha256"]
+    stage2["response_program_fnv1a64"] = _fnv(b"declared other program")
+    fixture.rewrite("stage2", stage2)
+    output = tmp_path / "bundle"
+    result = evidence.build_bundle(fixture.root / "request.json", output)
+    assert result["status"] == "BLOCKED"
+    assert {"artifact": "stage2", "reason": "response_program_mismatch"} in result["invalid"]
+    assert not output.exists()
+
+
+def test_coherently_rebound_non_native_safari_is_rejected(tmp_path: Path) -> None:
+    """A non-native execution record cannot be repaired by matching its declared hashes."""
+    fixture = _fixture(tmp_path)
+    execution = json.loads((fixture.root / "native-execution.json").read_text())
+    execution["runner"] = "playwright-webkit"
+    execution["native_api"] = "page.evaluate"
+    fixture.descriptors["native_execution"] = fixture.put(
+        "native-execution.json", _json_bytes(execution),
+    )
+    fixture.put_request({"schema": "captured-evidence-request/v1", "artifacts": fixture.descriptors})
+    output = tmp_path / "bundle"
+    result = evidence.build_bundle(fixture.root / "request.json", output)
+    assert result["status"] == "BLOCKED"
+    assert {"artifact": "native_execution", "reason": "execution_invalid"} in result["invalid"]
+    assert not output.exists()
+
+
+def test_malformed_raw_response_is_blocked_without_exception(tmp_path: Path) -> None:
+    """Invalid outer base64 must produce a sanitized BLOCKED result, not a traceback."""
+    fixture = _fixture(tmp_path)
+    fixture.descriptors["raw_response"] = fixture.put("raw-response.bin", b"not base64!")
+    _rebind_wire_oracle(fixture)
+    fixture.put_request({"schema": "captured-evidence-request/v1", "artifacts": fixture.descriptors})
+    output = tmp_path / "bundle"
+    result = evidence.build_bundle(fixture.root / "request.json", output)
+    assert result["status"] == "BLOCKED"
+    assert {"artifact": "wire_oracle", "reason": "response_decode_invalid"} in result["invalid"]
+    assert not output.exists()
+
+
+def test_invalid_native_verifier_does_not_reach_unbound_hash_checks(tmp_path: Path) -> None:
+    """A bad producer must return BLOCKED before native execution hash validation."""
+    fixture = _fixture(tmp_path)
+    verification = fixture.values["native_verification"]
+    verification["producer"] = "unverified-producer"
+    fixture.rewrite("native_verification", verification)
+    output = tmp_path / "bundle"
+    result = evidence.build_bundle(fixture.root / "request.json", output)
+    assert result["status"] == "BLOCKED"
+    assert result["invalid"] == [{
+        "artifact": "native_verification", "reason": "verification_invalid",
+    }]
+    assert not output.exists()
+
+
+def test_missing_reference_plaintext_is_blocked_without_exception(tmp_path: Path) -> None:
+    """A missing independent plaintext file must not reach uninitialized identity checks."""
+    fixture = _fixture(tmp_path)
+    (fixture.root / "reference-plaintext.json").unlink()
+    output = tmp_path / "bundle"
+    result = evidence.build_bundle(fixture.root / "request.json", output)
+    assert result["status"] == "BLOCKED"
+    assert result["missing"] == ["payload_oracle.plaintext"]
+    assert result["invalid"] == []
+    assert not output.exists()
+
+
+def test_reference_plaintext_hash_mismatch_is_blocked_without_exception(tmp_path: Path) -> None:
+    """A stale independent plaintext descriptor must fail before identity comparison."""
+    fixture = _fixture(tmp_path)
+    (fixture.root / "reference-plaintext.json").write_bytes(b"changed after descriptor")
+    output = tmp_path / "bundle"
+    result = evidence.build_bundle(fixture.root / "request.json", output)
+    assert result["status"] == "BLOCKED"
+    assert result["missing"] == []
+    assert result["invalid"] == [{
+        "artifact": "payload_oracle.plaintext", "reason": "descriptor_mismatch",
+    }]
+    assert not output.exists()
+
+
+def test_listing_total_includes_auxiliary_closures_beyond_13_prefix_steps(
+    tmp_path: Path,
+) -> None:
+    """Thirteen prefix steps must not be misused as the total Listing instruction count."""
+    fixture = _fixture(tmp_path)
+    output = tmp_path / "bundle"
+    assert evidence.build_bundle(fixture.root / "request.json", output)["status"] == "PASS"
+    listing = json.loads((output / "02-captured-listing.json").read_text())
+    assert listing["instructions_total"] == 14
+    assert listing["initialization_instructions"] == 13
+
+    fixture = _fixture(tmp_path / "second")
+    listing = fixture.values["listing"]
+    listing["proof"]["instructions_total"] = 13
+    fixture.rewrite("listing", listing)
+    result = evidence.build_bundle(fixture.root / "request.json", tmp_path / "second-bundle")
+    assert result["status"] == "BLOCKED"
+    assert result["invalid"] == [{"artifact": "listing", "reason": "instruction_count"}]
+    assert not (tmp_path / "second-bundle").exists()

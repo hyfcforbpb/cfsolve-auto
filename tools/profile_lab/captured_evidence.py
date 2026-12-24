@@ -12,15 +12,20 @@ The request schema is ``captured-evidence-request/v1``::
 A descriptor is ``{"path": str, "bytes": int, "sha256": str}``. Relative paths
 are resolved beside the document containing the descriptor. The required artifact names
 are source, program, source_control, runtime, prefix, native_replay, differential,
-listing, installation, payload_codec, clean_frame, clean_frame_evidence,
-profile_preflight, loopback, and acceptance. Proof envelope schemas are versioned and
-strict; see the tests for complete hermetic examples. They are producer contracts, not
-evidence that can be invented by this assembler.
+listing, installation, payload_codec, payload_oracle, production_plaintext, wire_oracle,
+production_wire, raw_request, raw_response, stage2_program, stage2, clean_frame,
+clean_frame_evidence, native_verification, native_execution, profile_preflight, loopback,
+and acceptance. Proof envelope
+schemas are versioned and strict; see the tests for complete hermetic examples.
+Independent oracle and native verification artifacts are mandatory producer inputs,
+not evidence that can be invented by this assembler. Private bytes are never published.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 from dataclasses import dataclass
 import hashlib
 import io
@@ -61,8 +66,14 @@ _REQUIRED_ARTIFACTS = frozenset({
     "source", "program", "source_control", "runtime", "prefix", "native_replay",
     "differential", "listing", "installation", "payload_codec", "clean_frame",
     "clean_frame_evidence", "profile_preflight", "loopback", "acceptance",
+    "payload_oracle", "wire_oracle", "raw_request", "raw_response",
+    "stage2_program", "stage2", "native_verification",
+    "native_execution", "production_plaintext", "production_wire",
 })
-_JSON_ARTIFACTS = _REQUIRED_ARTIFACTS - {"source", "program"}
+_JSON_ARTIFACTS = _REQUIRED_ARTIFACTS - {
+    "source", "program", "raw_request", "raw_response", "stage2_program",
+    "production_plaintext",
+}
 _ZERO_LISTING_FIELDS = (
     "failures_total", "past_end", "undecoded", "no_handler", "faults",
     "too_many_paths", "depth_limited", "unfollowed", "throwing",
@@ -85,7 +96,6 @@ _OUTPUT_NAMES = {
     "acceptance": "07-acceptance-offline.json",
 }
 _EXTRA_PROOF_FIELDS = {
-    "listing": {"instructions_total"},
     "profile_preflight": {"same_intended_identity", "native_deserialization", "inverse_properties"},
 }
 
@@ -636,15 +646,24 @@ def _proofs(
         "write_order": True, "types": True, "omissions": True, "overwrites": True,
         "getters": True, "callbacks": True, "changed_inputs": True,
     }
-    if envelopes["payload_codec"]["selection"] != selection or envelopes["payload_codec"]["oracle"] != oracle:
+    payload_oracle_claim = envelopes["payload_codec"]["oracle"]
+    if (
+        envelopes["payload_codec"]["selection"] != selection
+        or not isinstance(payload_oracle_claim, dict)
+        or any(payload_oracle_claim.get(key) != value for key, value in oracle.items())
+    ):
         report.fail("payload_codec", "payload_oracle_invalid")
 
     transport = {
         "payload_source": "captured-prepared-session", "encoder": "SessionEncoder",
-        "call": "Channel::submit", "response": "synthetic-2xx-masked-base64",
+        "call": "Channel::submit", "response": "captured-2xx-masked-base64",
         "independent_body_oracle": True, "independent_response_oracle": True,
     }
-    if envelopes["loopback"]["transport"] != transport:
+    transport_claim = envelopes["loopback"]["transport"]
+    if (
+        not isinstance(transport_claim, dict)
+        or any(transport_claim.get(key) != value for key, value in transport.items())
+    ):
         report.fail("loopback", "transport_provenance_invalid")
 
     harness = {
@@ -667,7 +686,12 @@ def _proofs(
         report.fail("profile_preflight", "native_identity")
 
     outputs = {name: _proof_output(name, envelope) for name, envelope in envelopes.items()}
-    if documents["listing"]["proof"].get("instructions_total") != _PREFIX_STEPS:
+    listing_proof = documents["listing"]["proof"]
+    if (
+        type(listing_proof.get("instructions_total")) is not int
+        or listing_proof["instructions_total"] < _PREFIX_STEPS + 1
+        or listing_proof.get("initialization_instructions") != _PREFIX_STEPS
+    ):
         report.fail("listing", "instruction_count")
     for field in _ZERO_LISTING_FIELDS:
         if documents["listing"]["proof"].get(field) != 0:
@@ -778,6 +802,258 @@ def _clean_frame_document(
     }
 
 
+def _independent_evidence(
+    documents: dict[str, Any],
+    artifacts: dict[str, _Artifact],
+    runtime: dict[str, _Artifact],
+    report: _Report,
+) -> None:
+    """Bind producer claims to explicit, separately supplied private artifacts."""
+    if report.blocked:
+        return
+    oracle = documents["payload_oracle"]
+    oracle_fields = {
+        "schema", "source_sha256", "program_sha256", "capture_sha256", "producer",
+        "implementation", "ordered_fields_sha256", "evaluated_values_sha256",
+        "write_order_sha256", "plaintext",
+    }
+    payload_claim = documents["payload_codec"].get("oracle", {})
+    if not _exact(oracle, oracle_fields) or oracle.get("schema") != "independent-payload-oracle/v1":
+        report.fail("payload_oracle", "schema_invalid")
+    elif (
+        oracle["source_sha256"] != artifacts["source"].sha256
+        or oracle["program_sha256"] != artifacts["program"].sha256
+        or oracle["capture_sha256"] != artifacts["prefix"].sha256
+        or oracle["producer"] != "independent-reference-evaluator"
+        or oracle["implementation"] != "independent-reference-v1"
+    ):
+        report.fail("payload_oracle", "provenance_invalid")
+    else:
+        reference = _load_descriptor(
+            oracle["plaintext"], artifacts["payload_oracle"].path.parent,
+            "payload_oracle.plaintext", report,
+        )
+        if reference is None:
+            return
+        production = artifacts["production_plaintext"]
+        if production.data != reference.data:
+            report.fail("payload_codec", "plaintext_mismatch")
+        expected_claim = {
+            "artifact_sha256": artifacts["payload_oracle"].sha256,
+            "plaintext_sha256": reference.sha256,
+            "production_plaintext_sha256": production.sha256,
+            "ordered_fields_sha256": oracle["ordered_fields_sha256"],
+            "evaluated_values_sha256": oracle["evaluated_values_sha256"],
+            "write_order_sha256": oracle["write_order_sha256"],
+        }
+        if any(payload_claim.get(key) != value for key, value in expected_claim.items()):
+            report.fail("payload_codec", "payload_oracle_identity")
+        proof = documents["payload_codec"]["proof"]
+        for key in ("ordered_fields", "evaluated_values", "write_order"):
+            if proof.get(f"{key}_sha256") != proof.get(f"oracle_{key}_sha256"):
+                report.fail("payload_codec", "payload_oracle_identity")
+
+    if report.blocked:
+        return
+    wire = documents["wire_oracle"]
+    wire_fields = {
+        "schema", "source_sha256", "program_sha256", "capture_sha256", "producer",
+        "implementation", "ray", "request", "response",
+    }
+    if not _exact(wire, wire_fields) or wire.get("schema") != "independent-wire-oracle/v1":
+        report.fail("wire_oracle", "schema_invalid")
+        return
+    if (
+        wire["source_sha256"] != artifacts["source"].sha256
+        or wire["program_sha256"] != artifacts["program"].sha256
+        or wire["capture_sha256"] != artifacts["prefix"].sha256
+        or wire["producer"] != "independent-reference-wire"
+        or wire["implementation"] != "independent-wire-v1"
+        or not isinstance(wire["ray"], str)
+        or not wire["ray"].isascii()
+        or not wire["ray"]
+    ):
+        report.fail("wire_oracle", "provenance_invalid")
+        return
+    for key, name in (("request", "raw_request"), ("response", "raw_response")):
+        descriptor = wire[key]
+        artifact = artifacts[name]
+        if (
+            not isinstance(descriptor, dict)
+            or descriptor.get("bytes") != len(artifact.data)
+            or descriptor.get("sha256") != artifact.sha256
+        ):
+            report.fail("wire_oracle", "wire_identity")
+    production_wire = documents["production_wire"]
+    if (
+        not _exact(production_wire, {"schema", "implementation", "request", "response"})
+        or production_wire.get("schema") != "captured-production-wire/v1"
+        or production_wire.get("implementation") != "SessionEncoder+Channel::submit"
+    ):
+        report.fail("production_wire", "schema_invalid")
+    else:
+        for key, name in (("request", "raw_request"), ("response", "raw_response")):
+            reference = _load_descriptor(
+                production_wire[key], artifacts["production_wire"].path.parent,
+                f"production_wire.{key}", report,
+            )
+            if reference is not None and reference.data != artifacts[name].data:
+                report.fail("production_wire", "wire_mismatch")
+    if report.blocked:
+        return
+    transport = documents["loopback"].get("transport", {})
+    expected_transport = {
+        "wire_oracle_sha256": artifacts["wire_oracle"].sha256,
+        "production_wire_sha256": artifacts["production_wire"].sha256,
+        "raw_request_sha256": artifacts["raw_request"].sha256,
+        "raw_response_sha256": artifacts["raw_response"].sha256,
+    }
+    if any(transport.get(key) != value for key, value in expected_transport.items()):
+        report.fail("loopback", "transport_provenance_invalid")
+    loopback = documents["loopback"]["proof"]
+    if (
+        loopback.get("body_sha256") != artifacts["raw_request"].sha256
+        or loopback.get("expected_body_sha256") != artifacts["raw_request"].sha256
+        or loopback.get("response_program_sha256") != artifacts["stage2_program"].sha256
+        or loopback.get("expected_response_program_sha256") != artifacts["stage2_program"].sha256
+        or loopback.get("content_length") != len(artifacts["raw_response"].data)
+        or loopback.get("body_bytes") != len(artifacts["raw_response"].data)
+        or not 200 <= loopback.get("response_status", 0) < 300
+        or documents["payload_codec"]["proof"].get("raw_envelope_sha256")
+        != artifacts["raw_request"].sha256
+    ):
+        report.fail("loopback", "wire_identity")
+    try:
+        mask = 32
+        for byte in (wire["ray"] + "_0").encode("ascii"):
+            mask ^= byte
+        outer = base64.b64decode(artifacts["raw_response"].data, validate=True)
+        inner = bytes(
+            (byte - mask - index % 65535) % 255 for index, byte in enumerate(outer)
+        )
+        response_program = base64.b64decode(inner, validate=True)
+    except (ValueError, UnicodeError, binascii.Error):
+        report.fail("wire_oracle", "response_decode_invalid")
+        return
+    if response_program != artifacts["stage2_program"].data:
+        report.fail("stage2", "response_program_mismatch")
+
+    if report.blocked:
+        return
+    stage2 = documents["stage2"]
+    stage2_fields = {
+        "schema", "source_sha256", "response_program_sha256",
+        "response_program_fnv1a64", "listing",
+    }
+    listing_fields = {
+        "source_matched", "instructions", "functions", "failures_total", "past_end",
+        "undecoded", "no_handler", "faults", "too_many_paths", "depth_limited",
+        "unfollowed", "throwing",
+    }
+    listing = stage2.get("listing") if isinstance(stage2, dict) else None
+    if not _exact(stage2, stage2_fields) or stage2.get("schema") != "captured-stage2-evidence/v1":
+        report.fail("stage2", "schema_invalid")
+    elif not _exact(listing, listing_fields):
+        report.fail("stage2", "listing_schema_invalid")
+    elif (
+        stage2["source_sha256"] != artifacts["source"].sha256
+        or stage2["response_program_sha256"] != artifacts["stage2_program"].sha256
+        or stage2["response_program_fnv1a64"] != _fnv1a64(artifacts["stage2_program"].data)
+        or listing["source_matched"] is not True
+        or not isinstance(listing["instructions"], list)
+        or not listing["instructions"]
+        or any(
+            not _exact(instruction, {"pc", "input_key", "opcode", "path", "next_pc"})
+            or any(type(instruction[key]) is not int or instruction[key] < 0
+                   for key in ("pc", "input_key", "opcode", "path"))
+            or (instruction["next_pc"] is not None and (
+                type(instruction["next_pc"]) is not int or instruction["next_pc"] < 0
+            ))
+            for instruction in listing["instructions"]
+        )
+        or not isinstance(listing["functions"], list)
+        or not listing["functions"]
+        or any(
+            not _exact(function, {"entry_pc", "entry_key", "instruction_indices"})
+            or type(function["entry_pc"]) is not int
+            or type(function["entry_key"]) is not int
+            or not isinstance(function["instruction_indices"], list)
+            or not function["instruction_indices"]
+            or any(
+                type(index) is not int or not 0 <= index < len(listing["instructions"])
+                for index in function["instruction_indices"]
+            )
+            for function in listing["functions"]
+        )
+        or any(listing[field] != 0 for field in listing_fields - {
+            "source_matched", "instructions", "functions",
+        })
+    ):
+        report.fail("stage2", "source_matched_listing_required")
+
+    if report.blocked:
+        return
+    verification = documents["native_verification"]
+    verification_fields = {
+        "schema", "producer", "clean_frame_sha256", "profile_sha256",
+        "native_build_sha256", "native_runner_sha256", "wheel_sha256",
+        "clean_frame", "preflight",
+    }
+    clean_checks = {
+        "schema_valid": True, "required_roots": True, "inline_frame": True,
+        "headless": True, "about_blank": True, "network_navigation": False,
+        "cookie_value_read": False,
+    }
+    preflight_checks = {
+        "native_deserialization": True, "packaged_profile_matches": True,
+        "installed_profile_matches": True, "wheel_profile_matches": True,
+        "wheel_native_matches": True, "native_only": True,
+    }
+    expected_hashes = {
+        "clean_frame_sha256": artifacts["clean_frame"].sha256,
+        "profile_sha256": runtime["profile"].sha256,
+        "native_build_sha256": runtime["native_build"].sha256,
+        "native_runner_sha256": runtime["native_runner"].sha256,
+        "wheel_sha256": runtime["wheel"].sha256,
+    }
+    if not _exact(verification, verification_fields) or verification.get("schema") != "native-safari-verification/v1":
+        report.fail("native_verification", "schema_invalid")
+    elif (
+        verification["producer"] != "independent-native-verifier"
+        or verification["clean_frame"] != clean_checks
+        or verification["preflight"] != preflight_checks
+    ):
+        report.fail("native_verification", "verification_invalid")
+    else:
+        if any(verification.get(key) != value for key, value in expected_hashes.items()):
+            report.fail("native_verification", "native_identity")
+    if report.blocked:
+        return
+    execution = documents["native_execution"]
+    execution_fields = {
+        "schema", "runner", "native_api", "native_build_sha256", "native_runner_sha256",
+        "wheel_sha256", "profile_sha256", "clean_frame_sha256", "exit_status",
+        "from_json_result", "has_jsd_clean_frame_result", "packaged_profile_result",
+        "installed_profile_result", "wheel_profile_result", "wheel_native_result",
+    }
+    if not _exact(execution, execution_fields) or execution.get("schema") != "native-safari-execution-record/v1":
+        report.fail("native_execution", "schema_invalid")
+    elif (
+        execution["runner"] != "independent-native-harness"
+        or execution["native_api"] != "Browser.from_json+has_jsd_clean_frame"
+        or execution["exit_status"] != 0
+        or execution["from_json_result"] != "success"
+        or execution["has_jsd_clean_frame_result"] is not True
+        or any(execution[field] != "exact_match" for field in (
+            "packaged_profile_result", "installed_profile_result",
+            "wheel_profile_result", "wheel_native_result",
+        ))
+    ):
+        report.fail("native_execution", "execution_invalid")
+    elif any(execution.get(key) != value for key, value in expected_hashes.items()):
+        report.fail("native_execution", "native_identity")
+
+
 def _assemble(path: Path) -> tuple[dict[str, dict[str, Any]] | None, dict[str, Any]]:
     report = _Report()
     artifacts = _read_request(path, report)
@@ -829,6 +1105,7 @@ def _assemble(path: Path) -> tuple[dict[str, dict[str, Any]] | None, dict[str, A
         return None, report.result()
     oracle_steps, entries, capture_sha256 = replay
     outputs = _proofs(documents, artifacts, runtime, report)
+    _independent_evidence(documents, artifacts, runtime, report)
     try:
         profile_document = _parse_json(runtime["profile"].data)
     except (UnicodeError, ValueError):

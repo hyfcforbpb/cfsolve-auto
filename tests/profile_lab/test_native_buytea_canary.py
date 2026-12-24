@@ -1643,6 +1643,7 @@ def _offline_documents() -> dict[str, dict[str, Any]]:
             root_input_key=211,
             root_opcode=182,
             initialization_instructions=13,
+            instructions_total=14,
         ),
         "03-captured-installation.json": document(
             built_target=True,
@@ -2140,6 +2141,31 @@ class TestOfflineEvidencePreflight:
         result = _offline_validator(canary)(tmp_path)
         assert result["status"] == "FAILED"
         assert result["stage"] == "01-captured-prefix"
+
+    def test_listing_total_is_not_limited_to_13_main_prefix_steps(
+        self, tmp_path: Path,
+    ) -> None:
+        """Auxiliary closure instructions are additional to the 13 captured prefix steps."""
+        canary = _import_canary()
+        documents = _offline_documents()
+        listing = documents["02-captured-listing.json"]
+        assert listing["instructions_total"] == 14
+        assert listing["initialization_instructions"] == 13
+        _write_offline_bundle(tmp_path, documents)
+        assert _offline_validator(canary)(tmp_path)["status"] == "PASS"
+
+    @pytest.mark.parametrize("instructions_total", (12, 13))
+    def test_listing_total_must_cover_initialization_and_auxiliary_closures(
+        self, tmp_path: Path, instructions_total: int,
+    ) -> None:
+        """Dropping auxiliary closure coverage or initialization must fail closed."""
+        canary = _import_canary()
+        documents = _offline_documents()
+        documents["02-captured-listing.json"]["instructions_total"] = instructions_total
+        _write_offline_bundle(tmp_path, documents)
+        result = _offline_validator(canary)(tmp_path)
+        assert result["status"] == "FAILED"
+        assert result["stage"] == "02-captured-listing"
 
     @pytest.mark.parametrize(
         ("name", "field"),

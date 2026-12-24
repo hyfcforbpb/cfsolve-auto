@@ -595,6 +595,7 @@ _DOCUMENT_SCHEMAS = {
         "root_input_key": _NONNEGATIVE,
         "root_opcode": _NONNEGATIVE,
         "initialization_instructions": _POSITIVE,
+        "instructions_total": _POSITIVE,
     }),
     "03-captured-installation.json": _document_schema({
         "built_target": True,
@@ -951,6 +952,7 @@ def validate_offline_evidence(
         or listing["root_input_key"] != root["input_key"]
         or listing["root_opcode"] != root["opcode"]
         or listing["initialization_instructions"] != total
+        or listing["instructions_total"] <= listing["initialization_instructions"]
     ):
         return _offline_failure("02-captured-listing.json")
 
