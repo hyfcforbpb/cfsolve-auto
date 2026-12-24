@@ -1,5 +1,6 @@
 use oxc::ast::AstKind;
 use oxc::ast::ast::{Expression, Function, MemberExpression, Statement};
+use oxc::syntax::operator::{BinaryOperator, LogicalOperator};
 use sha2::{Digest, Sha256};
 
 use super::{CapturedDefinition, CapturedLayout, CapturedSession};
@@ -13,7 +14,7 @@ use crate::vm::machine::Definition;
 use crate::vm::registers::Members;
 use crate::vm::session::{Handler, HandlerFunction};
 use crate::vm::value::Value;
-use crate::vm::{CapturedEntry, CapturedPrefix, Exit, HashMap, Position};
+use crate::vm::{CapturedEntry, CapturedPrefix, Constant, Exit, HashMap, Path, Position, Term};
 
 const PROGRAM: &[u8] = &[101, 0, 0, 0, 0, 101];
 type LayoutMutation = (&'static str, fn(&mut CapturedLayout));
@@ -402,6 +403,163 @@ fn captured_prefix_rejects_two_paths_to_the_next_capture() {
     );
 
     assert!(error.to_string().contains("captured_prefix_ambiguous_path"));
+}
+
+fn ambiguous_witness_source() -> String {
+    SOURCE.replace(
+        "        function terminal_handler(machine) {",
+        "        function branch_handler(machine) {\n\
+             if (machine.R[7]) {\n\
+                 machine.R[8] = 1;\n\
+                 machine.R[machine.pcField] = 5;\n\
+             } else {\n\
+                 machine.R[8] = 2;\n\
+                 machine.R[machine.pcField] = 5;\n\
+             }\n\
+         }\n\
+         function terminal_handler(machine) {",
+    )
+}
+
+fn ambiguous_witness_prefix<'a>(
+    source: &'a Source,
+    conditions: Vec<(Term, bool)>,
+) -> CapturedPrefix<'a> {
+    let mut branch = captured_with_handler(source.script(), entry(), "branch_handler");
+    branch.path_witness = Some(super::CapturedPathWitness { conditions });
+    CapturedPrefix::from_steps(vec![
+        branch,
+        captured_with_handler(source.script(), terminal_entry(), "terminal_handler"),
+    ])
+    .unwrap()
+}
+
+#[test]
+fn captured_prefix_witness_selects_the_observed_branch_at_any_entry() {
+    let text = ambiguous_witness_source();
+    let source = Source::try_new_captured(&text).unwrap();
+    let prefix = ambiguous_witness_prefix(&source, vec![(Term::Reg(7), false)]);
+
+    let listing = source
+        .disassemble_captured_prefix(PROGRAM, &prefix)
+        .unwrap();
+
+    let path = &listing.instructions[&0].paths[0];
+    assert_eq!(path.conditions, vec![(Term::Reg(7), false)]);
+    assert!(path.effects.iter().any(|effect| matches!(
+        effect,
+        crate::vm::Effect::Set(8, Term::Const(Constant::Number(2.0)))
+    )));
+}
+
+#[test]
+fn captured_prefix_rejects_a_contradictory_witness() {
+    let text = ambiguous_witness_source();
+    let source = Source::try_new_captured(&text).unwrap();
+    let prefix = ambiguous_witness_prefix(&source, vec![(Term::Reg(8), true)]);
+
+    let error = expected_error(
+        source.disassemble_captured_prefix(PROGRAM, &prefix),
+        "a contradictory witness must fail",
+    );
+
+    assert!(
+        error
+            .to_string()
+            .contains("captured_prefix_witness_mismatch")
+    );
+}
+
+#[test]
+fn captured_prefix_rejects_an_ambiguous_witness() {
+    let source = Source::try_new_captured(SOURCE).unwrap();
+    let mut captured = captured(source.script(), entry());
+    captured.path_witness = Some(super::CapturedPathWitness {
+        conditions: vec![(Term::Reg(7), true)],
+    });
+    let first = witness_test_path(vec![(Term::Reg(7), true)]);
+    let mut second = first.clone();
+    second.effects.push(crate::vm::Effect::Set(
+        8,
+        Term::Const(Constant::Number(1.0)),
+    ));
+
+    let error = super::select_witnessed_path(&captured, vec![first, second], 0).unwrap_err();
+
+    assert!(
+        error
+            .to_string()
+            .contains("captured_prefix_witness_ambiguous"),
+        "{error:#}"
+    );
+}
+
+fn witness_test_path(conditions: Vec<(Term, bool)>) -> Path {
+    Path {
+        conditions,
+        effects: Vec::new(),
+        exit: Exit::Next { pc: 125, key: 255 },
+    }
+}
+
+fn witness_test_captured<'a>(script: Script<'a>) -> CapturedDefinition<'a> {
+    captured(script, entry())
+}
+
+#[test]
+fn captured_witness_matches_a_complete_condition_vector() {
+    let source = Source::try_new_captured(SOURCE).unwrap();
+    let mut captured = witness_test_captured(source.script());
+    let conditions = vec![
+        (
+            Term::Logical(
+                LogicalOperator::And,
+                Box::new(Term::Binary(
+                    BinaryOperator::StrictInequality,
+                    Box::new(Term::Temp(1)),
+                    Box::new(Term::Const(Constant::Undefined)),
+                )),
+                Box::new(Term::Const(Constant::Bool(true))),
+            ),
+            true,
+        ),
+        (Term::Temp(8), true),
+    ];
+    captured.path_witness = Some(super::CapturedPathWitness {
+        conditions: conditions.clone(),
+    });
+
+    assert!(super::witnessed_path_match(
+        &captured,
+        &witness_test_path(conditions.clone())
+    ));
+    let mut wrong = conditions.clone();
+    wrong[1].1 = false;
+    assert!(!super::witnessed_path_match(
+        &captured,
+        &witness_test_path(wrong)
+    ));
+    assert!(!super::witnessed_path_match(
+        &captured,
+        &witness_test_path(conditions[..1].to_vec())
+    ));
+    let mut reordered = conditions;
+    reordered.reverse();
+    assert!(!super::witnessed_path_match(
+        &captured,
+        &witness_test_path(reordered)
+    ));
+}
+
+#[test]
+fn captured_witness_absence_does_not_match_a_path() {
+    let source = Source::try_new_captured(SOURCE).unwrap();
+    let captured = witness_test_captured(source.script());
+
+    assert!(!super::witnessed_path_match(
+        &captured,
+        &witness_test_path(vec![(Term::Temp(8), true)])
+    ));
 }
 
 #[test]

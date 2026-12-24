@@ -11,12 +11,12 @@ use oxc::ast::ast::{
 };
 use oxc::semantic::SymbolId;
 use oxc::span::{GetSpan, Span};
-use oxc::syntax::operator::{BinaryOperator, UnaryOperator};
+use oxc::syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
 use oxc::syntax::scope::ScopeId;
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 
-use super::{CapturedDefinition, CapturedLayout, CapturedSession};
+use super::{CapturedDefinition, CapturedLayout, CapturedPathWitness, CapturedSession};
 use crate::js;
 use crate::js::ast::{Binding, Script};
 use crate::script::Source;
@@ -24,7 +24,7 @@ use crate::vm::dispatch::{Decoder, Dispatch};
 use crate::vm::extract::{Accessors, Argument, DispatchLoop, RegisterIndex, RunFunction};
 use crate::vm::interpret::Builtin;
 use crate::vm::machine::Definition;
-use crate::vm::output::{CapturedEntry, Position};
+use crate::vm::output::{CapturedEntry, Constant, Position, Term};
 use crate::vm::registers::{Members, Stored};
 use crate::vm::session::{Handler, HandlerFunction};
 use crate::vm::value::{Callable, Value};
@@ -138,6 +138,8 @@ impl<'ast> CapturedDefinition<'ast> {
         let functions = declared_functions(script, body);
         let program = &capture["machine"]["program"];
         let program_hash = digest(program, "machine.program")?;
+        let path_witness =
+            captured_path_witness(capture, entry, source_hash.as_slice(), program_hash)?;
         let run = RunFunction {
             members,
             registers: "i".into(),
@@ -161,11 +163,12 @@ impl<'ast> CapturedDefinition<'ast> {
             arguments: Vec::new(),
             dispatch,
         };
-        Ok(Self::from_parts(
+        Ok(Self::from_parts_with_witness(
             definition,
             source_hash.into(),
             program_hash,
             entry,
+            path_witness,
             session,
             None,
         ))
@@ -1464,15 +1467,14 @@ impl<'ast> ValueConverter<'_, 'ast> {
                             parts
                                 .iter()
                                 .map(|part| {
-                                    part.as_str().filter(|part| {
-                                        !part.is_empty() && !part.contains('.')
-                                    })
+                                    part.as_str()
+                                        .filter(|part| !part.is_empty() && !part.contains('.'))
                                 })
                                 .collect::<Option<Vec<_>>>()
                         })
                         .map(|parts| parts.join("."));
-                    let proven = path.as_deref() == Some(identity)
-                        && value["proof"]["equals"] == identity;
+                    let proven =
+                        path.as_deref() == Some(identity) && value["proof"]["equals"] == identity;
                     if !proven {
                         return Ok(Value::Unavailable(Rc::new(
                             "native function identity is unproven".into(),
@@ -1760,6 +1762,137 @@ fn captured_entry(capture: &Json) -> Result<CapturedEntry> {
             byte(required_u64(entry, "inputKey")?, "captured input key")?,
         ),
         opcode: byte(required_u64(entry, "opcode")?, "captured opcode")?,
+    })
+}
+
+fn captured_path_witness(
+    capture: &Json,
+    entry: CapturedEntry,
+    source_sha256: &[u8],
+    program_sha256: [u8; 32],
+) -> Result<Option<CapturedPathWitness>> {
+    let Some(witness) = capture.get("pathWitness") else {
+        return Ok(None);
+    };
+    (|| {
+        let object = witness
+            .as_object()
+            .context("captured_path_witness is not an object")?;
+        ensure!(
+            object.keys().all(|key| matches!(
+                key.as_str(),
+                "schema" | "entry" | "sourceSha256" | "programSha256" | "conditions"
+            )),
+            "captured_path_witness has an unknown field"
+        );
+        ensure!(
+            witness["schema"] == "captured-path-witness-v1",
+            "captured_path_witness has an unsupported schema"
+        );
+        ensure!(
+            witness["entry"] == capture["entry"],
+            "captured_path_witness entry differs from its capture"
+        );
+        ensure!(
+            witness["entry"]["pc"] == entry.position.pc
+                && witness["entry"]["inputKey"] == entry.position.key
+                && witness["entry"]["opcode"] == entry.opcode,
+            "captured_path_witness entry is malformed"
+        );
+        for (field, expected) in [
+            ("sourceSha256", hex(source_sha256)),
+            ("programSha256", hex(&program_sha256)),
+        ] {
+            ensure!(
+                witness[field].as_str() == Some(expected.as_str()),
+                "captured_path_witness {field} differs from its capture"
+            );
+        }
+        let conditions = required_array(witness, "conditions")?;
+        ensure!(
+            !conditions.is_empty(),
+            "captured_path_witness conditions are empty"
+        );
+        let conditions = conditions
+            .iter()
+            .map(|condition| {
+                let object = condition
+                    .as_object()
+                    .context("captured_path_witness condition is not an object")?;
+                ensure!(
+                    object.len() == 2
+                        && object.contains_key("term")
+                        && object.contains_key("expected"),
+                    "captured_path_witness condition must contain only term and expected"
+                );
+                let expected = condition["expected"]
+                    .as_bool()
+                    .context("captured_path_witness expected value is not boolean")?;
+                Ok((captured_witness_term(&condition["term"])?, expected))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(CapturedPathWitness { conditions })
+    })()
+    .map(Some)
+    .with_context(|| "captured_path_witness is invalid")
+}
+
+fn captured_witness_term(term: &Json) -> Result<Term> {
+    let object = term
+        .as_object()
+        .context("captured_path_witness term is not an object")?;
+    let kind = required_string(term, "kind")?;
+    let fields: HashSet<&str> = match kind {
+        "undefined" | "null" => ["kind"].into_iter().collect(),
+        "bool" => ["kind", "value"].into_iter().collect(),
+        "temp" => ["kind", "index"].into_iter().collect(),
+        "unary" => ["kind", "operator", "argument"].into_iter().collect(),
+        "binary" | "logical" => ["kind", "operator", "left", "right"].into_iter().collect(),
+        _ => bail!("captured_path_witness term kind {kind} is unsupported"),
+    };
+    ensure!(
+        object.len() == fields.len() && object.keys().all(|key| fields.contains(key.as_str())),
+        "captured_path_witness {kind} term has missing or unknown fields"
+    );
+    Ok(match kind {
+        "undefined" => Term::Const(Constant::Undefined),
+        "null" => Term::Const(Constant::Null),
+        "bool" => Term::Const(Constant::Bool(
+            term["value"]
+                .as_bool()
+                .context("captured_path_witness bool is invalid")?,
+        )),
+        "temp" => Term::Temp(
+            required_u64(term, "index")?
+                .try_into()
+                .context("captured_path_witness temp index is too large")?,
+        ),
+        "unary" => Term::Unary(
+            match required_string(term, "operator")? {
+                "!" => UnaryOperator::LogicalNot,
+                _ => bail!("captured_path_witness unary operator is unsupported"),
+            },
+            Box::new(captured_witness_term(&term["argument"])?),
+        ),
+        "binary" => Term::Binary(
+            match required_string(term, "operator")? {
+                "!==" => BinaryOperator::StrictInequality,
+                _ => bail!("captured_path_witness binary operator is unsupported"),
+            },
+            Box::new(captured_witness_term(&term["left"])?),
+            Box::new(captured_witness_term(&term["right"])?),
+        ),
+        "logical" => Term::Logical(
+            match required_string(term, "operator")? {
+                "&&" => LogicalOperator::And,
+                "||" => LogicalOperator::Or,
+                "??" => LogicalOperator::Coalesce,
+                _ => bail!("captured_path_witness logical operator is unsupported"),
+            },
+            Box::new(captured_witness_term(&term["left"])?),
+            Box::new(captured_witness_term(&term["right"])?),
+        ),
+        _ => unreachable!(),
     })
 }
 
@@ -2387,6 +2520,178 @@ function factory() {
         );
     }
 
+    fn witness_json(capture: &Json, conditions: Json) -> Json {
+        json!({
+            "schema": "captured-path-witness-v1",
+            "entry": capture["entry"],
+            "sourceSha256": capture["machine"]["program"]["sha256"],
+            "programSha256": capture["machine"]["program"]["sha256"],
+            "conditions": conditions,
+        })
+    }
+
+    fn valid_witness(capture: &mut Json) {
+        let entry = capture["entry"].clone();
+        capture["pathWitness"] = witness_json(
+            &json!({"entry": entry, "machine": capture["machine"]}),
+            json!([witness_condition(witness_term("temp8"), true)]),
+        );
+        capture["pathWitness"]["sourceSha256"] = json!(hash(SOURCE));
+    }
+
+    fn witness_condition(term: Json, expected: bool) -> Json {
+        json!({"term": term, "expected": expected})
+    }
+
+    fn witness_term(kind: &str) -> Json {
+        match kind {
+            "temp8" => json!({"kind":"temp","index":8}),
+            "temp1Defined" => json!({
+                "kind":"logical", "operator":"&&",
+                "left": {
+                    "kind":"binary", "operator":"!==",
+                    "left":{"kind":"temp","index":1},
+                    "right":{"kind":"undefined"}
+                },
+                "right":{"kind":"bool","value":true}
+            }),
+            _ => panic!("unknown test term"),
+        }
+    }
+
+    fn bind_witness(capture: &Json) -> anyhow::Result<CapturedDefinition<'static>> {
+        let source = Box::leak(Box::new(Source::try_new_captured(SOURCE).unwrap()));
+        CapturedDefinition::from_json(
+            source,
+            SOURCE,
+            capture,
+            &spans(SOURCE),
+            &function_spans(SOURCE),
+        )
+    }
+
+    #[test]
+    fn json_binder_binds_a_complete_path_witness() {
+        let program = [182];
+        let mut capture = capture(&program, &spans(SOURCE), SOURCE);
+        valid_witness(&mut capture);
+        capture["pathWitness"]["conditions"] = json!([
+            witness_condition(witness_term("temp1Defined"), true),
+            witness_condition(witness_term("temp8"), true),
+        ]);
+
+        let captured = bind_witness(&capture).unwrap();
+
+        let conditions = &captured.path_witness.as_ref().unwrap().conditions;
+        assert_eq!(conditions.len(), 2);
+        assert!(matches!(conditions[0].0, Term::Logical(..)));
+        assert_eq!(conditions[1], (Term::Temp(8), true));
+    }
+
+    #[test]
+    fn json_binder_rejects_malformed_path_witnesses() {
+        let program = [182];
+        let valid = || {
+            let mut capture = capture(&program, &spans(SOURCE), SOURCE);
+            valid_witness(&mut capture);
+            capture
+        };
+        type Mutation = (&'static str, fn(&mut Json));
+        let cases: Vec<Mutation> = vec![
+            ("not an object", |capture| {
+                capture["pathWitness"] = json!(true)
+            }),
+            ("wrong schema", |capture| {
+                capture["pathWitness"]["schema"] = json!("other")
+            }),
+            ("missing conditions", |capture| {
+                capture["pathWitness"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("conditions");
+            }),
+            ("missing source identity", |capture| {
+                capture["pathWitness"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("sourceSha256");
+            }),
+            ("missing program identity", |capture| {
+                capture["pathWitness"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("programSha256");
+            }),
+            ("empty conditions", |capture| {
+                capture["pathWitness"]["conditions"] = json!([])
+            }),
+            ("unknown witness field", |capture| {
+                capture["pathWitness"]["pathIndex"] = json!(0)
+            }),
+            ("unknown condition field", |capture| {
+                capture["pathWitness"]["conditions"][0]["observation"] = json!(true);
+            }),
+            ("non-boolean expectation", |capture| {
+                capture["pathWitness"]["conditions"][0]["expected"] = json!(1);
+            }),
+            ("unknown term", |capture| {
+                capture["pathWitness"]["conditions"][0]["term"] =
+                    json!({"kind":"register","index":8});
+            }),
+            ("unknown operator", |capture| {
+                capture["pathWitness"]["conditions"][0]["term"] = json!({
+                    "kind":"binary", "operator":"===", "left":{"kind":"temp","index":8},
+                    "right":{"kind":"undefined"}
+                });
+            }),
+            ("unknown term field", |capture| {
+                capture["pathWitness"]["conditions"][0]["term"]["register"] = json!(8);
+            }),
+        ];
+        for (name, mutate) in cases {
+            let mut capture = valid();
+            mutate(&mut capture);
+            let error = expected_error(
+                bind_witness(&capture),
+                &format!("malformed path witness must fail: {name}"),
+            );
+            assert!(
+                error.to_string().contains("captured_path_witness"),
+                "{name}: {error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_binder_rejects_witness_entry_source_and_program_mismatches() {
+        let program = [182];
+        for (name, mutate) in [
+            (
+                "entry",
+                (|capture: &mut Json| capture["pathWitness"]["entry"]["pc"] = json!(1))
+                    as fn(&mut Json),
+            ),
+            ("source", |capture| {
+                capture["pathWitness"]["sourceSha256"] = json!("00")
+            }),
+            ("program", |capture| {
+                capture["pathWitness"]["programSha256"] = json!("00")
+            }),
+        ] {
+            let mut capture = capture(&program, &spans(SOURCE), SOURCE);
+            valid_witness(&mut capture);
+            mutate(&mut capture);
+            let error = expected_error(
+                bind_witness(&capture),
+                "incorrect witness identity must fail",
+            );
+            assert!(
+                error.to_string().contains("captured_path_witness"),
+                "{name}: {error:#}"
+            );
+        }
+    }
+
     #[test]
     fn json_binder_rejects_an_inconsistent_slot_256() {
         let source = Source::try_new_captured(SOURCE).unwrap();
@@ -2943,7 +3248,9 @@ function factory() {
                 ))
         ));
         assert!(matches!(&elements[2], Value::Function(_)));
-        assert!(matches!(&elements[3], Value::Unavailable(reason) if reason.contains("nested_value_unavailable")));
+        assert!(
+            matches!(&elements[3], Value::Unavailable(reason) if reason.contains("nested_value_unavailable"))
+        );
         capture["closures"][0]["fields"][1]["value"]["items"][1]["value"]["path"] =
             json!(["String.fromCharCode"]);
         let captured = CapturedDefinition::from_json(
@@ -2996,7 +3303,10 @@ function factory() {
         let Value::Array(elements) = &properties.borrow()[0].1 else {
             panic!("typed array is not numeric items")
         };
-        assert!(matches!(&elements.borrow()[..], [Value::Number(7.0), Value::Number(-2.0)]));
+        assert!(matches!(
+            &elements.borrow()[..],
+            [Value::Number(7.0), Value::Number(-2.0)]
+        ));
     }
 
     #[test]
@@ -3435,14 +3745,9 @@ function factory() {
             "functionLocation":location(&text, comparator_start),"proof":{"toString":true}
         }}));
 
-        let captured = CapturedDefinition::from_json(
-            &source,
-            &text,
-            &capture,
-            &spans(&text),
-            &functions,
-        )
-        .unwrap();
+        let captured =
+            CapturedDefinition::from_json(&source, &text, &capture, &spans(&text), &functions)
+                .unwrap();
         let sort = binding_value(&captured, "JE");
         let Value::Function(wrapper) = &sort else {
             panic!("JE is not a bound call wrapper")

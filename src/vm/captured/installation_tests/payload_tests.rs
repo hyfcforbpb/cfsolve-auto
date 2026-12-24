@@ -4,7 +4,8 @@ use std::sync::Arc;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use oxc::ast::AstKind;
-use oxc::ast::ast::{Expression, Function, MemberExpression, Statement};
+use oxc::ast::ast::{CallExpression, Expression, Function, MemberExpression, Statement};
+use oxc::ast_visit::{Visit, walk};
 use sha2::{Digest, Sha256};
 use url::Url;
 
@@ -14,7 +15,7 @@ use crate::challenge::installed;
 use crate::challenge::payload;
 use crate::challenge::program::{CapturedInitializeKey, PreparedSession, SessionEncoder};
 use crate::http::BrowserClient;
-use crate::js::ast::Script;
+use crate::js::ast::{self, Script};
 use crate::js::{JsValue, Options, json};
 use crate::script::Source;
 use crate::session::{Channel, Origin, Stage};
@@ -539,4 +540,427 @@ fn captured_first_payload_evaluates_exact_fields_and_fixed_seed_wire() {
     let selected = Channel::select_bytes(&client, &Origin::Page(&page), Stage::Orchestrator, &body);
     assert_eq!(selected, body.bytes(true));
     assert_ne!(selected, body.bytes(false));
+}
+
+const REAL_PREFIX_ENV: &str = "CFSOLVE_REAL_CAPTURED_PREFIX";
+const REAL_REPORT_ENV: &str = "CFSOLVE_REAL_CAPTURED_REPORT";
+const REAL_PREFIX_SHA256: &str = "6b32bade2b3edb969093d8bcb2f60d4e054f18eb432265dec1be62717348eb83";
+const REAL_STEPS: usize = 13;
+const REAL_MARK_MS: i64 = 1_700_000_000_000;
+
+fn real_hex(bytes: impl AsRef<[u8]>) -> String {
+    hash(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn real_artifact(descriptor: &serde_json::Value) -> anyhow::Result<Vec<u8>> {
+    use anyhow::{Context, ensure};
+
+    let path = descriptor["path"]
+        .as_str()
+        .context("real artifact has no path")?;
+    ensure!(!path.is_empty(), "real artifact path is empty");
+    ensure!(
+        !path.starts_with("C:") && !path.starts_with("D:"),
+        "real artifact drive is forbidden"
+    );
+    let bytes = std::fs::read(path).with_context(|| format!("reading real artifact {path}"))?;
+    ensure!(
+        descriptor["bytes"].as_u64() == Some(bytes.len() as u64),
+        "real artifact length mismatch"
+    );
+    ensure!(
+        descriptor["sha256"].as_str() == Some(real_hex(&bytes).as_str()),
+        "real artifact hash mismatch"
+    );
+    Ok(bytes)
+}
+
+struct RealInitializeCalls<'ast, 'program> {
+    script: Script<'ast>,
+    program: &'program [u8],
+    found: Vec<String>,
+}
+
+impl<'ast> Visit<'ast> for RealInitializeCalls<'ast, '_> {
+    fn visit_call_expression(&mut self, call: &CallExpression<'ast>) {
+        let matches = call
+            .arguments
+            .first()
+            .and_then(oxc::ast::ast::Argument::as_expression)
+            .and_then(ast::static_str)
+            .and_then(|literal| STANDARD.decode(literal.trim()).ok())
+            .is_some_and(|decoded| decoded == self.program);
+        if matches {
+            self.found.push(self.script.text(call).to_owned());
+        }
+        walk::walk_call_expression(self, call);
+    }
+}
+
+fn real_initialize_key(source: &Source, program: &[u8]) -> anyhow::Result<CapturedInitializeKey> {
+    use anyhow::{Context, ensure};
+
+    let script = source.script();
+    let mut calls = RealInitializeCalls {
+        script,
+        program,
+        found: Vec::new(),
+    };
+    calls.visit_program(script.program);
+    ensure!(
+        calls.found.len() == 1,
+        "real initialize call is missing or ambiguous: {}",
+        calls.found.len()
+    );
+    let text = calls.found.pop().context("one initialize call")?;
+    let bound = CapturedInitializeKey::bind(source, &text, program)?;
+    ensure!(
+        script.source[bound.span.start as usize..bound.span.end as usize] == text,
+        "real initialize span does not select its exact text"
+    );
+    Ok(bound)
+}
+
+fn real_value_type(value: &JsValue) -> &'static str {
+    match value {
+        JsValue::Undefined => "undefined",
+        JsValue::Null => "null",
+        JsValue::Bool(_) => "boolean",
+        JsValue::Number(_) => "number",
+        JsValue::String(_) => "string",
+        JsValue::Array(_) => "array",
+        JsValue::Object(_) => "object",
+    }
+}
+
+/// Executes the actual capture only when explicitly selected and given its sanitized manifest.
+/// The report contains hashes, spans, counts, and booleans, never source, secrets, or payloads.
+/// Codec roundtrips and `select_bytes` use this same implementation; they are not an independent
+/// oracle, a loopback request, or proof that a real payload was accepted.
+#[test]
+#[ignore = "real captured artifacts; set CFSOLVE_REAL_CAPTURED_PREFIX and select --ignored"]
+fn real_captured_prefix_checks_same_implementation_payload_and_fixed_seed_wire() {
+    let prefix_path = std::env::var_os(REAL_PREFIX_ENV)
+        .expect("CFSOLVE_REAL_CAPTURED_PREFIX is required for the real capture test");
+    let prefix_bytes = std::fs::read(&prefix_path).expect("read real captured prefix");
+    assert_eq!(real_hex(&prefix_bytes), REAL_PREFIX_SHA256);
+    let sequence: serde_json::Value = serde_json::from_slice(&prefix_bytes).unwrap();
+    let steps = sequence["steps"].as_array().unwrap();
+    assert_eq!(sequence["schema"], "captured-prefix-v1");
+    assert_eq!(sequence["mode"], "captured-prefix");
+    assert_eq!(sequence["continuous"], false);
+    assert_eq!(sequence["requestedSteps"], REAL_STEPS);
+    assert_eq!(sequence["capturedSteps"], REAL_STEPS);
+    assert_eq!(sequence["complete"], true);
+    assert_eq!(steps.len(), REAL_STEPS);
+    assert!(sequence["errors"].as_array().unwrap().is_empty());
+
+    let program = real_artifact(&sequence["program"]).unwrap();
+    let program_sha256 = real_hex(&program);
+    let first_semantic: serde_json::Value =
+        serde_json::from_slice(&real_artifact(&steps[0]["semantic"]).unwrap()).unwrap();
+    let raw = String::from_utf8(real_artifact(&first_semantic["sources"]["raw"]).unwrap()).unwrap();
+    let decoded =
+        String::from_utf8(real_artifact(&first_semantic["sources"]["decoded"]).unwrap()).unwrap();
+    assert_eq!(real_hex(decoded.as_bytes()), sequence["sourceSha256"]);
+    let functions: serde_json::Value = serde_json::from_slice(
+        &real_artifact(&first_semantic["sources"]["functionSpans"]).unwrap(),
+    )
+    .unwrap();
+    let source = Source::try_new_captured(&decoded).unwrap();
+    assert!(source.machine().is_err());
+
+    let mut captured_steps = Vec::with_capacity(REAL_STEPS);
+    for (seq, step) in steps.iter().enumerate() {
+        assert_eq!(step["seq"], seq);
+        let semantic: serde_json::Value =
+            serde_json::from_slice(&real_artifact(&step["semantic"]).unwrap()).unwrap();
+        assert_eq!(semantic["schema"], "captured-session-semantics-v2");
+        assert_eq!(semantic["evidence"], step["capture"]);
+        assert_eq!(semantic["program"], sequence["program"]);
+        assert_eq!(semantic["sources"], first_semantic["sources"]);
+        let capture: serde_json::Value =
+            serde_json::from_slice(&real_artifact(&step["capture"]).unwrap()).unwrap();
+        let mapped: serde_json::Value =
+            serde_json::from_slice(&real_artifact(&step["mapped"]).unwrap()).unwrap();
+        let captured =
+            CapturedDefinition::from_json(&source, &raw, &capture, &mapped, &functions).unwrap();
+        let entry = captured.entry();
+        assert_eq!(
+            entry.position.pc,
+            step["entry"]["pc"].as_u64().unwrap() as u32
+        );
+        assert_eq!(
+            entry.position.key,
+            step["entry"]["inputKey"].as_u64().unwrap() as u8
+        );
+        assert_eq!(entry.opcode, step["opcode"].as_u64().unwrap() as u8);
+        captured_steps.push(captured);
+    }
+    let prefix = CapturedPrefix::from_steps(captured_steps).unwrap();
+    assert!(!prefix.continuous());
+    let validation = PreparedSession::validate_captured_prefix(&source, &prefix, &program).unwrap();
+    assert!(validation.full_listing_ready());
+    assert!(!validation.continuous());
+    let listing = validation.listing().unwrap();
+    assert!(listing.failures.is_empty());
+    let main_steps = prefix
+        .steps()
+        .iter()
+        .filter(|step| listing.instructions.contains_key(&step.entry().position.pc))
+        .count();
+    assert_eq!(main_steps, REAL_STEPS);
+    let auxiliary_instructions = listing.instructions.len() - main_steps;
+    let auxiliary_closures = listing.functions.len() - 1;
+    assert!(
+        listing
+            .instructions
+            .values()
+            .all(|instruction| instruction.paths.len() == 1)
+    );
+
+    let initialize_key = real_initialize_key(&source, &program).unwrap();
+    let page = Url::parse("https://challenge.buytea.xyz/resources/js-protected").unwrap();
+    let prepared =
+        PreparedSession::try_new_with_prefix(&source, &page, &program, &initialize_key, &prefix)
+            .unwrap();
+    let target = prepared.program().key_transform.clone();
+    let installation =
+        installed::read_captured_prefix(&source, &program, &target, &prefix).unwrap();
+    assert_eq!(installation.built.len(), 1);
+    assert!(installation.target_rejection.is_none());
+    let built = &installation.built[&target];
+    assert_eq!(
+        built.secret,
+        prepared.program().installed.built[&target].secret
+    );
+    assert_eq!(built.evidence.repeated_zero, built.evidence.zero);
+    assert_eq!(built.evidence.independent_zero, built.evidence.zero);
+    assert_eq!(
+        built.evidence.independent_alternate,
+        built.evidence.alternate
+    );
+    assert_eq!(installation.diagnostics.failures_total, 0);
+    assert!(installation.diagnostics.instructions_total >= REAL_STEPS);
+    assert_eq!(installation.diagnostics.program_bytes, program.len());
+
+    let state = prepared.state().unwrap();
+    let program = prepared.into_program();
+    let mut options = program.request.options.clone();
+    options.extend(program.installed.options.clone());
+    let framing = crate::challenge::orchestrator::frame_options(&source, &options);
+    options.extend(framing);
+    if let Some(log) = &state.post_log {
+        log.start(&mut options);
+    }
+    let intervals = crate::challenge::state::Intervals {
+        initialise: 1,
+        handoff: 2,
+        collect: 3,
+        send: 4,
+    };
+    options.extend(state.timestamps(
+        &payload::differences(&program.payload_fields),
+        None,
+        REAL_MARK_MS,
+        &intervals,
+    ));
+    let globals = payload::infer_globals(
+        &program.payload_fields,
+        &state,
+        &options,
+        &program.installed.window,
+    );
+    let mut plaintext = payload::build(&program.payload_fields, &options, &globals).unwrap();
+    payload::append_send_time_at(
+        &mut plaintext,
+        &state,
+        &options,
+        REAL_MARK_MS + intervals.send,
+    );
+    assert!(!plaintext.is_empty());
+    let plaintext_json = crate::js::stringify_object(&plaintext);
+    let expected_json: serde_json::Value = serde_json::from_str(&plaintext_json).unwrap();
+
+    let encoder = SessionEncoder::new_for_test(program.codec.clone(), [0x42; SEED_LENGTH]);
+    let body = encoder.encode(&plaintext);
+    let repeated = encoder.encode(&plaintext);
+    assert_eq!(body.text(), repeated.text());
+    assert_eq!(body.bytes(true), repeated.bytes(true));
+    let engine = engine(&program.codec.alphabet_text).unwrap();
+    assert_eq!(engine.decode(body.text()).unwrap(), body.bytes(true));
+    let (decoded_raw, format) = Envelope::decode_wire(body.bytes(true), &engine).unwrap();
+    assert!(matches!(format, WireFormat::Raw));
+    let mut seed = [0x42; SEED_LENGTH];
+    seed[0] = program.codec.seed_marker;
+    assert_eq!(
+        decoded_raw.wrapped_seed,
+        crate::challenge::codec::wrap_seed(&seed, &program.codec.modulus)
+    );
+    assert_eq!(
+        decoded_raw.payload(&seed, &program.codec.secret).unwrap(),
+        expected_json
+    );
+    let decoded_text = Envelope::decode(body.text(), &engine).unwrap();
+    assert_eq!(
+        decoded_text.payload(&seed, &program.codec.secret).unwrap(),
+        expected_json
+    );
+
+    let client = Arc::new(BrowserClient::from_http(wreq::Client::new()));
+    let selected = Channel::select_bytes(&client, &Origin::Page(&page), Stage::Orchestrator, &body);
+    assert_eq!(selected, body.bytes(true));
+    assert_ne!(selected, body.bytes(false));
+    assert!(source.machine().is_err());
+
+    if let Some(report_path) = std::env::var_os(REAL_REPORT_ENV) {
+        let report_path = std::path::PathBuf::from(report_path);
+        assert!(
+            !report_path.starts_with("C:") && !report_path.starts_with("D:"),
+            "real report drive is forbidden"
+        );
+        if let Some(parent) = report_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let payload_fields: Vec<serde_json::Value> = plaintext
+            .iter()
+            .enumerate()
+            .map(|(index, (name, value))| {
+                serde_json::json!({
+                    "index": index,
+                    "nameSha256": real_hex(name.as_bytes()),
+                    "type": real_value_type(value),
+                    "valueSha256": real_hex(serde_json::to_vec(value).unwrap()),
+                })
+            })
+            .collect();
+        let report = serde_json::json!({
+            "schema": "captured-prefix-payload-proof-v1",
+            "status": "PASS",
+            "mode": "captured-prefix",
+            "continuous": false,
+            "online": false,
+            "independentOracle": false,
+            "loopback": false,
+            "realPayloadAccepted": false,
+            "prefixSha256": REAL_PREFIX_SHA256,
+            "sourceSha256": sequence["sourceSha256"],
+            "program": {
+                "bytes": sequence["program"]["bytes"],
+                "sha256": program_sha256,
+            },
+            "steps": REAL_STEPS,
+            "listing": {
+                "instructions": listing.instructions.len(),
+                "mainSteps": main_steps,
+                "auxiliaryInstructions": auxiliary_instructions,
+                "auxiliaryClosures": auxiliary_closures,
+                "failures": listing.failures.len(),
+                "singlePathInstructions": listing.instructions.values().filter(|instruction| instruction.paths.len() == 1).count(),
+            },
+            "initialCall": {
+                "span": { "start": initialize_key.span.start, "end": initialize_key.span.end },
+                "textBytes": initialize_key.text().len(),
+                "textSha256": real_hex(initialize_key.text().as_bytes()),
+                "programSha256": program_sha256,
+            },
+            "installation": {
+                "builtTargets": installation.built.len(),
+                "uniqueTarget": true,
+                "zeroProbeRepeated": true,
+                "zeroProbeIndependent": true,
+                "alternateProbeIndependent": true,
+                "failures": installation.diagnostics.failures_total,
+            },
+            "payload": {
+                "templateFields": program.payload_fields.len(),
+                "evaluatedFields": plaintext.len(),
+                "jsonBytes": plaintext_json.len(),
+                "jsonSha256": real_hex(plaintext_json.as_bytes()),
+                "fields": payload_fields,
+            },
+            "codec": {
+                "fixedSeed": true,
+                "deterministic": true,
+                "textBytes": body.text().len(),
+                "textSha256": real_hex(body.text().as_bytes()),
+                "rawBytes": body.bytes(true).len(),
+                "rawSha256": real_hex(body.bytes(true)),
+                "textRawEquivalent": true,
+                "rawEnvelopeDecoded": true,
+                "plaintextRoundtrip": true,
+                "orchestratorRawSelected": true,
+            },
+        });
+        // Do not serialize the initial call, codec secret, or payload.
+        std::fs::write(
+            &report_path,
+            format!("{}\n", serde_json::to_string_pretty(&report).unwrap()),
+        )
+        .unwrap();
+    }
+}
+
+/// Binds the actual three-path seq10 capture and proves the observed condition vector selects
+/// its 13-effect path. Listing then stops at the independently known missing closure.
+#[test]
+#[ignore = "real captured artifacts; set CFSOLVE_REAL_CAPTURED_PREFIX and select --ignored"]
+fn real_captured_witness_selects_thirteen_effects_before_missing_closure() {
+    let prefix_path = std::env::var_os(REAL_PREFIX_ENV)
+        .expect("CFSOLVE_REAL_CAPTURED_PREFIX is required for the real capture test");
+    let prefix_bytes = std::fs::read(&prefix_path).expect("read real captured prefix");
+    assert_eq!(real_hex(&prefix_bytes), REAL_PREFIX_SHA256);
+    let sequence: serde_json::Value = serde_json::from_slice(&prefix_bytes).unwrap();
+    let steps = sequence["steps"].as_array().unwrap();
+    let program = real_artifact(&sequence["program"]).unwrap();
+    let first_semantic: serde_json::Value =
+        serde_json::from_slice(&real_artifact(&steps[0]["semantic"]).unwrap()).unwrap();
+    let raw = String::from_utf8(real_artifact(&first_semantic["sources"]["raw"]).unwrap()).unwrap();
+    let decoded =
+        String::from_utf8(real_artifact(&first_semantic["sources"]["decoded"]).unwrap()).unwrap();
+    let functions: serde_json::Value = serde_json::from_slice(
+        &real_artifact(&first_semantic["sources"]["functionSpans"]).unwrap(),
+    )
+    .unwrap();
+    let source = Source::try_new_captured(&decoded).unwrap();
+    let mut captured_steps = Vec::with_capacity(REAL_STEPS);
+    for step in steps {
+        let capture: serde_json::Value =
+            serde_json::from_slice(&real_artifact(&step["capture"]).unwrap()).unwrap();
+        let mapped: serde_json::Value =
+            serde_json::from_slice(&real_artifact(&step["mapped"]).unwrap()).unwrap();
+        captured_steps.push(
+            CapturedDefinition::from_json(&source, &raw, &capture, &mapped, &functions).unwrap(),
+        );
+    }
+    let prefix = CapturedPrefix::from_steps(captured_steps).unwrap();
+    let entry = prefix.steps()[10].entry();
+    let instruction = source
+        .machine_from_captured(&prefix.steps()[10], &program)
+        .unwrap()
+        .instruction(&program, entry.position.pc, entry.position.key)
+        .unwrap();
+    let matching: Vec<_> = instruction
+        .paths
+        .iter()
+        .filter(|path| path.exit.continues_at() == Some(Position::new(125, 255)))
+        .collect();
+    assert_eq!(matching.len(), 3);
+    let witnessed: Vec<_> = matching
+        .iter()
+        .filter(|path| super::super::witnessed_path_match(&prefix.steps()[10], path))
+        .collect();
+    assert_eq!(witnessed.len(), 1);
+    assert_eq!(witnessed[0].effects.len(), 13);
+
+    let error = source
+        .disassemble_captured_prefix(&program, &prefix)
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "captured_prefix_missing_closure: no captured instruction at 31002:92"
+    );
 }

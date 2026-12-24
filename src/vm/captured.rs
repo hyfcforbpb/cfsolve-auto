@@ -11,7 +11,7 @@ use super::disassemble;
 use super::extract::Accessors;
 use super::interpret::NativeDispatch;
 use super::machine::Definition;
-use super::output::{CapturedEntry, Exit, Listing, Position};
+use super::output::{CapturedEntry, Exit, Listing, Path, Position, Term};
 use super::registers::Members;
 use super::session::Handler;
 use super::value::Value;
@@ -71,6 +71,47 @@ impl<'ast> CapturedPrefix<'ast> {
     }
 }
 
+/// A complete ordered branch-condition vector observed at one captured entry.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct CapturedPathWitness {
+    conditions: Vec<(Term, bool)>,
+}
+
+fn witnessed_path_match(captured: &CapturedDefinition<'_>, path: &Path) -> bool {
+    captured
+        .path_witness
+        .as_ref()
+        .is_some_and(|witness| witness.conditions == path.conditions)
+}
+
+fn select_witnessed_path(
+    captured: &CapturedDefinition<'_>,
+    matching: Vec<Path>,
+    seq: usize,
+) -> Result<Path> {
+    if matching.len() == 1 && captured.path_witness.is_none() {
+        return Ok(matching.into_iter().next().expect("one matching path"));
+    }
+    if captured.path_witness.is_none() {
+        bail!(
+            "captured_prefix_ambiguous_path at seq {seq}: multiple native paths match the captured continuation"
+        );
+    }
+    let mut selected = matching
+        .into_iter()
+        .filter(|path| witnessed_path_match(captured, path));
+    let Some(path) = selected.next() else {
+        bail!(
+            "captured_prefix_witness_mismatch at seq {seq}: captured branch witness rejects every native path"
+        );
+    };
+    ensure!(
+        selected.next().is_none(),
+        "captured_prefix_witness_ambiguous at seq {seq}: multiple native paths match the captured branch witness"
+    );
+    Ok(path)
+}
+
 impl Source {
     /// Assembles the one native path witnessed by a complete captured prefix.
     ///
@@ -111,15 +152,18 @@ impl Source {
                 "captured_prefix_invalid_exit at seq {seq}: Unfollowed and Throw paths are not complete evidence"
             );
 
-            let next = prefix.steps.get(seq + 1).map(|step| step.entry.position);
-            let mut selected = instruction.paths.into_iter().filter(|path| {
-                match (next, path.exit.continues_at()) {
+            let successor = prefix.steps.get(seq + 1);
+            let next = successor.map(|step| step.entry.position);
+            let matching: Vec<_> = instruction
+                .paths
+                .into_iter()
+                .filter(|path| match (next, path.exit.continues_at()) {
                     (Some(expected), Some(actual)) => expected == actual,
                     (None, None) => path.exit == Exit::Return,
                     _ => false,
-                }
-            });
-            let Some(path) = selected.next() else {
+                })
+                .collect();
+            if matching.is_empty() {
                 if let Some(expected) = next {
                     bail!(
                         "captured_prefix_missing_continuation at seq {seq}: no native path from {} reaches {expected}",
@@ -129,11 +173,8 @@ impl Source {
                 bail!(
                     "captured_prefix_incomplete at seq {seq}: final native instruction does not Return"
                 );
-            };
-            ensure!(
-                selected.next().is_none(),
-                "captured_prefix_ambiguous_path at seq {seq}: multiple native paths match the captured continuation"
-            );
+            }
+            let path = select_witnessed_path(captured, matching, seq)?;
             instruction.paths = vec![path];
 
             for effect in instruction.effects() {
@@ -183,12 +224,14 @@ pub struct CapturedDefinition<'ast> {
     pub(super) source_sha256: [u8; 32],
     pub(super) program_sha256: [u8; 32],
     pub(super) entry: CapturedEntry,
+    pub(super) path_witness: Option<CapturedPathWitness>,
     pub(super) session: CapturedSession<'ast>,
     pub(super) native_dispatch: Option<NativeDispatch<'ast>>,
 }
 
 impl<'ast> CapturedDefinition<'ast> {
     /// Assembles a capture from source-bound definition parts and one atomic session snapshot.
+    #[cfg(test)]
     pub(crate) fn from_parts(
         definition: Definition<'ast>,
         source_sha256: [u8; 32],
@@ -197,11 +240,32 @@ impl<'ast> CapturedDefinition<'ast> {
         session: CapturedSession<'ast>,
         native_dispatch: Option<NativeDispatch<'ast>>,
     ) -> Self {
+        Self::from_parts_with_witness(
+            definition,
+            source_sha256,
+            program_sha256,
+            entry,
+            None,
+            session,
+            native_dispatch,
+        )
+    }
+
+    pub(super) fn from_parts_with_witness(
+        definition: Definition<'ast>,
+        source_sha256: [u8; 32],
+        program_sha256: [u8; 32],
+        entry: CapturedEntry,
+        path_witness: Option<CapturedPathWitness>,
+        session: CapturedSession<'ast>,
+        native_dispatch: Option<NativeDispatch<'ast>>,
+    ) -> Self {
         Self {
             definition,
             source_sha256,
             program_sha256,
             entry,
+            path_witness,
             session,
             native_dispatch,
         }
