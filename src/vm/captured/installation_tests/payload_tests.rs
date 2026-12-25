@@ -1,11 +1,11 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use oxc::ast::AstKind;
-use oxc::ast::ast::{CallExpression, Expression, Function, MemberExpression, Statement};
-use oxc::ast_visit::{Visit, walk};
+use oxc::ast::ast::{Expression, Function, MemberExpression, Statement};
 use sha2::{Digest, Sha256};
 use url::Url;
 
@@ -15,7 +15,7 @@ use crate::challenge::installed;
 use crate::challenge::payload;
 use crate::challenge::program::{CapturedInitializeKey, PreparedSession, SessionEncoder};
 use crate::http::BrowserClient;
-use crate::js::ast::{self, Script};
+use crate::js::ast::Script;
 use crate::js::{JsValue, Options, json};
 use crate::script::Source;
 use crate::session::{Channel, Origin, Stage};
@@ -469,6 +469,203 @@ fn prepare_with_key<'a>(
 }
 
 #[test]
+fn captured_initialize_key_binds_dispatch_first_program_last_call() {
+    // The real initialize call passes the dispatch function first and the base64
+    // program literal last. Binding must select the literal final argument.
+    let program_literal = STANDARD.encode(PROGRAM);
+    let text = format!("function dispatch() {{}}\nvlJM8(dispatch, '{program_literal}');\n");
+    let source = Source::try_new_captured(&text).unwrap();
+    let call = format!("vlJM8(dispatch, '{program_literal}')");
+
+    let bound = CapturedInitializeKey::bind(&source, &call, PROGRAM).unwrap();
+    assert_eq!(bound.text(), call);
+    let span_text = &text[bound.span.start as usize..bound.span.end as usize];
+    assert_eq!(span_text, call, "span must select the exact call text");
+    let expected_sha: [u8; 32] = Sha256::digest(PROGRAM).into();
+    assert_eq!(bound.program_sha256, expected_sha);
+}
+
+#[test]
+fn captured_initialize_key_rejects_wrong_last_without_selecting_decoy() {
+    // A decoy whose FIRST argument decodes to the program must not bind when the
+    // final argument names different bytes; the program lives in the last argument.
+    let program_literal = STANDARD.encode(PROGRAM);
+    let other_literal = STANDARD.encode([9, 9, 9]);
+    let decoy = format!("vlJM8('{program_literal}', '{other_literal}')");
+    let text = format!("{decoy};\n");
+    let source = Source::try_new_captured(&text).unwrap();
+
+    let error = CapturedInitializeKey::bind(&source, &decoy, PROGRAM).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("captured_initialize_key_program_mismatch"),
+        "wrong last argument must fail closed, got: {error:#}"
+    );
+
+    // A call whose final argument is not a string literal must fail closed too,
+    // even when its first argument decodes to the program.
+    let non_literal = format!("vlJM8('{program_literal}', dispatch)");
+    let text2 = format!("function dispatch() {{}}\n{non_literal};\n");
+    let source2 = Source::try_new_captured(&text2).unwrap();
+    let error2 = CapturedInitializeKey::bind(&source2, &non_literal, PROGRAM).unwrap_err();
+    assert!(
+        error2
+            .to_string()
+            .contains("captured_initialize_key_program_provenance"),
+        "non-literal last argument must fail closed, got: {error2:#}"
+    );
+}
+
+fn assert_function_reference_binding(source_text: &str, call: &str) {
+    let source = Source::try_new_captured(source_text).unwrap();
+    let bound = CapturedInitializeKey::bind(&source, call, PROGRAM).unwrap();
+    assert_eq!(bound.text(), call);
+    assert_eq!(
+        &source_text[bound.span.start as usize..bound.span.end as usize],
+        call
+    );
+    assert_eq!(bound.program_sha256, hash(PROGRAM));
+    assert_eq!(
+        CapturedInitializeKey::bind(&source, call, PROGRAM)
+            .unwrap()
+            .span,
+        bound.span
+    );
+}
+
+#[test]
+fn captured_initialize_key_binds_direct_program_function_reference() {
+    let program_literal = STANDARD.encode(PROGRAM);
+    let text =
+        format!("function load() {{ return `{program_literal}`; }}\nvlJM8(dispatch, load);\n");
+    assert_function_reference_binding(&text, "vlJM8(dispatch, load)");
+}
+
+#[test]
+fn captured_initialize_key_binds_proven_identity_invocation_wrapper() {
+    let program_literal = STANDARD.encode(PROGRAM);
+    let text = format!(
+        "var invoke = function(value) {{ return value(); }};\n\
+         function load() {{ return `{program_literal}`; }}\n\
+         vlJM8(dispatch, (0, invoke)(load));\n"
+    );
+    assert_function_reference_binding(&text, "vlJM8(dispatch, (0, invoke)(load))");
+}
+
+#[test]
+fn captured_initialize_key_binds_declaration_then_single_assignment_wrapper() {
+    let program_literal = STANDARD.encode(PROGRAM);
+    let text = format!(
+        "var invoke;\ninvoke = function(value) {{ return value(); }};\n\
+         function load() {{ return `{program_literal}`; }}\n\
+         vlJM8(dispatch, (0, invoke)(load));\n"
+    );
+    assert_function_reference_binding(&text, "vlJM8(dispatch, (0, invoke)(load))");
+}
+
+#[test]
+fn captured_initialize_key_discovery_selects_runner_over_same_program_decoy() {
+    let program_literal = STANDARD.encode(PROGRAM);
+    let text = session_source().replace(
+        &format!("vlJM8('{}');", STANDARD.encode(PROGRAM)),
+        &format!(
+            "function load() {{ return `{program_literal}`; }}\n\
+             var invoke = function(value) {{ return value(); }};\n\
+             vlJM8((0, invoke)(load), window);\n\
+             other(load);"
+        ),
+    );
+    let source = Source::try_new_captured(&text).unwrap();
+    let bound = CapturedInitializeKey::discover(&source, PROGRAM).unwrap();
+    assert_eq!(bound.text(), "vlJM8((0, invoke)(load), window)");
+    let rebound = CapturedInitializeKey::bind(&source, bound.text(), PROGRAM).unwrap();
+    assert_eq!(rebound.span, bound.span);
+}
+
+#[test]
+fn captured_initialize_key_discovery_deduplicates_program_and_rejects_distinct_programs() {
+    let program_literal = STANDARD.encode(PROGRAM);
+    let text = session_source().replace(
+        &format!("vlJM8('{}');", STANDARD.encode(PROGRAM)),
+        &format!(
+            "function load() {{ return `{program_literal}`; }}\n\
+             vlJM8(load, window);\n\
+             vlJM8(load, window);"
+        ),
+    );
+    let source = Source::try_new_captured(&text).unwrap();
+    let bound = CapturedInitializeKey::discover(&source, PROGRAM).unwrap();
+    assert_eq!(bound.text(), "vlJM8(load, window)");
+    let first_span = bound.span;
+    assert_eq!(&text[first_span.start as usize..first_span.end as usize], "vlJM8(load, window)");
+
+    let other = STANDARD.encode([9, 9, 9]);
+    let distinct = text.replacen(
+        "vlJM8(load, window);",
+        &format!("vlJM8(`{other}`, window);"),
+        1,
+    );
+    let source = Source::try_new_captured(&distinct).unwrap();
+    let error = CapturedInitializeKey::discover(&source, PROGRAM).unwrap_err();
+    assert!(error.to_string().contains("captured_initialize_key_ambiguous"), "{error:#}");
+}
+
+#[test]
+fn captured_initialize_key_rejects_ambiguous_dynamic_and_mutated_provenance() {
+    let program_literal = STANDARD.encode(PROGRAM);
+    let direct = "vlJM8(dispatch, load)";
+    let duplicate =
+        format!("function load() {{ return `{program_literal}`; }}\n{direct};\n{direct};\n");
+    let source = Source::try_new_captured(&duplicate).unwrap();
+    let error = CapturedInitializeKey::bind(&source, direct, PROGRAM).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("captured_initialize_key_ambiguous"),
+        "{error:#}"
+    );
+    let wrong =
+        format!("function load() {{ return `{program_literal}`; }}\nvlJM8(dispatch, load);\n");
+    let wrong = Source::try_new_captured(&wrong).unwrap();
+    let error = CapturedInitializeKey::bind(&wrong, direct, &[9, 9, 9]).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("captured_initialize_key_program_mismatch"),
+        "{error:#}"
+    );
+
+    for (name, wrapper) in [
+        ("dynamic", "var invoke = dynamic;"),
+        (
+            "extra_arguments",
+            "var invoke = function(value, extra) { return value(extra); };",
+        ),
+        (
+            "side_effect",
+            "var invoke = function(value) { sideEffect(); return value(); };",
+        ),
+        (
+            "mutated",
+            "var invoke = function(value) { return value(); }; invoke = other;",
+        ),
+    ] {
+        let call = "vlJM8(dispatch, (0, invoke)(load))";
+        let text =
+            format!("{wrapper}\nfunction load() {{ return `{program_literal}`; }}\n{call};\n");
+        let source = Source::try_new_captured(&text).unwrap();
+        let error = CapturedInitializeKey::bind(&source, call, PROGRAM).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("captured_initialize_key_program_provenance"),
+            "{name} wrapper must fail closed, got: {error:#}"
+        );
+    }
+}
+
+#[test]
 fn captured_first_payload_evaluates_exact_fields_and_fixed_seed_wire() {
     let source = Source::try_new_captured(&session_source()).unwrap();
     let prefix = captured_prefix(source.script(), true);
@@ -578,47 +775,11 @@ fn real_artifact(descriptor: &serde_json::Value) -> anyhow::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-struct RealInitializeCalls<'ast, 'program> {
-    script: Script<'ast>,
-    program: &'program [u8],
-    found: Vec<String>,
-}
-
-impl<'ast> Visit<'ast> for RealInitializeCalls<'ast, '_> {
-    fn visit_call_expression(&mut self, call: &CallExpression<'ast>) {
-        let matches = call
-            .arguments
-            .first()
-            .and_then(oxc::ast::ast::Argument::as_expression)
-            .and_then(ast::static_str)
-            .and_then(|literal| STANDARD.decode(literal.trim()).ok())
-            .is_some_and(|decoded| decoded == self.program);
-        if matches {
-            self.found.push(self.script.text(call).to_owned());
-        }
-        walk::walk_call_expression(self, call);
-    }
-}
-
 fn real_initialize_key(source: &Source, program: &[u8]) -> anyhow::Result<CapturedInitializeKey> {
-    use anyhow::{Context, ensure};
-
     let script = source.script();
-    let mut calls = RealInitializeCalls {
-        script,
-        program,
-        found: Vec::new(),
-    };
-    calls.visit_program(script.program);
-    ensure!(
-        calls.found.len() == 1,
-        "real initialize call is missing or ambiguous: {}",
-        calls.found.len()
-    );
-    let text = calls.found.pop().context("one initialize call")?;
-    let bound = CapturedInitializeKey::bind(source, &text, program)?;
-    ensure!(
-        script.source[bound.span.start as usize..bound.span.end as usize] == text,
+    let bound = CapturedInitializeKey::discover(source, program)?;
+    anyhow::ensure!(
+        bound.text() == &script.source[bound.span.start as usize..bound.span.end as usize],
         "real initialize span does not select its exact text"
     );
     Ok(bound)
@@ -726,10 +887,13 @@ fn real_captured_prefix_checks_same_implementation_payload_and_fixed_seed_wire()
     let page = Url::parse("https://challenge.buytea.xyz/resources/js-protected").unwrap();
     let prepared =
         PreparedSession::try_new_with_prefix(&source, &page, &program, &initialize_key, &prefix)
+            .context("real PreparedSession::try_new_with_prefix")
             .unwrap();
     let target = prepared.program().key_transform.clone();
     let installation =
-        installed::read_captured_prefix(&source, &program, &target, &prefix).unwrap();
+        installed::read_captured_prefix(&source, &program, &target, &prefix)
+            .context("real installed::read_captured_prefix")
+            .unwrap();
     assert_eq!(installation.built.len(), 1);
     assert!(installation.target_rejection.is_none());
     let built = &installation.built[&target];

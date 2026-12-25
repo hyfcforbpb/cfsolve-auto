@@ -760,7 +760,7 @@ fn ast_function<'a>(
 
 /// Returns a binding's initializer, or the right side of its only ordinary assignment when the
 /// declaration has no initializer. A second write of any kind makes the binding ineligible.
-fn immutable_value<'a>(
+pub(crate) fn immutable_value<'a>(
     script: Script<'a>,
     symbol: SymbolId,
 ) -> Option<&'a Expression<'a>> {

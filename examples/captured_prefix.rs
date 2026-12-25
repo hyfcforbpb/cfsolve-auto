@@ -9,18 +9,11 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context, Result, bail, ensure};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
+use anyhow::{Context, Result, ensure};
 use cfsolve::challenge::installed;
 use cfsolve::challenge::program::{CapturedInitializeKey, PreparedSession};
 use cfsolve::script::Source;
 use cfsolve::vm::{CapturedDefinition, CapturedPrefix};
-use oxc::allocator::Allocator;
-use oxc::ast::ast::{CallExpression, Expression};
-use oxc::ast_visit::{Visit, walk};
-use oxc::parser::Parser;
-use oxc::span::SourceType;
 use serde_json::Value as Json;
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -199,7 +192,7 @@ fn prove(prefix_path: &str) -> Result<Json> {
         "Listing paths are not concrete"
     );
 
-    let initialize_key = discover_initialize_key(&decoded, &program)?;
+    let initialize_key = CapturedInitializeKey::discover(&source, &program)?;
     let bound = CapturedInitializeKey::bind(&source, initialize_key.text(), &program)?;
     ensure!(
         bound.span == initialize_key.span,
@@ -281,63 +274,6 @@ fn prove(prefix_path: &str) -> Result<Json> {
             "capturedSourceOnly": source.machine().is_err(),
         },
     }))
-}
-
-struct InitializeCalls<'source> {
-    source: &'source str,
-    program: &'source [u8],
-    found: Vec<CapturedInitializeKey>,
-}
-
-impl<'ast> Visit<'ast> for InitializeCalls<'_> {
-    fn visit_call_expression(&mut self, call: &CallExpression<'ast>) {
-        let literal = call
-            .arguments
-            .first()
-            .and_then(oxc::ast::ast::Argument::as_expression)
-            .map(Expression::without_parentheses)
-            .and_then(|expression| match expression {
-                Expression::StringLiteral(literal) => literal.value.as_str(),
-                _ => None,
-            });
-        if literal
-            .and_then(|literal| STANDARD.decode(literal.trim()).ok())
-            .is_some_and(|decoded| decoded == self.program)
-        {
-            let start = call.span.start as usize;
-            let end = call.span.end as usize;
-            self.found.push(CapturedInitializeKey {
-                text: self.source[start..end].to_owned(),
-                span: call.span,
-                program_sha256: Sha256::digest(self.program).into(),
-            });
-        }
-        walk::walk_call_expression(self, call);
-    }
-}
-
-fn discover_initialize_key(decoded: &str, program: &[u8]) -> Result<CapturedInitializeKey> {
-    let allocator = Allocator::new();
-    let parsed = Parser::new(&allocator, decoded, SourceType::script()).parse();
-    ensure!(
-        parsed.diagnostics.is_empty(),
-        "initial-call source parse failed"
-    );
-    let mut calls = InitializeCalls {
-        source: decoded,
-        program,
-        found: Vec::new(),
-    };
-    calls.visit_program(&parsed.program);
-    ensure!(
-        calls.found.len() == 1,
-        "initial-call program binding is missing or ambiguous: {}",
-        calls.found.len()
-    );
-    let Some(bound) = calls.found.pop() else {
-        bail!("initial-call binding missing");
-    };
-    Ok(bound)
 }
 
 fn read_artifact(descriptor: &Json) -> Result<Vec<u8>> {

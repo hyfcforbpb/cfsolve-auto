@@ -29,6 +29,7 @@ pub use captured::{CapturedDefinition, CapturedLayout, CapturedPrefix, CapturedS
 pub use disassemble::catch_frame;
 pub(crate) use extract::{calls_runner, runner_name, runner_shape_summary};
 pub(crate) use interpret::key_factory;
+pub(crate) use session::immutable_value;
 pub use machine::{Definition, Machine};
 pub use output::{
     CapturedEntry, Cause, Constant, Effect, Exit, Failure, Hidden, Instruction, Listing, Path,

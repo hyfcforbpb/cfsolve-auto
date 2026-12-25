@@ -137,17 +137,20 @@ pub struct CapturedInitializeKey {
     pub text: String,
     /// The unique matching call expression's byte span in the same parsed source.
     pub span: Span,
-    /// SHA-256 of the already-decoded literal initial VM program.
+    /// SHA-256 of the initial VM program recovered from literal or function provenance.
     pub program_sha256: [u8; 32],
 }
 
 impl CapturedInitializeKey {
-    /// Binds one unique matching call whose literal first argument decodes to `program`.
+    /// Binds one unique matching call with literal or function-reference provenance for exactly
+    /// `program`: a runner's first argument, or another exact call's final argument.
     pub fn bind(source: &Source, initialize_key: &str, program: &[u8]) -> Result<Self> {
         let script = source.script();
         let mut calls = InitializeCalls {
             script,
             text: initialize_key,
+            runner: None,
+            argument: InitializeArgument::Auto,
             found: Vec::new(),
         };
         calls.visit_program(script.program);
@@ -160,19 +163,57 @@ impl CapturedInitializeKey {
             "captured_initialize_key_ambiguous: {} calls have the exact supplied text",
             calls.found.len()
         );
-        let (span, literal) = calls.found.pop().expect("one call was checked");
-        let literal = literal.context(
-            "captured_initialize_key_program_literal: the first argument is not a string literal",
+        let (span, decoded) = calls.found.pop().expect("one call was checked");
+        let decoded = decoded.context(
+            "captured_initialize_key_program_provenance: the final argument is neither a base64 literal nor a statically proven program function",
         )?;
-        let decoded = STANDARD
-            .decode(literal.trim())
-            .context("captured_initialize_key_program_literal: invalid base64")?;
         ensure!(
             decoded == program,
-            "captured_initialize_key_program_mismatch: literal bytes differ from the supplied program"
+            "captured_initialize_key_program_mismatch: provenance bytes differ from the supplied program"
         );
         Ok(Self {
             text: initialize_key.to_owned(),
+            span,
+            program_sha256: Sha256::digest(program).into(),
+        })
+    }
+
+    /// Finds runner calls whose first argument statically proves program bytes. Repeated calls
+    /// for one program keep the first source-order call, matching static program extraction.
+    pub fn discover(source: &Source, program: &[u8]) -> Result<Self> {
+        let script = source.script();
+        let runner = vm::runner_name(script).context(
+            "captured_initialize_key_runner: no unique installed program runner",
+        )?;
+        let mut calls = InitializeCalls {
+            script,
+            text: "",
+            runner: Some(&runner),
+            argument: InitializeArgument::First,
+            found: Vec::new(),
+        };
+        calls.visit_program(script.program);
+        let mut programs = BTreeMap::new();
+        for (span, decoded) in calls.found {
+            let Some(decoded) = decoded else {
+                continue;
+            };
+            programs.entry(decoded).or_insert(span);
+        }
+        ensure!(
+            programs.len() <= 1,
+            "captured_initialize_key_ambiguous: runner calls have distinct programs"
+        );
+        let (decoded, span) = programs.pop_first().context(
+            "captured_initialize_key_unbound: no runner call has statically proven program provenance",
+        )?;
+        ensure!(
+            decoded == program,
+            "captured_initialize_key_program_mismatch: runner program differs from the supplied program"
+        );
+        let text = script.source[span.start as usize..span.end as usize].to_owned();
+        Ok(Self {
+            text,
             span,
             program_sha256: Sha256::digest(program).into(),
         })
@@ -200,22 +241,137 @@ impl CapturedInitializeKey {
 struct InitializeCalls<'text, 'ast> {
     script: Script<'ast>,
     text: &'text str,
-    found: Vec<(Span, Option<String>)>,
+    runner: Option<&'text str>,
+    argument: InitializeArgument,
+    found: Vec<(Span, Option<Vec<u8>>)>,
+}
+
+#[derive(Clone, Copy)]
+enum InitializeArgument {
+    First,
+    Auto,
 }
 
 impl<'ast> Visit<'ast> for InitializeCalls<'_, 'ast> {
     fn visit_call_expression(&mut self, call: &CallExpression<'ast>) {
-        if self.script.text(call) == self.text {
-            let literal = call
-                .arguments
-                .first()
+        let is_runner = match self.runner {
+            Some(runner) => vm::calls_runner(call, runner),
+            None if self.script.text(call) == self.text => vm::runner_name(self.script)
+                .is_some_and(|runner| vm::calls_runner(call, &runner)),
+            None => return,
+        };
+        if self.runner.is_none() || is_runner {
+            let argument = match self.argument {
+                InitializeArgument::First => call.arguments.first(),
+                InitializeArgument::Auto if is_runner => call.arguments.first(),
+                InitializeArgument::Auto => call.arguments.last(),
+            };
+            let decoded = argument
                 .and_then(Argument::as_expression)
-                .and_then(ast::static_str)
-                .map(str::to_owned);
-            self.found.push((call.span, literal));
+                .and_then(|argument| program_provenance(self.script, argument));
+            self.found.push((call.span, decoded));
         }
         walk::walk_call_expression(self, call);
     }
+}
+
+/// Decodes a literal or resolves a function reference whose invocation returns exactly those
+/// bytes. Only an immutable, single-return invocation helper may forward the reference.
+fn program_provenance(script: Script<'_>, argument: &Expression<'_>) -> Option<Vec<u8>> {
+    let argument = argument.without_parentheses();
+    if let Some(literal) = ast::static_str(argument) {
+        return STANDARD.decode(literal.trim()).ok();
+    }
+    let function = match argument {
+        Expression::Identifier(reference) => declared_function(script, reference)?,
+        Expression::CallExpression(call) => {
+            let callee = ast::direct_callee(call)?;
+            let [Argument::Identifier(argument)] = call.arguments.as_slice() else {
+                return None;
+            };
+            let helper = declared_function(script, callee)?;
+            invocation_helper(script, helper)?;
+            declared_function(script, argument)?
+        }
+        _ => return None,
+    };
+    returned_program(function)
+}
+
+/// Resolves an immutable binding to a declared function or a function-expression initializer.
+fn declared_function<'a>(
+    script: Script<'a>,
+    reference: &IdentifierReference<'a>,
+) -> Option<&'a Function<'a>> {
+    let symbol = script.symbol(reference)?;
+    let declaration = script.scoping.symbol_declaration(symbol);
+    match script.nodes.kind(declaration) {
+        AstKind::Function(function)
+            if function.is_declaration() && !script.scoping.symbol_is_mutated(symbol) =>
+        {
+            Some(function)
+        }
+        AstKind::VariableDeclarator(_) => match vm::immutable_value(script, symbol)? {
+            Expression::FunctionExpression(function) => Some(function),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Proves `function(value) { return value(); }` and returns its parameter binding.
+fn invocation_helper(script: Script<'_>, function: &Function<'_>) -> Option<SymbolId> {
+    if function.r#async
+        || function.generator
+        || function.params.rest.is_some()
+        || function.params.items.len() != 1
+    {
+        return None;
+    }
+    let parameter = &function.params.items[0];
+    if parameter.initializer.is_some() {
+        return None;
+    }
+    let BindingPattern::BindingIdentifier(parameter) = &parameter.pattern else {
+        return None;
+    };
+    let body = function.body.as_ref()?;
+    if !body.directives.is_empty() || body.statements.len() != 1 {
+        return None;
+    }
+    let Statement::ReturnStatement(returned) = &body.statements[0] else {
+        return None;
+    };
+    let Expression::CallExpression(call) = returned.argument.as_ref()?.without_parentheses() else {
+        return None;
+    };
+    if !call.arguments.is_empty()
+        || !matches!(call.callee.without_parentheses(), Expression::Identifier(reference)
+            if script.symbol(reference) == Some(parameter.symbol_id()))
+    {
+        return None;
+    }
+    Some(parameter.symbol_id())
+}
+
+/// Reads a function whose entire body is one return of a static base64 string.
+fn returned_program(function: &Function<'_>) -> Option<Vec<u8>> {
+    if function.r#async
+        || function.generator
+        || !function.params.items.is_empty()
+        || function.params.rest.is_some()
+    {
+        return None;
+    }
+    let body = function.body.as_ref()?;
+    if !body.directives.is_empty() || body.statements.len() != 1 {
+        return None;
+    }
+    let Statement::ReturnStatement(returned) = &body.statements[0] else {
+        return None;
+    };
+    let literal = ast::static_str(returned.argument.as_ref()?.without_parentheses())?;
+    STANDARD.decode(literal.trim()).ok()
 }
 
 /// Why one captured entry cannot yet be promoted to a full first-payload session.
