@@ -208,10 +208,14 @@ fn captured_prefix(script: Script<'_>, initialize_window: bool) -> CapturedPrefi
 }
 
 fn session_source() -> String {
-    let mut source = r#"window._cf_chl_opt = { cType: 'managed', token: 'abc123' };
-window._cf_chl_opt.earlier = Date.now();
-xhr.setRequestHeader('cf-chl', window._cf_chl_opt.token);
-xhr.open('POST', '/cdn-cgi/challenge-platform/h/g/fo/build/abc123');
+    let mut source = r#"function initialize() {
+    window._cf_chl_opt = { cType: 'managed', token: 'abc123' };
+    window._cf_chl_opt.earlier = Date.now();
+    xhr.setRequestHeader('cf-chl', window._cf_chl_opt.token);
+    xhr.open('POST', '/cdn-cgi/challenge-platform/h/g/fo/build/ray-id/abc123');
+    vlJM8('PROGRAM_LITERAL');
+}
+initialize();
 function f(O) {
     class M { constructor() {
         var regs = this.R;
@@ -251,7 +255,7 @@ function f(O) {
 f(window);
 "#
     .to_owned();
-    source.push_str(&format!("vlJM8('{}');\n", STANDARD.encode(PROGRAM)));
+    source = source.replace("PROGRAM_LITERAL", &STANDARD.encode(PROGRAM));
     source.push_str(
         r#"(function() {
     window._cf_chl_opt.later = Date.now();
@@ -305,7 +309,19 @@ fn prepare<'a>(
     prefix: &'a CapturedPrefix<'a>,
 ) -> anyhow::Result<PreparedSession<'a>> {
     let url = Url::parse("https://challenges.cloudflare.com/").unwrap();
-    PreparedSession::try_new_with_prefix(source, &url, PROGRAM, &initialize_key(source), prefix)
+    let bootstrap = format!(
+        "<script>window._cf_chl_opt = {{cType:'managed',token:'abc123'}};\
+         xhr.setRequestHeader('cf-chl',window._cf_chl_opt.token);\
+         xhr.open('POST','/cdn-cgi/challenge-platform/h/g/fo/build/ray-id/abc123');</script>"
+    );
+    PreparedSession::try_new_with_prefix_and_bootstrap(
+        source,
+        &url,
+        PROGRAM,
+        &initialize_key(source),
+        prefix,
+        &bootstrap,
+    )
 }
 
 fn construction_error(text: String) -> anyhow::Error {
@@ -465,7 +481,73 @@ fn prepare_with_key<'a>(
     key: &CapturedInitializeKey,
 ) -> anyhow::Result<PreparedSession<'a>> {
     let url = Url::parse("https://challenges.cloudflare.com/").unwrap();
-    PreparedSession::try_new_with_prefix(source, &url, PROGRAM, key, prefix)
+    let bootstrap = "<script>window._cf_chl_opt={cType:'managed',token:'abc123'};\
+        xhr.setRequestHeader('cf-chl',window._cf_chl_opt.token);\
+        xhr.open('POST','/cdn-cgi/challenge-platform/h/g/fo/build/ray-id/abc123');</script>";
+    PreparedSession::try_new_with_prefix_and_bootstrap(
+        source, &url, PROGRAM, key, prefix, bootstrap,
+    )
+}
+
+#[test]
+fn captured_source_only_session_requires_explicit_request_bootstrap() {
+    let source = Source::try_new_captured(&session_source()).unwrap();
+    let prefix = captured_prefix(source.script(), true);
+    let url = Url::parse("https://challenges.cloudflare.com/").unwrap();
+
+    let error = PreparedSession::try_new_with_prefix(
+        &source,
+        &url,
+        PROGRAM,
+        &initialize_key(&source),
+        &prefix,
+    )
+    .map(|_| ())
+    .unwrap_err();
+
+    assert_eq!(error.to_string(), "captured_request_bootstrap_missing");
+}
+
+#[test]
+fn captured_bootstrap_rejects_malformed_or_unsafe_request_inputs() {
+    let source = Source::try_new_captured(&session_source()).unwrap();
+    let prefix = captured_prefix(source.script(), true);
+    let url = Url::parse("https://challenges.cloudflare.com/").unwrap();
+    let key = initialize_key(&source);
+    let valid = "<script>window._cf_chl_opt={cType:'managed',token:'abc123'};\
+        xhr.setRequestHeader('cf-chl',window._cf_chl_opt.token);\
+        xhr.open('POST','/cdn-cgi/challenge-platform/h/g/fo/build/ray-id/abc123');</script>";
+    for (name, bootstrap) in [
+        ("malformed", "<script>window._cf_chl_opt = {};</script>"),
+        ("empty_options", "<script>window._cf_chl_opt={};xhr.setRequestHeader('cf-chl','abc123');xhr.open('POST','/cdn-cgi/challenge-platform/h/g/fo/build/ray-id/abc123');</script>"),
+        ("empty_token", "<script>window._cf_chl_opt={token:''};xhr.setRequestHeader('cf-chl','');xhr.open('POST','/cdn-cgi/challenge-platform/h/g/fo/build/ray/');</script>"),
+        ("empty_ray", "<script>window._cf_chl_opt={token:'abc123'};xhr.setRequestHeader('cf-chl','abc123');xhr.open('POST','/cdn-cgi/challenge-platform/h/g/fo/build//abc123');</script>"),
+        ("mismatch", "<script>window._cf_chl_opt={token:'abc123'};xhr.setRequestHeader('cf-chl','abc123');xhr.open('POST','/cdn-cgi/challenge-platform/h/g/fo/build/ray/other');</script>"),
+        ("cross_origin", "<script>window._cf_chl_opt={token:'abc123'};xhr.setRequestHeader('cf-chl','abc123');xhr.open('POST','https://other.example/cdn-cgi/challenge-platform/h/g/fo/build/ray/abc123');</script>"),
+        ("credentials", "<script>window._cf_chl_opt={token:'abc123'};xhr.setRequestHeader('cf-chl','abc123');xhr.open('POST','https://user:pass@challenges.cloudflare.com/cdn-cgi/challenge-platform/h/g/fo/build/ray/abc123');</script>"),
+        ("query", "<script>window._cf_chl_opt={token:'abc123'};xhr.setRequestHeader('cf-chl','abc123');xhr.open('POST','/cdn-cgi/challenge-platform/h/g/fo/build/ray/abc123?x=1');</script>"),
+        ("fragment", "<script>window._cf_chl_opt={token:'abc123'};xhr.setRequestHeader('cf-chl','abc123');xhr.open('POST','/cdn-cgi/challenge-platform/h/g/fo/build/ray/abc123#x');</script>"),
+        ("decoy_fo", "<script>window._cf_chl_opt={token:'abc123'};xhr.setRequestHeader('cf-chl','abc123');xhr.open('POST','/cdn-cgi/challenge-platform/x/fo/y/fo/build/ray/abc123');</script>"),
+        ("missing_h", "<script>window._cf_chl_opt={token:'abc123'};xhr.setRequestHeader('cf-chl','abc123');xhr.open('POST','/cdn-cgi/challenge-platform/g/fo/build/ray/abc123');</script>"),
+        ("extra_fo", "<script>window._cf_chl_opt={token:'abc123'};xhr.setRequestHeader('cf-chl','abc123');xhr.open('POST','/cdn-cgi/challenge-platform/h/g/fo/build/fo/ray/abc123');</script>"),
+        ("wrong_final", "<script>window._cf_chl_opt={token:'abc123'};xhr.setRequestHeader('cf-chl','abc123');xhr.open('POST','/cdn-cgi/challenge-platform/h/g/fo/build/ray/other');</script>"),
+        ("http_page", valid),
+    ] {
+        let page = if name == "http_page" {
+            Url::parse("http://challenges.cloudflare.com/").unwrap()
+        } else {
+            url.clone()
+        };
+        let error = PreparedSession::try_new_with_prefix_and_bootstrap(
+            &source, &page, PROGRAM, &key, &prefix, bootstrap,
+        )
+        .map(|_| ())
+        .unwrap_err();
+        assert!(
+            error.to_string().starts_with("captured_request_bootstrap_"),
+            "{name}: {error:#}"
+        );
+    }
 }
 
 #[test]
@@ -483,6 +565,19 @@ fn captured_initialize_key_binds_dispatch_first_program_last_call() {
     assert_eq!(span_text, call, "span must select the exact call text");
     let expected_sha: [u8; 32] = Sha256::digest(PROGRAM).into();
     assert_eq!(bound.program_sha256, expected_sha);
+}
+
+#[test]
+fn captured_initialize_key_binds_exact_call_nested_inside_an_iife() {
+    let program_literal = STANDARD.encode(PROGRAM);
+    let call = format!("vlJM8('{program_literal}')");
+    let text = format!("(function() {{ {call}; }})();\n");
+    let source = Source::try_new_captured(&text).unwrap();
+
+    let bound = CapturedInitializeKey::bind(&source, &call, PROGRAM).unwrap();
+
+    assert_eq!(bound.text(), call);
+    assert_eq!(&text[bound.span.start as usize..bound.span.end as usize], call);
 }
 
 #[test]
@@ -598,7 +693,10 @@ fn captured_initialize_key_discovery_deduplicates_program_and_rejects_distinct_p
     let bound = CapturedInitializeKey::discover(&source, PROGRAM).unwrap();
     assert_eq!(bound.text(), "vlJM8(load, window)");
     let first_span = bound.span;
-    assert_eq!(&text[first_span.start as usize..first_span.end as usize], "vlJM8(load, window)");
+    assert_eq!(
+        &text[first_span.start as usize..first_span.end as usize],
+        "vlJM8(load, window)"
+    );
 
     let other = STANDARD.encode([9, 9, 9]);
     let distinct = text.replacen(
@@ -608,7 +706,12 @@ fn captured_initialize_key_discovery_deduplicates_program_and_rejects_distinct_p
     );
     let source = Source::try_new_captured(&distinct).unwrap();
     let error = CapturedInitializeKey::discover(&source, PROGRAM).unwrap_err();
-    assert!(error.to_string().contains("captured_initialize_key_ambiguous"), "{error:#}");
+    assert!(
+        error
+            .to_string()
+            .contains("captured_initialize_key_ambiguous"),
+        "{error:#}"
+    );
 }
 
 #[test]
@@ -741,6 +844,9 @@ fn captured_first_payload_evaluates_exact_fields_and_fixed_seed_wire() {
 
 const REAL_PREFIX_ENV: &str = "CFSOLVE_REAL_CAPTURED_PREFIX";
 const REAL_REPORT_ENV: &str = "CFSOLVE_REAL_CAPTURED_REPORT";
+const REAL_BOOTSTRAP_ENV: &str = "CFSOLVE_REAL_BOOTSTRAP";
+const REAL_BOOTSTRAP_SHA256_ENV: &str = "CFSOLVE_REAL_BOOTSTRAP_SHA256";
+const REAL_BOOTSTRAP_BYTES_ENV: &str = "CFSOLVE_REAL_BOOTSTRAP_BYTES";
 const REAL_PREFIX_SHA256: &str = "6b32bade2b3edb969093d8bcb2f60d4e054f18eb432265dec1be62717348eb83";
 const REAL_STEPS: usize = 13;
 const REAL_MARK_MS: i64 = 1_700_000_000_000;
@@ -885,15 +991,44 @@ fn real_captured_prefix_checks_same_implementation_payload_and_fixed_seed_wire()
 
     let initialize_key = real_initialize_key(&source, &program).unwrap();
     let page = Url::parse("https://challenge.buytea.xyz/resources/js-protected").unwrap();
-    let prepared =
-        PreparedSession::try_new_with_prefix(&source, &page, &program, &initialize_key, &prefix)
-            .context("real PreparedSession::try_new_with_prefix")
-            .unwrap();
+    let prepared = if let Some(path) = std::env::var_os(REAL_BOOTSTRAP_ENV) {
+        let bytes = std::fs::read(path).expect("read real bootstrap HTML");
+        let expected_bytes: usize = std::env::var(REAL_BOOTSTRAP_BYTES_ENV)
+            .expect("CFSOLVE_REAL_BOOTSTRAP_BYTES is required with bootstrap")
+            .parse()
+            .expect("bootstrap byte count");
+        assert_eq!(bytes.len(), expected_bytes);
+        let expected_sha = std::env::var(REAL_BOOTSTRAP_SHA256_ENV)
+            .expect("CFSOLVE_REAL_BOOTSTRAP_SHA256 is required with bootstrap");
+        assert_eq!(real_hex(&bytes), expected_sha);
+        let html = String::from_utf8(bytes).expect("real bootstrap HTML is not UTF-8");
+        PreparedSession::try_new_with_prefix_and_bootstrap(
+            &source,
+            &page,
+            &program,
+            &initialize_key,
+            &prefix,
+            &html,
+        )
+        .context("real PreparedSession::try_new_with_prefix_and_bootstrap")
+        .unwrap()
+    } else {
+        let error = PreparedSession::try_new_with_prefix(
+            &source,
+            &page,
+            &program,
+            &initialize_key,
+            &prefix,
+        )
+        .map(|_| ())
+        .unwrap_err();
+        assert_eq!(error.to_string(), "captured_request_bootstrap_missing");
+        panic!("captured_request_bootstrap_missing");
+    };
     let target = prepared.program().key_transform.clone();
-    let installation =
-        installed::read_captured_prefix(&source, &program, &target, &prefix)
-            .context("real installed::read_captured_prefix")
-            .unwrap();
+    let installation = installed::read_captured_prefix(&source, &program, &target, &prefix)
+        .context("real installed::read_captured_prefix")
+        .unwrap();
     assert_eq!(installation.built.len(), 1);
     assert!(installation.target_rejection.is_none());
     let built = &installation.built[&target];

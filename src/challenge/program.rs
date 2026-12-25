@@ -29,7 +29,7 @@ use crate::challenge::expression;
 use crate::challenge::installed::{self, Installed};
 use crate::challenge::merge::Mapping;
 use crate::challenge::payload::Field;
-use crate::challenge::source::{self, InitialRequest};
+use crate::challenge::source::{self, InitialRequest, inline_javascript};
 use crate::challenge::state::ScriptState;
 use crate::js::ast::{self, Binding, Script};
 use crate::js::{JsValue, Options, Payload};
@@ -258,9 +258,11 @@ impl<'ast> Visit<'ast> for InitializeCalls<'_, 'ast> {
             Some(runner) => vm::calls_runner(call, runner),
             None if self.script.text(call) == self.text => vm::runner_name(self.script)
                 .is_some_and(|runner| vm::calls_runner(call, &runner)),
-            None => return,
+            None => false,
         };
-        if self.runner.is_none() || is_runner {
+        let selected = self.runner.is_some_and(|_| is_runner)
+            || self.runner.is_none() && self.script.text(call) == self.text;
+        if selected {
             let argument = match self.argument {
                 InitializeArgument::First => call.arguments.first(),
                 InitializeArgument::Auto if is_runner => call.arguments.first(),
@@ -522,6 +524,28 @@ impl<'source> PreparedSession<'source> {
         initialize_key: &CapturedInitializeKey,
         prefix: &'source vm::CapturedPrefix<'source>,
     ) -> Result<Self> {
+        let _ = (source, iframe_url, initial_program, initialize_key, prefix);
+        anyhow::bail!("captured_request_bootstrap_missing")
+    }
+
+    /// Extracts a captured session only with the real bootstrap HTML that supplied its request.
+    /// Source-only captures deliberately cannot invent token, ray, path, or options.
+    pub fn try_new_with_prefix_and_bootstrap(
+        source: &'source Source,
+        iframe_url: &Url,
+        initial_program: &[u8],
+        initialize_key: &CapturedInitializeKey,
+        prefix: &'source vm::CapturedPrefix<'source>,
+        bootstrap_html: &str,
+    ) -> Result<Self> {
+        initialize_key.validate(source, initial_program)?;
+        let javascript = inline_javascript(bootstrap_html)
+            .map_err(|error| anyhow::anyhow!("captured_request_bootstrap_invalid: {error}"))?;
+        let bootstrap = Source::try_new(&javascript)
+            .map_err(|error| anyhow::anyhow!("captured_request_bootstrap_invalid: {error}"))?;
+        let request = InitialRequest::from_script(bootstrap.script(), iframe_url)
+            .map_err(|error| anyhow::anyhow!("captured_request_bootstrap_invalid: {error}"))?;
+        validate_captured_request(&request, iframe_url)?;
         Self::try_new_internal(
             source,
             iframe_url,
@@ -529,6 +553,7 @@ impl<'source> PreparedSession<'source> {
                 program: initial_program,
                 initialize_key,
                 prefix,
+                request,
             },
         )
     }
@@ -539,7 +564,10 @@ impl<'source> PreparedSession<'source> {
         installation: Installation<'_, 'source>,
     ) -> Result<Self> {
         let script = source.script();
-        let request = InitialRequest::from_script(script, iframe_url)?;
+        let request = match &installation {
+            Installation::Static(_) => InitialRequest::from_script(script, iframe_url)?,
+            Installation::Captured { request, .. } => request.clone(),
+        };
         let runner = match &installation {
             Installation::Static(_) => Some(vm::runner_name(script).with_context(|| {
                 format!(
@@ -613,6 +641,7 @@ impl<'source> PreparedSession<'source> {
                 program,
                 initialize_key,
                 prefix,
+                request: _,
             } => {
                 let initialize_key = initialize_key.validate(source, program)?;
                 let listing = source.disassemble_captured_prefix(program, prefix)?;
@@ -673,12 +702,63 @@ impl<'source> PreparedSession<'source> {
     }
 }
 
+fn validate_captured_request(request: &InitialRequest, iframe_url: &Url) -> Result<()> {
+    let url = &request.url;
+    ensure!(
+        iframe_url.scheme() == "https" && url.scheme() == "https",
+        "captured_request_bootstrap_insecure"
+    );
+    ensure!(
+        url.origin() == iframe_url.origin(),
+        "captured_request_bootstrap_origin"
+    );
+    ensure!(
+        url.username().is_empty() && url.password().is_none(),
+        "captured_request_bootstrap_credentials"
+    );
+    ensure!(url.query().is_none(), "captured_request_bootstrap_query");
+    ensure!(url.fragment().is_none(), "captured_request_bootstrap_fragment");
+    ensure!(
+        !request.cf_chl.is_empty() && !request.options.is_empty(),
+        "captured_request_bootstrap_fields"
+    );
+    let path = url.path();
+    let mut segments = path.split('/').skip(1);
+    let canonical = matches!(
+        (segments.next(), segments.next(), segments.next()),
+        (Some("cdn-cgi"), Some("challenge-platform"), Some("h"))
+    ) && matches!(
+        (segments.next(), segments.next()),
+        (Some(variant), Some("fo")) if !variant.is_empty()
+    );
+    let suffix = canonical.then(|| {
+        (
+            segments.next(),
+            segments.next(),
+            segments.next(),
+            segments.next(),
+        )
+    });
+    let Some((Some(build), Some(ray), Some(token), None)) = suffix else {
+        anyhow::bail!("captured_request_bootstrap_path");
+    };
+    ensure!(!build.is_empty(), "captured_request_bootstrap_path");
+    ensure!(!ray.is_empty(), "captured_request_bootstrap_ray");
+    ensure!(
+        token == request.cf_chl,
+        "captured_request_bootstrap_token_mismatch"
+    );
+    ensure!(request.ray().is_ok(), "captured_request_bootstrap_ray");
+    Ok(())
+}
+
 enum Installation<'program, 'source> {
     Static(Option<vm::CapturedEntry>),
     Captured {
         program: &'program [u8],
         initialize_key: &'program CapturedInitializeKey,
         prefix: &'source vm::CapturedPrefix<'source>,
+        request: InitialRequest,
     },
 }
 

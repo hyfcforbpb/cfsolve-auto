@@ -137,7 +137,7 @@ struct Framing<'known, 'a> {
 
 impl<'a> Visit<'a> for Framing<'_, 'a> {
     fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
-        if let Some(option) = expression::option_assignment(&assignment.left)
+        if let Some(option) = expression::option_assignment(self.script, &assignment.left)
             && !self.options.contains_key(option)
         {
             let value = assignment.right.without_parentheses();
@@ -162,6 +162,7 @@ impl<'a> Visit<'a> for Framing<'_, 'a> {
 /// options, and a padded build number.
 pub(crate) fn loader_url(source: &Source, options: &Options) -> Result<Url> {
     let mut found = Loader {
+        script: source.script(),
         options,
         builds: BTreeSet::new(),
         paths: Vec::new(),
@@ -184,7 +185,8 @@ pub(crate) fn loader_url(source: &Source, options: &Options) -> Result<Url> {
     Url::parse(&format!("https://{host}{path}")).context("building the loader URL")
 }
 
-struct Loader<'options> {
+struct Loader<'options, 'a> {
+    script: Script<'a>,
     options: &'options Options,
     /// `("000…" + <number>.toString(16)).slice(-n)`.
     builds: BTreeSet<String>,
@@ -194,7 +196,7 @@ struct Loader<'options> {
     hosts: BTreeSet<String>,
 }
 
-impl Loader<'_> {
+impl Loader<'_, '_> {
     /// Returns the operands of a `+` chain from left to right.
     fn operands<'e, 'a>(expression: &'e Expression<'a>, out: &mut Vec<&'e Expression<'a>>) {
         match expression.without_parentheses() {
@@ -208,13 +210,13 @@ impl Loader<'_> {
 
     fn option(&self, operand: &Expression<'_>) -> Option<String> {
         self.options
-            .get(expression::option_key(operand)?)?
+            .get(expression::option_key(self.script, operand)?)?
             .as_str()
             .map(str::to_owned)
     }
 }
 
-impl<'a> Visit<'a> for Loader<'_> {
+impl<'a> Visit<'a> for Loader<'_, 'a> {
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         // `(zeros + number.toString(16)).slice(-width)`.
         if let Some(slice) = call.callee.without_parentheses().as_member_expression()

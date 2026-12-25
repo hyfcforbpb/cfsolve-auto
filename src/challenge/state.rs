@@ -380,7 +380,7 @@ impl<'a> Visit<'a> for Scopes<'_, 'a> {
     }
 
     fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
-        if let Some(option) = expression::option_assignment(&assignment.left)
+        if let Some(option) = expression::option_assignment(self.script, &assignment.left)
             && self.script.is_date_now(&assignment.right)
             && let Some(scope) = self.stack.last_mut()
         {
@@ -459,7 +459,10 @@ struct OptionRead(Option<String>);
 impl<'a> Visit<'a> for OptionRead {
     fn visit_member_expression(&mut self, member: &MemberExpression<'a>) {
         if self.0.is_none()
-            && expression::is_options(member.object())
+            && member
+                .object()
+                .as_member_expression()
+                .is_some_and(|member| ast::member_str(member) == Some("_cf_chl_opt"))
             && let Some(option) = ast::member_str(member)
         {
             self.0 = Some(option.to_owned());
@@ -534,7 +537,7 @@ struct LogEntry<'a> {
 }
 
 impl<'a> LogEntry<'a> {
-    fn read(local: Binding<'a>, value: &Expression<'_>) -> Option<Self> {
+    fn read(script: Script<'a>, local: Binding<'a>, value: &Expression<'_>) -> Option<Self> {
         let Expression::ObjectExpression(object) = value.without_parentheses() else {
             return None;
         };
@@ -542,7 +545,7 @@ impl<'a> LogEntry<'a> {
         let mut counter = None;
         for property in ast::key_values(object) {
             let value = property.value.without_parentheses();
-            let logged = if let Some(option) = expression::option_key(value) {
+            let logged = if let Some(option) = expression::option_key(script, value) {
                 counter = Some(option.to_owned());
                 Logged::Count
             } else if matches!(value, Expression::CallExpression(call) if call.arguments.is_empty())
@@ -597,7 +600,8 @@ impl<'a> Visit<'a> for Sender<'a> {
     fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
         if let BindingPattern::BindingIdentifier(local) = &declarator.id
             && let Some(init) = &declarator.init
-            && let Some(entry) = LogEntry::read(Binding::Symbol(local.symbol_id()), init)
+            && let Some(entry) =
+                LogEntry::read(self.script, Binding::Symbol(local.symbol_id()), init)
         {
             self.entries.push(entry);
         }
@@ -608,7 +612,7 @@ impl<'a> Visit<'a> for Sender<'a> {
         // `_cf_chl_opt.<log>.push(<entry>)`
         if let Some(callee) = call.callee.as_member_expression()
             && ast::member_str(callee) == Some("push")
-            && let Some(option) = expression::option_key(callee.object())
+            && let Some(option) = expression::option_key(self.script, callee.object())
             && let [entry] = &call.arguments[..]
             && let Some(Expression::Identifier(local)) = entry.as_expression()
         {
@@ -623,7 +627,8 @@ impl<'a> Visit<'a> for Sender<'a> {
     fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
         let scope = self.scopes.last().copied().unwrap_or_default();
         if let AssignmentTarget::AssignmentTargetIdentifier(local) = &assignment.left
-            && let Some(entry) = LogEntry::read(self.script.binding(local), &assignment.right)
+            && let Some(entry) =
+                LogEntry::read(self.script, self.script.binding(local), &assignment.right)
         {
             self.entries.push(entry);
         }
@@ -635,7 +640,7 @@ impl<'a> Visit<'a> for Sender<'a> {
                 Expression::BinaryExpression(binary)
                     if binary.operator == BinaryOperator::Subtraction
                         && self.script.is_date_now(&binary.left)
-                        && let Some(mark) = expression::option_key(&binary.right) =>
+                        && let Some(mark) = expression::option_key(self.script, &binary.right) =>
                 {
                     let elapsed = Elapsed {
                         key: key.to_owned(),
@@ -651,7 +656,7 @@ impl<'a> Visit<'a> for Sender<'a> {
                                 matches!(statement, Statement::ExpressionStatement(_))
                             })
                         && let Expression::AssignmentExpression(first) = &first.expression
-                        && let Some(option) = expression::option_key(&first.right) =>
+                        && let Some(option) = expression::option_key(self.script, &first.right) =>
                 {
                     let mut rewrite = StackRewrite {
                         script: self.script,
@@ -665,7 +670,7 @@ impl<'a> Visit<'a> for Sender<'a> {
                     });
                 }
                 // `payload.<key> = _cf_chl_opt.<key>`
-                right if expression::option_key(right) == Some(key) => {
+                right if expression::option_key(self.script, right) == Some(key) => {
                     self.copies.push((scope, key.to_owned()));
                 }
                 // `entry.<key> = clock()`

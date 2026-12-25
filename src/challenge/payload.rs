@@ -186,7 +186,7 @@ impl Field {
     /// getter.
     #[must_use]
     pub(crate) fn option<'a>(&'a self, script: &'a ScriptState) -> Option<&'a str> {
-        expression::option_key(self.expression().1).or_else(|| match self.global()? {
+        expression::direct_option_key(self.expression().1).or_else(|| match self.global()? {
             (name, Shape::Called) => script
                 .getters
                 .get(name)
@@ -203,8 +203,8 @@ impl Field {
                 if binary.operator == BinaryOperator::Subtraction =>
             {
                 Some(Difference {
-                    later: expression::option_key(&binary.left)?.to_owned(),
-                    earlier: expression::option_key(&binary.right)?.to_owned(),
+                    later: expression::direct_option_key(&binary.left)?.to_owned(),
+                    earlier: expression::direct_option_key(&binary.right)?.to_owned(),
                 })
             }
             _ => None,

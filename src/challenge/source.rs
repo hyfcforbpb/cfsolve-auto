@@ -121,7 +121,11 @@ pub(crate) fn bootstrap_options(script: Script<'_>) -> Options {
         options: Options::new(),
     };
     assigned.visit_program(script.program);
-    let mut renames = Renames::default();
+    let mut renames = Renames {
+        script: Some(script),
+        copies: Vec::new(),
+        deleted: Vec::new(),
+    };
     renames.visit_program(script.program);
     let mut options = assigned.options;
     for (to, from) in renames.copies {
@@ -189,10 +193,11 @@ pub(crate) fn script_globals(source: &Source) -> Window {
 /// option.
 #[must_use]
 pub(crate) fn is_payload_template(object: &ObjectExpression<'_>, options: &Options) -> bool {
-    object.properties.len() > PAYLOAD_FIELDS && reads_challenge_option(
-        ast::key_values(object).map(|property| &property.value),
-        options,
-    )
+    object.properties.len() > PAYLOAD_FIELDS
+        && reads_challenge_option(
+            ast::key_values(object).map(|property| &property.value),
+            options,
+        )
 }
 
 /// Whether a payload expression reads the challenge type accepted for this options object.
@@ -213,7 +218,7 @@ pub(crate) fn reads_challenge_option<'a>(
 }
 
 fn option_branch(conditional: &IfStatement<'_>, options: &Options) -> Option<bool> {
-    expression::option_key(conditional.test.without_parentheses())
+    expression::direct_option_key(conditional.test.without_parentheses())
         .map(|option| option_truthy(options, option))
 }
 
@@ -286,14 +291,14 @@ fn statement_returns(statement: &Statement<'_>, options: &Options) -> bool {
 /// Follows option renaming during orchestrator startup. Recognizes copies of
 /// `_cf_chl_opt.<old>` to `_cf_chl_opt.<new>`, optionally with an `override ||` fallback.
 /// Counts a copy as a rename only if the script also deletes the old option.
-#[derive(Default)]
-struct Renames {
+struct Renames<'a> {
+    script: Option<Script<'a>>,
     /// `(to, from)` pairs.
     copies: Vec<(String, String)>,
     deleted: Vec<String>,
 }
 
-impl<'a> Visit<'a> for Renames {
+impl<'a> Visit<'a> for Renames<'a> {
     fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
         let source = match assignment.right.without_parentheses() {
             Expression::LogicalExpression(logical) if logical.operator == LogicalOperator::Or => {
@@ -302,8 +307,8 @@ impl<'a> Visit<'a> for Renames {
             other => other,
         };
         if assignment.operator == AssignmentOperator::Assign
-            && let Some(to) = expression::option_assignment(&assignment.left)
-            && let Some(from) = expression::option_key(source)
+            && let Some(to) = expression::option_assignment(self.script.unwrap(), &assignment.left)
+            && let Some(from) = expression::option_key(self.script.unwrap(), source)
         {
             self.copies.push((to.to_owned(), from.to_owned()));
         }
@@ -312,7 +317,8 @@ impl<'a> Visit<'a> for Renames {
 
     fn visit_unary_expression(&mut self, unary: &UnaryExpression<'a>) {
         if unary.operator == UnaryOperator::Delete
-            && let Some(option) = expression::option_key(unary.argument.without_parentheses())
+            && let Some(option) =
+                expression::option_key(self.script.unwrap(), unary.argument.without_parentheses())
         {
             self.deleted.push(option.to_owned());
         }
@@ -329,15 +335,15 @@ struct StaticOptions<'a> {
 impl<'a> Visit<'a> for StaticOptions<'a> {
     fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
         if let Some(member) = assignment.left.as_member_expression() {
-            if ast::member_str(member) == Some("_cf_chl_opt") {
+            if expression::member_str(self.script, member) == Some("_cf_chl_opt") {
                 if let Some(JsValue::Object(options)) =
                     expression::static_value(self.script, &assignment.right, &Options::new())
                 {
                     self.options = Options::from(options);
                 }
-            } else if expression::is_options(member.object())
+            } else if expression::is_options(self.script, member.object())
                 && let (Some(key), Some(value)) = (
-                    ast::member_str(member),
+                    expression::member_str(self.script, member),
                     expression::static_value(self.script, &assignment.right, &self.options),
                 )
             {
@@ -455,6 +461,129 @@ mod tests {
             request.url.path(),
             "/cdn-cgi/challenge-platform/h/g/fo/build/ray-id/session-token"
         );
+    }
+
+    #[test]
+    fn extracts_request_through_immutable_and_cached_aliases() {
+        let source = r#"var optionsName, tokenKey, rayKey, variantKey;
+            tokenKey = 'token';
+            rayKey = rayKey || 'ray';
+            variantKey = variantKey || 'variant';
+            optionsName = optionsName || '_cf_chl_opt';
+            window[optionsName] = {variant: 'g', ray: 'ray-id', token: 'session-token'};
+            var readOptions = function(global) { return global[optionsName]; };
+            xhr.setRequestHeader('cf-chl', window[optionsName][tokenKey]);
+            xhr.open('POST', '/cdn-cgi/challenge-platform/h/' + window[optionsName][variantKey]
+                + '/fo/build/' + window[optionsName][rayKey]
+                + '/' + window[optionsName][tokenKey]);"#;
+        let request = InitialRequest::from_javascript(
+            source,
+            &Url::parse("https://example.com/protected").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(request.cf_chl, "session-token");
+        assert_eq!(request.ray().unwrap(), "ray-id");
+        assert_eq!(
+            request.url.path(),
+            "/cdn-cgi/challenge-platform/h/g/fo/build/ray-id/session-token"
+        );
+        assert_eq!(request.options["token"], "session-token");
+    }
+
+    #[test]
+    fn extracts_request_through_inline_cached_aliases() {
+        let source = r#"var optionsName, headerName, tokenKey, rayKey;
+            window[optionsName || (optionsName = '_cf_chl_opt')] = {variant: 'g', ray: 'ray-id', token: 'session-token'};
+            xhr.setRequestHeader(headerName || (headerName = 'cf-chl'),
+                window[optionsName][tokenKey || (tokenKey = 'token')]);
+            xhr.open('POST', '/cdn-cgi/challenge-platform/h/g/fo/build/'
+                + window[optionsName][rayKey || (rayKey = 'ray')] + '/session-token');"#;
+        let request = InitialRequest::from_javascript(
+            source,
+            &Url::parse("https://example.com/protected").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(request.cf_chl, "session-token");
+        assert_eq!(request.ray().unwrap(), "ray-id");
+    }
+
+    #[test]
+    fn extracts_request_through_repeated_identical_cached_alias() {
+        let source = r#"var optionsName, headerName;
+            window[optionsName || (optionsName = '_cf_chl_opt')] = {token: 'session-token'};
+            var readOptions = function(global) {
+                return global[optionsName || (optionsName = '_cf_chl_opt')];
+            };
+            var readToken = function(options) { return options.token; };
+            xhr.setRequestHeader(headerName || (headerName = 'cf-chl'),
+                (0, readToken)((0, readOptions)(window)));
+            xhr.open('POST', '/cdn-cgi/challenge-platform/h/g/fo/build/ray-id/session-token');"#;
+        let request = InitialRequest::from_javascript(
+            source,
+            &Url::parse("https://example.com/protected").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(request.cf_chl, "session-token");
+    }
+
+    #[test]
+    fn extracts_token_through_immutable_single_return_accessors() {
+        let source = r#"var optionsName, headerName;
+            optionsName = optionsName || '_cf_chl_opt';
+            window[optionsName] = {variant: 'g', ray: 'ray-id', token: 'session-token'};
+            var readOptions = function(global) { return global[optionsName]; };
+            var readToken = function(options) { return options.token; };
+            xhr.setRequestHeader(headerName || (headerName = 'cf-chl'),
+                (0, readToken)((0, readOptions)(window)));
+            xhr.open('POST', '/cdn-cgi/challenge-platform/h/g/fo/build/ray-id/session-token');"#;
+        let request = InitialRequest::from_javascript(
+            source,
+            &Url::parse("https://example.com/protected").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(request.cf_chl, "session-token");
+        assert_eq!(request.ray().unwrap(), "ray-id");
+    }
+
+    #[test]
+    fn rejects_dynamic_or_mutated_request_aliases() {
+        let base = Url::parse("https://example.com/protected").unwrap();
+        for (name, declaration) in [
+            ("dynamic", "var tokenKey = dynamic;"),
+            ("mutated", "var tokenKey = 'token'; tokenKey = 'other';"),
+            (
+                "second_assignment",
+                "var tokenKey; tokenKey = 'token'; tokenKey = 'other';",
+            ),
+            (
+                "mutated_cached",
+                "var tokenKey; tokenKey = tokenKey || 'token'; tokenKey = 'other';",
+            ),
+            (
+                "conflicting_repeated_cache",
+                "var tokenKey; tokenKey = tokenKey || 'token'; tokenKey = tokenKey || 'other';",
+            ),
+            (
+                "dynamic_assignment",
+                "var tokenKey = 'token'; var other; other = dynamic;",
+            ),
+        ] {
+            let source = format!(
+                r#"var optionsName = '_cf_chl_opt';
+                {declaration}
+                window[optionsName] = {{variant: 'g', ray: 'ray-id', token: 'session-token'}};
+                xhr.setRequestHeader('cf-chl', window[optionsName][other]);
+                xhr.open('POST', '/cdn-cgi/challenge-platform/h/g/fo/build/ray-id/session-token');"#
+            );
+            let error = match InitialRequest::from_javascript(&source, &base) {
+                Ok(_) => panic!("{name}: request unexpectedly accepted"),
+                Err(error) => error,
+            };
+            assert!(
+                error.to_string().contains("cf-chl token"),
+                "{name}: {error:#}"
+            );
+        }
     }
 
     #[test]

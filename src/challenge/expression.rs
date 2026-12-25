@@ -6,10 +6,229 @@ use oxc::ast::ast::{
     ArrayExpressionElement, AssignmentExpression, AssignmentTarget, BinaryExpression, Expression,
     FunctionBody, MemberExpression, Statement,
 };
+use oxc::ast::AstKind;
+use oxc::semantic::SymbolId;
 use oxc::syntax::operator::{BinaryOperator, LogicalOperator, UnaryOperator};
 
 use crate::js::ast::{self, Binding, Script};
 use crate::js::{self, JsValue, Options, Window};
+use crate::vm;
+
+/// Resolves a string through immutable local bindings and their `name || (name = "literal")`
+/// caches. Globals, dynamic values, and bindings with another write have no static string.
+fn static_alias_str<'a>(script: Script<'a>, expression: &Expression<'a>) -> Option<&'a str> {
+    fn cached_value<'a>(
+        script: Script<'a>,
+        reference: &oxc::ast::ast::IdentifierReference<'a>,
+        depth: usize,
+    ) -> Option<&'a str> {
+        let symbol = script.symbol(reference)?;
+        let declaration = script.scoping.symbol_declaration(symbol);
+        let AstKind::VariableDeclarator(declarator) = script.nodes.kind(declaration) else {
+            return None;
+        };
+        if declarator.init.is_some() {
+            return None;
+        }
+        let mut found = None;
+        for write in script
+            .scoping
+            .get_resolved_references(symbol)
+            .filter(|reference| reference.is_write())
+        {
+            let node = script.nodes.get_node(write.node_id());
+            let AstKind::AssignmentExpression(assignment) =
+                script.nodes.parent_node(node.id()).kind()
+            else {
+                return None;
+            };
+            if assignment.operator != oxc::syntax::operator::AssignmentOperator::Assign
+                || !matches!(
+                    &assignment.left,
+                    AssignmentTarget::AssignmentTargetIdentifier(name)
+                        if script.symbol(name) == Some(symbol)
+                )
+            {
+                return None;
+            }
+            let value = resolve(script, &assignment.right, depth - 1)?;
+            if found.is_some_and(|found| found != value) {
+                return None;
+            }
+            found = Some(value);
+        }
+        found
+    }
+
+    fn resolve<'a>(
+        script: Script<'a>,
+        expression: &Expression<'a>,
+        depth: usize,
+    ) -> Option<&'a str> {
+        if depth == 0 {
+            return None;
+        }
+        match expression.without_parentheses() {
+            Expression::Identifier(reference) => {
+                let value = vm::immutable_value(script, script.symbol(reference)?)?;
+                if std::ptr::eq(
+                    value.without_parentheses(),
+                    expression.without_parentheses(),
+                ) {
+                    return None;
+                }
+                resolve(script, value, depth - 1)
+            }
+            Expression::LogicalExpression(logical) if logical.operator == LogicalOperator::Or => {
+                let Expression::Identifier(left) = logical.left.without_parentheses() else {
+                    return None;
+                };
+                let symbol = script.symbol(left)?;
+                let value = vm::immutable_value(script, symbol);
+                if let Expression::AssignmentExpression(assignment) =
+                    logical.right.without_parentheses()
+                {
+                    if assignment.operator != oxc::syntax::operator::AssignmentOperator::Assign
+                        || !matches!(
+                            &assignment.left,
+                            AssignmentTarget::AssignmentTargetIdentifier(right)
+                                if script.symbol(right) == Some(symbol)
+                        )
+                    {
+                        return None;
+                    }
+                } else if value.is_none_or(|value| {
+                    !std::ptr::eq(value.without_parentheses(), expression.without_parentheses())
+                }) && cached_value(script, left, depth) != resolve(script, &logical.right, depth - 1)
+                {
+                    return None;
+                }
+                let right = logical.right.without_parentheses();
+                let right = match right {
+                    Expression::AssignmentExpression(assignment) => &assignment.right,
+                    expression => expression,
+                };
+                resolve(script, right, depth - 1)
+            }
+            expression => ast::static_str(expression),
+        }
+    }
+    resolve(script, expression, 16)
+}
+
+/// Evaluates a single-return accessor with its argument substituted for its parameter. This
+/// recognizes static accessor composition without executing arbitrary functions.
+fn inline_accessor<'a>(
+    script: Script<'a>,
+    call: &'a oxc::ast::ast::CallExpression<'a>,
+    options: &Options,
+    globals: &Window,
+    depth: usize,
+) -> Option<Option<JsValue>> {
+    fn accessor<'a>(
+        script: Script<'a>,
+        call: &'a oxc::ast::ast::CallExpression<'a>,
+    ) -> Option<(SymbolId, &'a Expression<'a>, &'a Expression<'a>)> {
+        let callee = ast::direct_callee(call)?;
+        let [argument] = call.arguments.as_slice() else {
+            return None;
+        };
+        let Expression::FunctionExpression(function) =
+            vm::immutable_value(script, script.symbol(callee)?)?.without_parentheses()
+        else {
+            return None;
+        };
+        if function.r#async
+            || function.generator
+            || function.params.rest.is_some()
+            || function.params.items.len() != 1
+        {
+            return None;
+        }
+        let parameter = &function.params.items[0];
+        if parameter.initializer.is_some() {
+            return None;
+        }
+        let oxc::ast::ast::BindingPattern::BindingIdentifier(parameter) = &parameter.pattern else {
+            return None;
+        };
+        let body = function.body.as_ref()?;
+        let [Statement::ReturnStatement(returned)] = body.statements.as_slice() else {
+            return None;
+        };
+        if !body.directives.is_empty() {
+            return None;
+        }
+        Some((
+            parameter.symbol_id(),
+            returned.argument.as_ref()?,
+            argument.as_expression()?,
+        ))
+    }
+    fn substitute<'a>(
+        script: Script<'a>,
+        expression: &Expression<'a>,
+        parameter: SymbolId,
+        argument: &Expression<'a>,
+        options: &Options,
+        globals: &Window,
+        depth: usize,
+    ) -> Option<Option<JsValue>> {
+        if depth == 0 {
+            return None;
+        }
+        if is_options(script, expression) {
+            return Some(Some(JsValue::from(options.clone())));
+        }
+        match expression.without_parentheses() {
+            Expression::Identifier(reference) if script.symbol(reference) == Some(parameter) => {
+                evaluate_at_depth(script, argument, options, globals, depth - 1).ok()
+            }
+            Expression::StaticMemberExpression(member) => {
+                let object = substitute(script, &member.object, parameter, argument, options, globals, depth - 1)??;
+                match object {
+                    JsValue::Object(object) => Some(object.get(member.property.name.as_str()).cloned()),
+                    _ => None,
+                }
+            }
+            Expression::ComputedMemberExpression(member) => {
+                let object = substitute(script, &member.object, parameter, argument, options, globals, depth - 1)??;
+                let key = static_alias_str(script, &member.expression)?;
+                match object {
+                    JsValue::Object(object) => Some(object.get(key).cloned()),
+                    _ => None,
+                }
+            }
+            Expression::ParenthesizedExpression(parenthesized) => substitute(
+                script,
+                &parenthesized.expression,
+                parameter,
+                argument,
+                options,
+                globals,
+                depth - 1,
+            ),
+            Expression::CallExpression(call) => {
+                let (parameter, returned, argument) = accessor(script, call)?;
+                substitute(script, returned, parameter, argument, options, globals, depth - 1)
+            }
+            _ => None,
+        }
+    }
+    let (parameter, returned, argument) = accessor(script, call)?;
+    substitute(script, returned, parameter, argument, options, globals, depth)
+}
+
+/// Resolves a direct property name or a computed property whose key is a proven static alias.
+#[must_use]
+pub(crate) fn member_str<'a>(script: Script<'a>, member: &MemberExpression<'a>) -> Option<&'a str> {
+    match member {
+        MemberExpression::ComputedMemberExpression(member) => {
+            static_alias_str(script, &member.expression)
+        }
+        _ => ast::member_str(member),
+    }
+}
 
 /// Reads the build hash from `"0…0" + <number>.toString(16)`. The zero literal sets the
 /// hexadecimal width. Requires an integer literal that fits without truncation; accepts any
@@ -51,19 +270,32 @@ pub(crate) fn static_value(
 
 /// The `_cf_chl_opt` property read by `<global>._cf_chl_opt.<name>`.
 #[must_use]
-pub(crate) fn option_key<'a>(expression: &Expression<'a>) -> Option<&'a str> {
-    options_member(expression.as_member_expression()?)
+pub(crate) fn option_key<'a>(script: Script<'a>, expression: &Expression<'a>) -> Option<&'a str> {
+    options_member(script, expression.as_member_expression()?)
+}
+
+pub(crate) fn direct_option_key<'a>(expression: &Expression<'a>) -> Option<&'a str> {
+    let member = expression.as_member_expression()?;
+    ast::member_str(member).filter(|_| {
+        member
+            .object()
+            .as_member_expression()
+            .is_some_and(|member| ast::member_str(member) == Some("_cf_chl_opt"))
+    })
 }
 
 /// The option assigned by `_cf_chl_opt.<name> = ...`.
 #[must_use]
-pub(crate) fn option_assignment<'a>(target: &AssignmentTarget<'a>) -> Option<&'a str> {
-    options_member(target.as_member_expression()?)
+pub(crate) fn option_assignment<'a>(
+    script: Script<'a>,
+    target: &AssignmentTarget<'a>,
+) -> Option<&'a str> {
+    options_member(script, target.as_member_expression()?)
 }
 
 /// The option `member` names, if it is a property of `_cf_chl_opt`.
-fn options_member<'a>(member: &MemberExpression<'a>) -> Option<&'a str> {
-    ast::member_str(member).filter(|_| is_options(member.object()))
+fn options_member<'a>(script: Script<'a>, member: &MemberExpression<'a>) -> Option<&'a str> {
+    member_str(script, member).filter(|_| is_options(script, member.object()))
 }
 
 /// Returns the assignment contained in an expression statement.
@@ -165,7 +397,20 @@ pub(crate) fn evaluate(
     options: &Options,
     globals: &Window,
 ) -> Result<Option<JsValue>> {
-    let evaluate = |expression: &Expression<'_>| evaluate(script, expression, options, globals);
+    evaluate_at_depth(script, expression, options, globals, 32)
+}
+
+fn evaluate_at_depth(
+    script: Script<'_>,
+    expression: &Expression<'_>,
+    options: &Options,
+    globals: &Window,
+    depth: usize,
+) -> Result<Option<JsValue>> {
+    ensure!(depth > 0, "static expression nesting is too deep");
+    let evaluate = |expression: &Expression<'_>| {
+        evaluate_at_depth(script, expression, options, globals, depth - 1)
+    };
     Ok(match expression {
         Expression::ParenthesizedExpression(paren) => evaluate(&paren.expression)?,
         Expression::StringLiteral(_) | Expression::TemplateLiteral(_) => Some(JsValue::from(
@@ -175,6 +420,13 @@ pub(crate) fn evaluate(
         Expression::BooleanLiteral(value) => Some(JsValue::Bool(value.value)),
         Expression::NullLiteral(_) => Some(JsValue::Null),
         Expression::Identifier(_) if script.is_global(expression, "undefined") => None,
+        Expression::Identifier(reference) => evaluate(
+            vm::immutable_value(
+                script,
+                script.symbol(reference).context("unsupported expression")?,
+            )
+            .context("dynamic identifier")?,
+        )?,
         // `JSON.stringify` writes an undefined element as `null`.
         Expression::ArrayExpression(array) => {
             let mut elements = Vec::with_capacity(array.elements.len());
@@ -204,6 +456,11 @@ pub(crate) fn evaluate(
             JsValue::Bool(!evaluate(&unary.argument)?.as_ref().is_some_and(js::truthy)),
         ),
         Expression::LogicalExpression(logical) => {
+            if logical.operator == LogicalOperator::Or
+                && let Some(value) = static_alias_str(script, expression)
+            {
+                return Ok(Some(JsValue::String(value.to_owned())));
+            }
             let left = evaluate(&logical.left)?;
             match logical.operator {
                 // The right-hand side runs only when the left is falsy.
@@ -257,9 +514,12 @@ pub(crate) fn evaluate(
         | Expression::ComputedMemberExpression(_)
         | Expression::PrivateFieldExpression(_) => {
             let member = expression.to_member_expression();
-            let key = ast::member_str(member).context("unsupported computed property")?;
+            let key = member_str(script, member).context("unsupported computed property")?;
+            if is_options(script, expression) {
+                return Ok(Some(JsValue::from(options.clone())));
+            }
             match member.object() {
-                object if is_options(object) => options.get(key).cloned(),
+                object if is_options(script, object) => options.get(key).cloned(),
                 Expression::Identifier(_) => globals.get(key).cloned(),
                 object => match evaluate(object)? {
                     Some(JsValue::Object(object)) => object.get(key).cloned(),
@@ -269,6 +529,9 @@ pub(crate) fn evaluate(
             }
         }
         Expression::CallExpression(call) => {
+            if let Some(value) = inline_accessor(script, call, options, globals, depth - 1) {
+                return Ok(value);
+            }
             let member = call
                 .callee
                 .as_member_expression()
@@ -301,8 +564,87 @@ pub(crate) fn evaluate(
 
 /// Whether an expression is the `_cf_chl_opt` object itself, rather than one of its properties.
 #[must_use]
-pub(crate) fn is_options(expression: &Expression<'_>) -> bool {
+pub(crate) fn is_options(script: Script<'_>, expression: &Expression<'_>) -> bool {
     expression
+        .without_parentheses()
         .as_member_expression()
-        .is_some_and(|member| ast::member_str(member) == Some("_cf_chl_opt"))
+        .is_some_and(|member| member_str(script, member) == Some("_cf_chl_opt"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evaluates_immutable_single_return_accessors() {
+        let parsed = ast::ParsedScript::parse(
+            "accessor",
+            "var optionsName; optionsName = optionsName || '_cf_chl_opt'; var readOptions = function(global) { return global[optionsName]; }; var readToken = function(options) { return options.token; }; (0, readToken)((0, readOptions)(window));",
+        )
+        .unwrap();
+        let script = parsed.script();
+        let Statement::ExpressionStatement(statement) = script.program.body.last().unwrap() else {
+            panic!("not a call");
+        };
+        let options = Options::from_iter([("token".to_owned(), JsValue::from("session-token"))]);
+        assert_eq!(
+            evaluate(script, &statement.expression, &options, &Window::new()).unwrap(),
+            Some(JsValue::from("session-token"))
+        );
+        let source = "var readOptions = function(global) { return global._cf_chl_opt; }; readOptions(window);";
+        let parsed = ast::ParsedScript::parse("accessor", source).unwrap();
+        let script = parsed.script();
+        let Statement::ExpressionStatement(statement) = script.program.body.last().unwrap() else {
+            panic!("not a call");
+        };
+        assert_eq!(
+            evaluate(script, &statement.expression, &options, &Window::new()).unwrap(),
+            Some(JsValue::from(options.clone()))
+        );
+        let source = "window._cf_chl_opt;";
+        let parsed = ast::ParsedScript::parse("accessor", source).unwrap();
+        let script = parsed.script();
+        let Statement::ExpressionStatement(statement) = script.program.body.last().unwrap() else {
+            panic!("not a call");
+        };
+        assert_eq!(
+            evaluate(script, &statement.expression, &options, &Window::new()).unwrap(),
+            Some(JsValue::from(options.clone()))
+        );
+        let source = "window._cf_chl_opt.token;";
+        let parsed = ast::ParsedScript::parse("accessor", source).unwrap();
+        let script = parsed.script();
+        let Statement::ExpressionStatement(statement) = script.program.body.last().unwrap() else {
+            panic!("not a call");
+        };
+        assert_eq!(
+            evaluate(script, &statement.expression, &options, &Window::new()).unwrap(),
+            Some(JsValue::from("session-token"))
+        );
+        let source = "var readToken = function(options) { return options.token; }; readToken(window._cf_chl_opt);";
+        let parsed = ast::ParsedScript::parse("accessor", source).unwrap();
+        let script = parsed.script();
+        let Statement::ExpressionStatement(statement) = script.program.body.last().unwrap() else {
+            panic!("not a call");
+        };
+        assert_eq!(
+            evaluate(script, &statement.expression, &options, &Window::new()).unwrap(),
+            Some(JsValue::from("session-token"))
+        );
+    }
+
+    #[test]
+    fn computed_member_rejects_unrelated_assignment_alias() {
+        let parsed = ast::ParsedScript::parse(
+            "alias",
+            "var optionsName = '_cf_chl_opt'; var other; window[optionsName][other = 'token'];",
+        )
+        .unwrap();
+        let script = parsed.script();
+        let Statement::ExpressionStatement(statement) = script.program.body.last().unwrap() else {
+            panic!("not a member");
+        };
+        let member = statement.expression.as_member_expression().unwrap();
+        assert_eq!(member_str(script, member), None);
+    }
 }

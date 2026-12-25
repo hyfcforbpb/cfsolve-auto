@@ -199,8 +199,28 @@ fn prove(prefix_path: &str) -> Result<Json> {
         "initial-call span changed"
     );
     let page = Url::parse(PAGE_URL)?;
-    let prepared =
-        PreparedSession::try_new_with_prefix(&source, &page, &program, &initialize_key, &prefix)?;
+    let prepared = if let Some(path) = std::env::var_os("CFSOLVE_REAL_BOOTSTRAP") {
+        let bytes = std::fs::read(path).context("reading real bootstrap HTML")?;
+        let expected_bytes: usize = std::env::var("CFSOLVE_REAL_BOOTSTRAP_BYTES")
+            .context("CFSOLVE_REAL_BOOTSTRAP_BYTES is required")?
+            .parse()
+            .context("bootstrap byte count")?;
+        ensure!(bytes.len() == expected_bytes, "bootstrap byte count");
+        let expected_sha = std::env::var("CFSOLVE_REAL_BOOTSTRAP_SHA256")
+            .context("CFSOLVE_REAL_BOOTSTRAP_SHA256 is required")?;
+        ensure!(hex(&bytes) == expected_sha, "bootstrap SHA-256");
+        let html = String::from_utf8(bytes).context("bootstrap HTML is not UTF-8")?;
+        PreparedSession::try_new_with_prefix_and_bootstrap(
+            &source,
+            &page,
+            &program,
+            &initialize_key,
+            &prefix,
+            &html,
+        )?
+    } else {
+        PreparedSession::try_new_with_prefix(&source, &page, &program, &initialize_key, &prefix)?
+    };
     let target = prepared.program().key_transform.clone();
     let installation = installed::read_captured_prefix(&source, &program, &target, &prefix)?;
     ensure!(installation.built.len() == 1, "installed target count");

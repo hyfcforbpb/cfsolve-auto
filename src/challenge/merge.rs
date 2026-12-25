@@ -313,7 +313,7 @@ fn writes(script: Script<'_>, function: &Function<'_>) -> Vec<OptionWrite> {
                 let BindingPattern::BindingIdentifier(local) = &declarator.id else {
                     return None;
                 };
-                let option = expression::option_key(declarator.init.as_ref()?)?;
+                let option = expression::option_key(script, declarator.init.as_ref()?)?;
                 Some((Binding::Symbol(local.symbol_id()), option))
             }));
             continue;
@@ -322,12 +322,13 @@ fn writes(script: Script<'_>, function: &Function<'_>) -> Vec<OptionWrite> {
             continue;
         };
         if let AssignmentTarget::AssignmentTargetIdentifier(local) = &assignment.left
-            && let Some(option) = expression::option_key(&assignment.right)
+            && let Some(option) = expression::option_key(script, &assignment.right)
         {
             staged.push((script.binding(local), option));
             continue;
         }
-        let Some(option) = expression::option_assignment(&assignment.left).map(str::to_owned)
+        let Some(option) =
+            expression::option_assignment(script, &assignment.left).map(str::to_owned)
         else {
             continue;
         };
@@ -360,7 +361,7 @@ fn sampled(
         && test.operator == UnaryOperator::LogicalNot
         && let Some(length) = test.argument.as_member_expression()
         && ast::member_str(length) == Some("length")
-        && let Some(option) = expression::option_key(length.object())
+        && let Some(option) = expression::option_key(script, length.object())
         && let Statement::BlockStatement(block) = &branch.consequent
         && let [Statement::ExpressionStatement(copy)] = &block.body[..]
         && let Expression::CallExpression(copy) = &copy.expression
