@@ -309,11 +309,10 @@ fn prepare<'a>(
     prefix: &'a CapturedPrefix<'a>,
 ) -> anyhow::Result<PreparedSession<'a>> {
     let url = Url::parse("https://challenges.cloudflare.com/").unwrap();
-    let bootstrap = format!(
-        "<script>window._cf_chl_opt = {{cType:'managed',token:'abc123'}};\
+    let bootstrap = "<script>window._cf_chl_opt = {cType:'managed',token:'abc123'};\
          xhr.setRequestHeader('cf-chl',window._cf_chl_opt.token);\
          xhr.open('POST','/cdn-cgi/challenge-platform/h/g/fo/build/ray-id/abc123');</script>"
-    );
+        .to_owned();
     PreparedSession::try_new_with_prefix_and_bootstrap(
         source,
         &url,
