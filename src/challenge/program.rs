@@ -545,7 +545,12 @@ impl<'source> PreparedSession<'source> {
             .map_err(|error| anyhow::anyhow!("captured_request_bootstrap_invalid: {error}"))?;
         let request = InitialRequest::from_script(bootstrap.script(), iframe_url)
             .map_err(|error| anyhow::anyhow!("captured_request_bootstrap_invalid: {error}"))?;
+        let source_ray = captured_ray(source)?;
         validate_captured_request(&request, iframe_url)?;
+        ensure!(
+            request.ray().expect("validated request ray") == source_ray,
+            "captured_request_bootstrap_ray_mismatch"
+        );
         Self::try_new_internal(
             source,
             iframe_url,
@@ -700,6 +705,44 @@ impl<'source> PreparedSession<'source> {
     pub fn state(&self) -> Result<ScriptState> {
         ScriptState::from_script(self.script, &self.program.request.options)
     }
+}
+
+fn captured_ray(source: &Source) -> Result<String> {
+    let literals = ast::string_literals(|literals| literals.visit_program(source.script().program));
+    let rays = ray_literals(literals.iter().map(String::as_str));
+    match rays.len() {
+        0 => anyhow::bail!("captured_request_ray_unavailable"),
+        1 => Ok(rays.into_iter().next().expect("one ray was checked")),
+        _ => anyhow::bail!("captured_request_ray_ambiguous"),
+    }
+}
+
+fn ray_literals<'a>(literals: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
+    let mut rays = BTreeSet::new();
+    for literal in literals {
+        for (start, _) in literal.match_indices("/fo/") {
+            let suffix = &literal[start + 4..];
+            let mut segments = suffix.split('/');
+            let Some(mut ray) = segments.next().filter(|ray| !ray.is_empty()) else {
+                continue;
+            };
+            match (segments.next(), segments.next(), segments.next()) {
+                (Some(""), None, None) => {}
+                (Some(token), None, None) if !token.is_empty() => {
+                    ray = token;
+                }
+                (Some(token), Some(""), None) if !token.is_empty() => {
+                    ray = token;
+                }
+                (Some(_), Some(token), None) if !token.is_empty() => {
+                    ray = token;
+                }
+                _ => continue,
+            }
+            rays.insert(ray.to_owned());
+        }
+    }
+    rays
 }
 
 fn validate_captured_request(request: &InitialRequest, iframe_url: &Url) -> Result<()> {

@@ -212,7 +212,7 @@ fn session_source() -> String {
     window._cf_chl_opt = { cType: 'managed', token: 'abc123' };
     window._cf_chl_opt.earlier = Date.now();
     xhr.setRequestHeader('cf-chl', window._cf_chl_opt.token);
-    xhr.open('POST', '/cdn-cgi/challenge-platform/h/g/fo/build/ray-id/abc123');
+    xhr.open('POST', '/cdn-cgi/challenge-platform/h/g/fo/build/abc123');
     vlJM8('PROGRAM_LITERAL');
 }
 initialize();
@@ -311,7 +311,7 @@ fn prepare<'a>(
     let url = Url::parse("https://challenges.cloudflare.com/").unwrap();
     let bootstrap = "<script>window._cf_chl_opt = {cType:'managed',token:'abc123'};\
          xhr.setRequestHeader('cf-chl',window._cf_chl_opt.token);\
-         xhr.open('POST','/cdn-cgi/challenge-platform/h/g/fo/build/ray-id/abc123');</script>"
+         xhr.open('POST','/cdn-cgi/challenge-platform/h/g/fo/build/abc123/abc123');</script>"
         .to_owned();
     PreparedSession::try_new_with_prefix_and_bootstrap(
         source,
@@ -482,7 +482,7 @@ fn prepare_with_key<'a>(
     let url = Url::parse("https://challenges.cloudflare.com/").unwrap();
     let bootstrap = "<script>window._cf_chl_opt={cType:'managed',token:'abc123'};\
         xhr.setRequestHeader('cf-chl',window._cf_chl_opt.token);\
-        xhr.open('POST','/cdn-cgi/challenge-platform/h/g/fo/build/ray-id/abc123');</script>";
+        xhr.open('POST','/cdn-cgi/challenge-platform/h/g/fo/build/abc123/abc123');</script>";
     PreparedSession::try_new_with_prefix_and_bootstrap(
         source, &url, PROGRAM, key, prefix, bootstrap,
     )
@@ -515,10 +515,10 @@ fn captured_bootstrap_rejects_malformed_or_unsafe_request_inputs() {
     let key = initialize_key(&source);
     let valid = "<script>window._cf_chl_opt={cType:'managed',token:'abc123'};\
         xhr.setRequestHeader('cf-chl',window._cf_chl_opt.token);\
-        xhr.open('POST','/cdn-cgi/challenge-platform/h/g/fo/build/ray-id/abc123');</script>";
+        xhr.open('POST','/cdn-cgi/challenge-platform/h/g/fo/build/abc123/abc123');</script>";
     for (name, bootstrap) in [
         ("malformed", "<script>window._cf_chl_opt = {};</script>"),
-        ("empty_options", "<script>window._cf_chl_opt={};xhr.setRequestHeader('cf-chl','abc123');xhr.open('POST','/cdn-cgi/challenge-platform/h/g/fo/build/ray-id/abc123');</script>"),
+        ("empty_options", "<script>window._cf_chl_opt={};xhr.setRequestHeader('cf-chl','abc123');xhr.open('POST','/cdn-cgi/challenge-platform/h/g/fo/build/abc123/abc123');</script>"),
         ("empty_token", "<script>window._cf_chl_opt={token:''};xhr.setRequestHeader('cf-chl','');xhr.open('POST','/cdn-cgi/challenge-platform/h/g/fo/build/ray/');</script>"),
         ("empty_ray", "<script>window._cf_chl_opt={token:'abc123'};xhr.setRequestHeader('cf-chl','abc123');xhr.open('POST','/cdn-cgi/challenge-platform/h/g/fo/build//abc123');</script>"),
         ("mismatch", "<script>window._cf_chl_opt={token:'abc123'};xhr.setRequestHeader('cf-chl','abc123');xhr.open('POST','/cdn-cgi/challenge-platform/h/g/fo/build/ray/other');</script>"),
@@ -546,6 +546,58 @@ fn captured_bootstrap_rejects_malformed_or_unsafe_request_inputs() {
             error.to_string().starts_with("captured_request_bootstrap_"),
             "{name}: {error:#}"
         );
+    }
+}
+
+#[test]
+fn captured_bootstrap_rejects_ray_mismatch_and_unavailable_or_ambiguous_source_rays() {
+    let text = session_source();
+    let source = Source::try_new_captured(&text).unwrap();
+    let prefix = captured_prefix(source.script(), true);
+    let url = Url::parse("https://challenges.cloudflare.com/").unwrap();
+    let key = initialize_key(&source);
+    let mismatched = "<script>window._cf_chl_opt={cType:'managed',token:'abc123'};\
+        xhr.setRequestHeader('cf-chl',window._cf_chl_opt.token);\
+        xhr.open('POST','/cdn-cgi/challenge-platform/h/g/fo/build/old-ray/abc123');</script>";
+    let error = PreparedSession::try_new_with_prefix_and_bootstrap(
+        &source, &url, PROGRAM, &key, &prefix, mismatched,
+    )
+    .map(|_| ())
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "captured_request_bootstrap_ray_mismatch"
+    );
+
+    for (name, replacement, expected) in [
+        (
+            "unavailable",
+            "xhr.open('POST', '/cdn-cgi/challenge-platform/h/g/abc123');",
+            "captured_request_ray_unavailable",
+        ),
+        (
+            "ambiguous",
+            "xhr.open('POST', '/cdn-cgi/challenge-platform/h/g/fo/build/abc123');\n\
+             var other = `/fo/other-ray/`;",
+            "captured_request_ray_ambiguous",
+        ),
+    ] {
+        let source = Source::try_new_captured(&text.replace(
+            "xhr.open('POST', '/cdn-cgi/challenge-platform/h/g/fo/build/abc123');",
+            replacement,
+        ))
+        .unwrap();
+        let prefix = captured_prefix(source.script(), true);
+        let key = initialize_key(&source);
+        let bootstrap = "<script>window._cf_chl_opt={cType:'managed',token:'abc123'};\
+            xhr.setRequestHeader('cf-chl',window._cf_chl_opt.token);\
+            xhr.open('POST','/cdn-cgi/challenge-platform/h/g/fo/build/abc123/abc123');</script>";
+        let error = PreparedSession::try_new_with_prefix_and_bootstrap(
+            &source, &url, PROGRAM, &key, &prefix, bootstrap,
+        )
+        .map(|_| ())
+        .unwrap_err();
+        assert_eq!(error.to_string(), expected, "{name}: {error:#}");
     }
 }
 
